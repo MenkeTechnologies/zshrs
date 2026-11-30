@@ -29,8 +29,7 @@ __fish_echo() {
 # where the running code is, for fish's error messages (fish/report.rs): the blocks it is
 # in, its file (the script's, a sourced file's, a function's own), the command being
 # run, the source a function or substitution came from, and the last expansion error
-typeset -g __fish_file=${ZSH_SCRIPT-} __fish_at= __fish_srcfn= __fish_src= __fish_xe=0 __fish_xerr=0 __fish_xa= __fish_xt= __fish_nf= __fish_nfile= __fish_handover= __fish_prompt_st=0 __fish_prompt_ps=0 __fish_ran=0
-typeset -ga __fish_npa=()
+typeset -g __fish_file=${ZSH_SCRIPT-} __fish_at= __fish_srcfn= __fish_src= __fish_xe=0 __fish_xerr=0 __fish_xa= __fish_xt= __fish_nf= __fish_nfile=
 typeset -g __fish_bt=
 # `CMD || __fish_st VAR`: the status of CMD into VAR (where the text cannot say `$?`)
 __fish_st() { local __s=$?; typeset -g $1=$__s; return $__s }
@@ -197,9 +196,9 @@ __fish_set_list() {
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
       __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__hasin|__virtual|__fn|__fv) continue ;;
-      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps)) continue ;;
+      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
-      __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
+      __fish_uvar_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
       __*) (( ${+__fish_internal[$__n]} )) && continue; [[ $__sc == l ]] && continue ;;
       _fish_x|_fl*|_fish_v_*|.*) continue ;;
       # zsh's own parameters, which fish does not have
@@ -320,7 +319,7 @@ __fish_set_show() {
   [[ $exp == exported ]] && orig=$(__fish_inherited $n) && print -r -- "\$${n}: originally inherited as |$orig|"
   return 0
 }
-typeset -gA __fish_abbrs __fish_fnsrc __fish_fnlines __fish_fnline __fish_fnfile __fish_aliases __fish_fndesc __fish_fnshadow
+typeset -gA __fish_abbrs __fish_fnsrc __fish_fnline __fish_fnfile __fish_aliases __fish_fndesc __fish_fnshadow
 # fish variable name -> zsh parameter, for names only known at run time (`$$name`)
 typeset -gA __fish_zmap=(PATH path CDPATH cdpath MANPATH manpath hostname HOST)
 for __n in path cdpath fpath manpath mailpath module_path signals options commands functions aliases parameters history widgets keymaps modules nameddirs userdirs galiases saliases funcstack jobtexts builtins reswords status prompt psvar watch; do
@@ -522,14 +521,6 @@ __fish_set_dynamic() {
     esac
     shift
   done
-  # no name, when the name was a variable that expanded to nothing (`set -q $v`): fish
-  # answers a query with 255, refuses an erase, and lists otherwise
-  if (( ! $# )); then
-    [[ -n $query ]] && return 255
-    [[ -n $erase ]] && { print -u2 -r -- "set: --erase: option requires an argument"; return 2; }
-    __fish_set_list ${glob:+--global}
-    return
-  fi
   n=$1; shift
   [[ -n $n ]] || return 1
   local fname=$n
@@ -577,16 +568,40 @@ __fish_set_dynamic() {
   else builtin eval "$n=(\"\$@\")"; fi
 }
 type() {
-  local q= t= a n k r=0 pth=
+  local q= t= a n k r=0 pth= all= f fp= c o
+  local -a ops=()
+  # short flags may be combined (`-ap`); long ones map onto the same letters
   for a; do
     case $a in
-      -q|--quiet) q=1 ;;
-      -t|--type) t=1 ;;
-      -P|--path) pth=1 ;;
-      -*) ;;
-      *) n=$a
+      --all) ops+=(-a) ;;
+      --quiet) ops+=(-q) ;;
+      --type) ops+=(-t) ;;
+      --path) ops+=(-p) ;;
+      --force-path) ops+=(-P) ;;
+      --) ;;
+      --*) ;;
+      -?*) for c in ${(s::)a[2,-1]}; do ops+=(-$c); done ;;
+      *) ops+=("n:$a") ;;
+    esac
+  done
+  for o in $ops; do
+    case $o in
+      -a) all=1 ;;
+      -q) q=1 ;;
+      -t) t=1 ;;
+      -p) fp=1 ;;
+      -P) pth=1 ;;
+    esac
+  done
+  if (( ${#q} + ${#t} + ${#fp} + ${#pth} > 1 )); then
+    print -u2 -r -- "type: invalid option combination"; return 2
+  fi
+  for o in $ops; do
+    case $o in
+      n:*)
+         n=${o#n:}
          if [[ -n $pth ]]; then
-           k=$(whence -p -- $n 2>/dev/null)
+           k=$(whence -p${all:+a} -- $n 2>/dev/null)
            [[ -n $k ]] && { [[ -n $q ]] || print -r -- $k } || r=1
            continue
          fi
@@ -600,15 +615,26 @@ type() {
          case $k in
            function)
              if [[ -n $t ]]; then print -r -- function
+             elif [[ -n $fp ]]; then
+               if [[ -n ${__fish_fnfile[$n]-} && ( -f ${__fish_fnfile[$n]} || ${__fish_fnfile[$n]} == embedded:* ) ]]; then print -r -- ${__fish_fnfile[$n]}
+               elif [[ -n ${__fish_fnline[$n]-} ]]; then print -r -- -
+               else print -r -- stdin; fi
              elif [[ -n ${__fish_fnsrc[$n]+x} ]]; then
                print -r -- "$n is a function with definition"
                __fish_defined_in $n
                print -r -- ${__fish_fnsrc[$n]}
              else print -r -- "$n is a function"; fi ;;
            builtin) [[ -n $t ]] && print -r -- builtin || print -r -- "$n is a builtin" ;;
-           command) [[ -n $t ]] && print -r -- file || print -r -- "$n is ${$(whence -p -- $n)}" ;;
+           command) if [[ -n $t ]]; then print -r -- file; elif [[ -n $fp ]]; then print -r -- ${$(whence -p -- $n)}; else print -r -- "$n is ${$(whence -p -- $n)}"; fi ;;
            *) [[ -n $t ]] && print -r -- $k || print -r -- "$n is a $k" ;;
-         esac ;;
+         esac
+         # -a: the files of that name as well (the `command` case above listed the first)
+         if [[ -n $all ]]; then
+           for f in ${(f)"$(whence -pa -- $n 2>/dev/null)"}; do
+             [[ $k == command && $f == $(whence -p -- $n) ]] && continue
+             if [[ -n $t ]]; then print -r -- file; elif [[ -n $fp ]]; then print -r -- $f; else print -r -- "$n is $f"; fi
+           done
+         fi ;;
     esac
   done
   return $r
@@ -725,13 +751,12 @@ functions() {
     builtin functions -c -- $n[1] $n[2] || return 1
     if [[ -n ${__fish_fnsrc[$n[1]]+x} ]]; then
       __fish_fnsrc[$n[2]]=${__fish_fnsrc[$n[1]]/function $n[1]/function $n[2]}
-      __fish_fnlines[$n[2]]=${__fish_fnlines[$n[1]]-}
       __fish_fnline[$n[2]]=${__fish_fnline[$n[1]]-1}
       __fish_fnfile[$n[2]]=${__fish_fnfile[$n[1]]-}
     fi
     return 0
   fi
-  if [[ -n $e ]]; then for a in $n; do unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnlines[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
+  if [[ -n $e ]]; then for a in $n; do unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
   if (( ! ${#n} )); then print -rl -- ${(ko)functions}; return 0; fi
   for a in $n; do
     if [[ -n $details ]] && ! { (( $+functions[$a] )) || __fish_autoload_ok $a }; then
@@ -958,6 +983,35 @@ jobs() {
       *) print -r -- "$c[1]"$'\t'"-"$'\t'"running"$'\t'"$c[3] &" ;;
     esac
   done
+  return 0
+}
+set_color() {
+  local a c= bg= r=() esc=$'\e'
+  local -A fg=(black 30 red 31 green 32 yellow 33 blue 34 magenta 35 cyan 36 white 37 brblack 90 brred 91 brgreen 92 bryellow 93 brblue 94 brmagenta 95 brcyan 96 brwhite 97 brgrey 90 grey 90)
+  local code
+  while (( $# )); do
+    a=$1; shift
+    case $a in
+      normal) print -rn -- "${esc}[m"; return 0 ;;
+      -o|--bold) r+=(1) ;;
+      -d|--dim) r+=(2) ;;
+      -i|--italics) r+=(3) ;;
+      -u|--underline) r+=(4) ;;
+      -r|--reverse) r+=(7) ;;
+      -b|--background) bg=$1; shift ;;
+      -c|--print-colors) print -rl -- black blue brblack brblue brcyan brgreen brmagenta brred brwhite bryellow cyan green magenta red white yellow normal; return 0 ;;
+      -v|--version) ;;
+      -*) ;;
+      *) c=$a ;;
+    esac
+  done
+  if [[ -n $c ]]; then
+    if [[ -n ${fg[$c]} ]]; then r=(${fg[$c]} $r)
+    elif [[ $c == (#b)([0-9a-fA-F](#c6)) ]]; then r=("38;2;$((16#${c[1,2]}));$((16#${c[3,4]}));$((16#${c[5,6]}))" $r)
+    fi
+  fi
+  if [[ -n $bg && -n ${fg[$bg]} ]]; then r+=($(( ${fg[$bg]} + 10 ))); fi
+  (( ${#r} )) && print -rn -- "${esc}[${(j.;.)r}m"
   return 0
 }
 fish_add_path() {
@@ -1399,20 +1453,13 @@ vared() {
 fish_vi_key_bindings() { bindkey -v; typeset -g fish_key_bindings=fish_vi_key_bindings; return 0 }
 fish_default_key_bindings() { bindkey -e; typeset -g fish_key_bindings=fish_default_key_bindings; return 0 }
 fish_hybrid_key_bindings() { bindkey -e; typeset -g fish_key_bindings=fish_hybrid_key_bindings; return 0 }
-# fish's own fish_config loads on first use; this stands in when no fish is installed
-__fish_status_file get-file functions/fish_config.fish >/dev/null 2>&1 || fish_config() { return 0 }
+fish_config() { return 0 }
 # `complete` reached indirectly (`set c complete …; $c …`); a literal `complete`
 # word is rewritten to __fish_complete by the translator
 complete() { __fish_complete "$@" }
 command_not_found_handler() {
-  # (the status and pipeline statuses the command was called with, before the autoload's own)
-  local __fish_hs=$? __fish_hps="${(j: :)pipestatus}"
   # fish autoloads a function from NAME.fish on $fish_function_path (and its own functions)
-  if __fish_autoload_ok "$1"; then
-    [[ -n $__fish_handover ]] || __fish_handover=$__fish_hps
-    __fish_ret $__fish_hs
-    "$@"; return
-  fi
+  if __fish_autoload_ok "$1"; then "$@"; return; fi
   __fish_error unknown "$1"; __fish_xerr=127; return 127
 }
 __fish_cl_words() { (( $# )) && print -rl -- "$@"; return 0 }
@@ -1531,38 +1578,19 @@ fish_pid=($$)
 fish_kill_signal=(0)
 FISH_VERSION=4.9.3
 version=(4.9.3)
-# fish's own default prompt (functions/fish_prompt.fish) loads on first use; this
-# stands in only when no fish is installed to read it from
-__fish_status_file get-file functions/fish_prompt.fish >/dev/null 2>&1 ||
-  fish_prompt() { print -rn -- "${USER}@${HOST%%.*} ${PWD/#$HOME/~}> " }
+fish_prompt() { print -rn -- "${USER}@${HOST%%.*} ${PWD/#$HOME/~}> " }
 __fish_prompt_render() {
   setopt local_options extended_glob
   local o
-  # the prompt reads the status and pipeline statuses of the line just run, which zsh's
-  # own hooks have replaced by now: __fish_save_status kept them. (PROMPT calls this in
-  # the shell, not a subshell, as fish does: the globals the prompt sets, such as
-  # __fish_prompt_status_generation, and the functions it autoloads stay.)
-  o=${ __fish_handover=$__fish_prompt_ps; __fish_ret $__fish_prompt_st; "$1" }
+  o=$("$1")
   o=${o//\%/%%}
-  print -rn -- "${o//(#m)$'\e'\[[0-9;:]#m/%{${MATCH}%\}}"
+  print -rn -- "${o//(#m)$'\e'\[[0-9;]#m/%{${MATCH}%\}}"
 }
 if [[ -o interactive ]]; then
-  # the first hook before a prompt keeps the line's status and pipeline statuses for the
-  # prompt, and counts the line in $status_generation as fish's reader does
-  # (reader.rs:875-879: each command line run; an empty one leaves both as they were)
-  __fish_save_status() {
-    local st=$? ps="${(j: :)pipestatus}"
-    (( __fish_ran )) || return 0
-    __fish_prompt_st=$st __fish_prompt_ps=$ps __fish_ran=0
-    (( __fish_virt_status_generation[1]++ ))
-  }
-  __fish_mark_ran() { __fish_ran=1 }
-  precmd_functions=(__fish_save_status $precmd_functions)
-  preexec_functions+=(__fish_mark_ran)
   setopt prompt_subst
-  PROMPT='${ __fish_prompt_render fish_prompt }'
+  PROMPT='$(__fish_prompt_render fish_prompt)'
   __fish_rprompt() { (( $+functions[fish_right_prompt] )) && __fish_prompt_render fish_right_prompt }
-  RPROMPT='${ __fish_rprompt }'
+  RPROMPT='$(__fish_rprompt)'
   # fish completes out of the box: compsys, with fish's own definitions first.
   # -u: fish loads completions from every directory on its paths without an
   # ownership audit, so compaudit must not stop the shell at a [y/n] prompt
@@ -1601,12 +1629,3 @@ fi
 typeset -gA __fish_internal
 for __n in ${(k)parameters[(I)__*]}; do __fish_internal[$__n]=1; done
 unset __n
-# fish's share/config.fish: the default theme's colours, for the variables not already set
-# (after the snapshot above: `set --names` in fish_config reads it). `-f` is fish's
-# --no-config, which skips share/config.fish and so this as well.
-if [[ -o rcs && -o interactive ]] && __fish_status_file get-file functions/fish_config.fish >/dev/null 2>&1; then
-  __fish_theme_migrate 2>/dev/null
-fi
-if [[ -o rcs ]] && { [[ -o interactive ]] || (( ${+__fish_force_load_default_theme} )) } && __fish_status_file get-file functions/fish_config.fish >/dev/null 2>&1; then
-  fish_config theme choose default --no-override
-fi
