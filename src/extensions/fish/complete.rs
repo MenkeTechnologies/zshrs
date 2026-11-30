@@ -1889,7 +1889,13 @@ fn complete_load(cmd: &str) {
     if !command_exists(cmd) {
         return;
     }
-    // the function first: its file may hold a `--wraps` (fish #2466)
+    // the function first: its file may hold a `--wraps` (fish #2466). fish loads
+    // its own function of that name even where the preamble has a stand-in for
+    // it (`history`), so the stand-in takes that function's description and
+    // origin now (__fish_standin_meta), as fish's would on being loaded
+    if crate::ported::utils::getshfunc(cmd).is_some() && crate::ported::utils::getshfunc("__fish_standin_meta").is_some() {
+        capture_in_shell(&format!("__fish_standin_meta '{}' >/dev/null 2>&1", cmd.replace('\'', "'\\''")));
+    }
     autoload_function(cmd);
     let file = format!("{cmd}.fish");
     if let Some((text, origin)) = find_script("completions", &file) {
