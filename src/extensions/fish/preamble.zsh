@@ -1613,6 +1613,79 @@ if [[ -o interactive ]]; then
   zstyle ':completion:*' select-prompt '%r'
   bindkey -M menuselect '^[[Z' reverse-menu-complete
   bindkey -M menuselect '^[' send-break
+  # fish's shift-tab is complete-and-search: the pager with a search field and
+  # its first match selected; what is typed while selecting goes into the
+  # field and filters the list (reader.rs CompleteAndSearch, pager.rs
+  # refilter_completions), and TAB shows a list cut short in full. zsh's menu
+  # selection ends at a key it has no use for and leaves the key to be read
+  # again: the widget reads it and selects anew. _fish_complete reads the
+  # search from __fish_search (and __fish_search_disc, -M once disclosed) and
+  # leaves the number of matches in __fish_search_n.
+  __fish_search_key() { : }
+  zle -N __fish_search_key
+  zle -C __fish_menu_select .menu-select _main_complete
+  __fish_complete_and_search() {
+    local line=$BUFFER cur=$CURSOR key left right k
+    # the menu's own TAB, ^A and ^E, which _fish_complete hands to this widget
+    # while searching (TAB discloses, ^A/^E move in the search field)
+    local -A menukeys
+    for k in '^I' '^A' '^E'; do
+      menukeys[$k]=${${(z)"$(bindkey -M menuselect $k)"}[2]}
+    done
+    # the search field is a line of its own: the text left and right of its cursor
+    local -i pos=0
+    typeset -g __fish_search= __fish_search_disc= __fish_search_n=0
+    {
+      while :; do
+        zle __fish_menu_select
+        for k in ${(k)menukeys}; do bindkey -M menuselect $k $menukeys[$k]; done
+        # with several matches selecting ends with one taken or the line put
+        # back, unless it left a key to read; one or none is not selected in,
+        # and the list stays up for the next key
+        (( __fish_search_n > 1 && ! KEYS_QUEUED_COUNT )) && break
+        (( __fish_search_n > 1 )) || zle -R
+        read -k key || break
+        left=${__fish_search[1,pos]} right=${__fish_search[pos+1,-1]}
+        # fish edits the search field with the line's editing keys (emacs
+        # bindings); the rest end the search
+        case $key in
+          $'\t') __fish_search_disc=-M ;;
+          $'\x7f'|$'\b') left=${left%?} ;;
+          $'\x01') right=$left$right left= ;;
+          $'\x05') left+=$right right= ;;
+          # these move the selection, as the arrows do; with one match or none
+          # there is nothing to move to
+          $'\x02'|$'\x06') ;;
+          $'\x0b') right= ;;
+          $'\x15') left= ;;
+          $'\x04') right=${right[2,-1]} ;;
+          # backward-kill-path-component: the separators before the cursor, then the component
+          $'\x17')
+            while [[ $left == *[/[:space:]] ]]; do left=${left%?}; done
+            while [[ -n $left && $left != *[/[:space:]] ]]; do left=${left%?}; done ;;
+          # transpose-chars: at the end the last two, else those around the cursor
+          $'\x14')
+            [[ -z $right && ${#left} -ge 2 ]] && left=${left[1,-3]}${left[-1]}${left[-2]}
+            [[ -n $right && -n $left ]] && left=${left%?}${right[1]}${left[-1]} right=${right[2,-1]} ;;
+          [[:print:]]) left+=$key ;;
+          # the single match is taken; escape puts the line back
+          $'\r'|$'\n') (( __fish_search_n )) && break; zle -U -- "$key"; break ;;
+          $'\e') (( __fish_search_n > 1 )) || BUFFER=$line CURSOR=$cur; break ;;
+          *) zle -U -- "$key"; break ;;
+        esac
+        __fish_search=$left$right pos=${#left}
+        BUFFER=$line CURSOR=$cur
+      done
+    } always {
+      # the list a single match or none left up goes with the pager
+      (( __fish_search_n > 1 )) || zle -R -c
+      for k in ${(k)menukeys}; do bindkey -M menuselect $k $menukeys[$k]; done
+      unset __fish_search __fish_search_disc __fish_search_n
+    }
+  }
+  zle -N __fish_complete_and_search
+  bindkey -M emacs '^[[Z' __fish_complete_and_search
+  bindkey -M viins '^[[Z' __fish_complete_and_search
   # fish's escape is `cancel`: it closes the pager and drops the suggestion, and the line stays
   __fish_cancel() { POSTDISPLAY=; zle -R }
   zle -N __fish_cancel

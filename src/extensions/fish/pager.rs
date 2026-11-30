@@ -101,7 +101,7 @@ pub fn pager_prefix(full: &str) -> String {
 
 /// fish `mangle_1_completion_description`: trim, and one space for every
 /// run of whitespace.
-fn mangle_description(s: &str) -> String {
+pub(crate) fn mangle_description(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -190,8 +190,9 @@ pub enum Disclosure {
 /// fish `Pager::render` and `completion_try_print`: lay the items out in a
 /// `term_width` × `term_height` area under the command line. `prefix` is
 /// the pager prefix: only under a bare `-` do options sharing a description
-/// share a cell (fish `set_completions`).
-pub fn render(items: &[Item], prefix: &str, term_width: usize, term_height: usize, state: Disclosure) -> Page {
+/// share a cell (fish `set_completions`). `search`: the pager has its search
+/// field (complete-and-search), which takes a row of its own.
+pub fn render(items: &[Item], prefix: &str, term_width: usize, term_height: usize, state: Disclosure, search: bool) -> Page {
     let fully_disclosed = state != Disclosure::First;
     // fish `process_completions_into_infos` + `join_completions`: one cell
     // per description, the completions sharing it side by side
@@ -214,6 +215,10 @@ pub fn render(items: &[Item], prefix: &str, term_width: usize, term_height: usiz
         c.desc_width = width(&c.desc);
     }
     let mut page = Page { cells: vec![String::new(); items.len()], ..Page::default() };
+    if cells.is_empty() && search {
+        // everything is filtered out
+        page.progress = "(no matches)".to_string();
+    }
     if cells.is_empty() || term_width < MIN_WIDTH || term_height < MIN_HEIGHT {
         return page;
     }
@@ -224,8 +229,8 @@ pub fn render(items: &[Item], prefix: &str, term_width: usize, term_height: usiz
         if cols > 1 && divide_round_up(n, rows) < cols {
             continue;
         }
-        // a row is kept for the progress line
-        let mut height = term_height - 1;
+        // a row is kept for the progress line, and one for the search field
+        let mut height = term_height - 1 - usize::from(search);
         if !fully_disclosed {
             height = height.min((height / 2).max(UNDISCLOSED_MAX_ROWS));
         }
@@ -298,16 +303,17 @@ mod tests {
             200,
             40,
             Disclosure::First,
+            false,
         );
         assert_eq!(p.rows, 1);
         assert_eq!(p.cells[0], "-m  (Set file mode (as in chmod))");
         assert_eq!(p.cells[2], "-v  (Print a message for each created directory)");
         // too narrow for the three side by side: one column, each cell as wide as the widest
-        let p = render(&items(&[("-m", "Set file mode"), ("-p", "Make parents")]), "-", 20, 40, Disclosure::First);
+        let p = render(&items(&[("-m", "Set file mode"), ("-p", "Make parents")]), "-", 20, 40, Disclosure::First, false);
         assert_eq!(p.rows, 2);
         assert_eq!(p.cells[0], "-m  (Set file mode)");
         assert_eq!(p.cells[1], "-p  (Make parents) ");
-        let p = render(&items(&[("--long-option", "a long description here")]), "--", 20, 40, Disclosure::First);
+        let p = render(&items(&[("--long-option", "a long description here")]), "--", 20, 40, Disclosure::First, false);
         assert_eq!(p.cells[0], "--long-op…  (a lon…)");
     }
 
@@ -317,10 +323,10 @@ mod tests {
     #[test]
     fn same_description_joins_under_a_dash() {
         let v = items(&[("-p", "parents"), ("-v", "verbose"), ("--parents", "parents")]);
-        let p = render(&v, "-", 80, 40, Disclosure::First);
+        let p = render(&v, "-", 80, 40, Disclosure::First, false);
         assert_eq!(p.cells[0], "-p  --parents  (parents)");
         assert_eq!(p.cells[2], "");
-        let p = render(&v, "--co", 80, 40, Disclosure::First);
+        let p = render(&v, "--co", 80, 40, Disclosure::First, false);
         assert_eq!(p.cells[2], "--parents  (parents)");
     }
 
@@ -329,16 +335,31 @@ mod tests {
     #[test]
     fn disclosure() {
         let many: Vec<Item> = (0..60).map(|i| Item { text: format!("item{i:02}-with-a-long-name-x"), desc: String::new() }).collect();
-        let p = render(&many, "item", 80, 20, Disclosure::First);
+        let p = render(&many, "item", 80, 20, Disclosure::First, false);
         assert_eq!(p.rows, 9);
         assert_eq!(p.progress, "…and 11 more rows");
         assert_eq!(p.cells.iter().filter(|c| !c.is_empty()).count(), 27);
-        let p = render(&many, "item", 80, 20, Disclosure::Disclosed);
+        let p = render(&many, "item", 80, 20, Disclosure::Disclosed, false);
         assert_eq!(p.rows, 19);
         assert_eq!(p.progress, "rows 1 to 19 of 20");
-        let p = render(&many, "item", 80, 20, Disclosure::Selecting);
+        let p = render(&many, "item", 80, 20, Disclosure::Selecting, false);
         assert_eq!(p.rows, 20);
         assert_eq!(p.progress, "");
+    }
+
+    /// The search field of complete-and-search takes a row: with 23 rows
+    /// free the first list shows 11 rows, with the field 10 (fish shows
+    /// `/usr/bin/a` that way in a 24-row terminal); a search that leaves
+    /// nothing says so.
+    #[test]
+    fn search_field_takes_a_row() {
+        let many: Vec<Item> = (0..60).map(|i| Item { text: format!("item{i:02}-with-a-long-name-x"), desc: String::new() }).collect();
+        assert_eq!(render(&many, "item", 80, 23, Disclosure::First, false).rows, 11);
+        let p = render(&many, "item", 80, 23, Disclosure::First, true);
+        assert_eq!(p.rows, 10);
+        assert_eq!(p.progress, "…and 10 more rows");
+        assert_eq!(render(&[], "item", 80, 23, Disclosure::First, true).progress, "(no matches)");
+        assert_eq!(render(&[], "item", 80, 23, Disclosure::First, false).progress, "");
     }
 
     #[test]

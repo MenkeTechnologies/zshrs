@@ -20,7 +20,8 @@ typeset -g __fish_pager_rows=0 __fish_pager_cut
 
 local -a __fish_cw __fish_cd __fish_cs __fish_ce __fish_cdisp replace close opts run_w run_d run_opts
 local __fish_cf __fish_ck __fish_cu __fish_cq __fish_clist __fish_ct __fish_cqt __fish_crows __fish_cmore
-local lead i w key prev disclose was_cut=$__fish_pager_cut
+local lead i w key prev search was_cut=$__fish_pager_cut
+local -a disclose
 local line=$LBUFFER raw=$words[CURRENT] bare_word
 
 # while completing, zsh takes a word's unclosed quote out of $LBUFFER
@@ -32,11 +33,15 @@ bare_word=${raw/[\"\']/}
 
 # the TAB after a list: fish shows all of a list it cut short (-D), and with
 # all of it shown selects in it (-M)
-if [[ $compstate[old_list] == shown ]]; then
+if (( $+__fish_search )); then
+  # complete-and-search (__fish_complete_and_search): the list filtered by
+  # the search field, all of it once TAB has disclosed it
+  disclose=($__fish_search_disc -S "$__fish_search")
+elif [[ $compstate[old_list] == shown ]]; then
   [[ $was_cut == 1 ]] && disclose=-D || disclose=-M
 fi
 __fish_pager_cut=
-__fish_complete_query $disclose -- "$line" || return 1
+__fish_complete_query "${disclose[@]}" -- "$line" || return 1
 
 # compsys has moved `$`, `foo$` or `~` into $IPREFIX for a variable or a user
 # name; the query answers whole words, so the whole word is matched and, when
@@ -57,17 +62,26 @@ IPREFIX=
 # one it put in $IPREFIX (`"$US`)
 [[ -n $__fish_cqt && -z $compstate[quote] && $__fish_cu != 1 ]] && close=(-S "$__fish_cqt ")
 
+# the search field heads the pager: `search: ` and what is typed, underlined
+# and at least 12 columns wide
+if (( $+__fish_search )); then
+  search=$__fish_search
+  (( $#search < 12 )) && search=${(r:12:)search}
+  search=${search//\%/%%}
+  compadd -J fish-search -x "search: %U$search%u"
+fi
 # the matches go in fish's order (-V), each shown as its cell in fish's
 # pager (-d); one not listed (joined into another's cell, or in a row fish
-# has not disclosed) is hidden (-n) and, once the list is all shown, left
-# out, as fish's pager cannot select it. Consecutive matches taking the same
+# has not disclosed) is hidden (-n) and, once the list is all shown or while
+# searching, left out: fish's pager cannot select it, and zsh's menu
+# selection would list it. Consecutive matches taking the same
 # options go in together.
 _fish_complete_flush() {
   (( $#run_w )) && compadd -V fish "${run_opts[@]}" -d run_d -a run_w
   run_w=() run_d=()
 }
 for (( i = 1; i <= $#__fish_cw; i++ )); do
-  [[ -z $__fish_cdisp[i] && $disclose == -M ]] && continue
+  [[ -z $__fish_cdisp[i] && ( $disclose[1] == -M || $+__fish_search == 1 ) ]] && continue
   w=$__fish_cw[i]
   opts=()
   # a control character goes in as fish writes it (`\n`), not as zsh quotes it
@@ -102,6 +116,20 @@ __fish_pager_rows=$__fish_crows
 if [[ -n $__fish_cmore ]]; then
   compadd -J fish-more -x "${__fish_cmore//\%/%%}"
   [[ -z $disclose ]] && __fish_pager_cut=1
+fi
+if (( $+__fish_search )); then
+  # what the search left, for the widget
+  __fish_search_n=${#${__fish_cdisp:#}}
+  # while the list is cut short TAB discloses it, and ^A / ^E move in the
+  # search field rather than the list (the widget puts the menu's keys back
+  # when the selection ends)
+  [[ -n $__fish_cmore && -z $__fish_search_disc ]] && bindkey -M menuselect '^I' __fish_search_key
+  bindkey -M menuselect '^A' __fish_search_key
+  bindkey -M menuselect '^E' __fish_search_key
+  # the list stays up for a single match, and for none
+  compstate[list]='list force'
+  [[ $__fish_cf == 1 ]] && _files
+  return 0
 fi
 # fish lists several matches also after putting in what they share
 (( $#__fish_cw > 1 )) && compstate[list]="list ${${=compstate[list]}:#(list|autolist|ambiguous)}"

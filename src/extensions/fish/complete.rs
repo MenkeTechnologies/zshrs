@@ -192,6 +192,8 @@ pub(crate) fn escape(s: &str) -> String {
         return "''".to_string();
     }
     let plain = escape_for_insert(s);
+    // (the characters fish writes as a backslash escape, which no quotes can hold:
+    // \x1a and \x1c-\x1f it leaves inside quotes)
     let complex = s.chars().any(|c| matches!(c, '\x00'..='\x19' | '\x7f'));
     if plain == s || complex {
         return plain;
@@ -3402,16 +3404,29 @@ pub fn commandline_read(args: &[String], buffer: &str, cursor: usize) -> i32 {
 /// before `--`: the list after a second TAB / while selecting in it. Status 1
 /// when no fish definition covers the command.
 fn query_cmd(argv: &[String]) -> i32 {
-    // `-D`: the TAB after a list cut short; `-M`: selecting in the list
-    let opt = |o: &str| argv.iter().skip(1).take_while(|a| *a != "--").any(|a| a == o);
-    let disclosure = if opt("-M") {
-        pager::Disclosure::Selecting
-    } else if opt("-D") {
-        pager::Disclosure::Disclosed
-    } else {
-        pager::Disclosure::First
-    };
-    let text = argv.iter().skip(1).skip_while(|a| a.starts_with('-') && *a != "--").find(|a| *a != "--").cloned().unwrap_or_default();
+    // `-D`: the TAB after a list cut short; `-M`: selecting in the list;
+    // `-S NEEDLE`: the pager's search field holds NEEDLE (complete-and-search)
+    let mut disclosure = pager::Disclosure::First;
+    let mut search: Option<String> = None;
+    let mut args = argv.iter().skip(1).peekable();
+    while let Some(a) = args.peek() {
+        match a.as_str() {
+            "-M" => disclosure = pager::Disclosure::Selecting,
+            "-D" if disclosure == pager::Disclosure::First => disclosure = pager::Disclosure::Disclosed,
+            "-D" => {}
+            "-S" => {
+                args.next();
+                search = args.peek().map(|s| s.to_string());
+            }
+            "--" => {
+                args.next();
+                break;
+            }
+            _ => break,
+        }
+        args.next();
+    }
+    let text = args.next().cloned().unwrap_or_default();
     // (what is ranked, the whole word as typed, the completions)
     // `raw`: the word as it is in the line; `lead`: what a match that keeps the
     // word starts with (see [`sort_comps`])
@@ -3510,18 +3525,6 @@ fn query_cmd(argv: &[String]) -> i32 {
     // the quote the word left open: fish closes it after a match that ends
     // the word (reader.rs `completion_apply_to_command_line`)
     setsparam("__fish_cqt", &open_quote(&text).map(String::from).unwrap_or_default());
-    setaparam("__fish_cw", ans.comps.iter().map(|c| c.word.clone()).collect());
-    // zsh would quote a control character `$'\n'`, which fish reads as `$` and
-    // `\n`; such a match goes in escaped as fish escapes it
-    setaparam(
-        "__fish_ce",
-        ans.comps
-            .iter()
-            .map(|c| if c.word.chars().any(char::is_control) { escape_for_insert(&c.word) } else { String::new() })
-            .collect(),
-    );
-    setaparam("__fish_cd", ans.comps.iter().map(|c| c.desc.clone()).collect());
-    setaparam("__fish_cs", ans.comps.iter().map(|c| if c.no_space { "1" } else { "0" }.to_string()).collect());
     setsparam("__fish_cf", if ans.do_file { "1" } else { "0" });
     setsparam("__fish_ck", if ans.keep_order { "1" } else { "0" });
     setsparam("__fish_clist", if list_only { "1" } else { "0" });
@@ -3547,7 +3550,7 @@ fn query_cmd(argv: &[String]) -> i32 {
     } else {
         pager::pager_prefix(&if will_replace { common.to_string() } else { format!("{raw}{common}") })
     };
-    let items: Vec<pager::Item> = (0..ans.comps.len())
+    let mut items: Vec<pager::Item> = (0..ans.comps.len())
         .map(|i| pager::Item {
             text: if wants_prefix(i) {
                 format!("{prefix}{}", pager::escape_symbolic(&completion(i)[common.len()..]))
@@ -3557,12 +3560,44 @@ fn query_cmd(argv: &[String]) -> i32 {
             desc: ans.comps[i].desc.clone(),
         })
         .collect();
+    // fish `completion_info_passes_filter`: with the search field holding
+    // something, a match stays listed when the search finds it, fuzzily, in
+    // its description or in the match with the pager prefix before it;
+    // options sharing a cell (under `-`) stay or go together
+    if let Some(needle) = search.as_deref().filter(|n| !n.is_empty()) {
+        let descs: Vec<String> = items.iter().map(|it| pager::mangle_description(&it.desc)).collect();
+        let found: Vec<bool> = (0..items.len())
+            .map(|i| {
+                let shown = if wants_prefix(i) { items[i].text.clone() } else { format!("{prefix}{}", items[i].text) };
+                fuzzy_rank(needle, &descs[i]).is_some() || fuzzy_rank(needle, &shown).is_some()
+            })
+            .collect();
+        let keep: Vec<bool> = (0..items.len())
+            .map(|i| found[i] || (prefix == "-" && !descs[i].is_empty() && (0..items.len()).any(|j| found[j] && descs[j] == descs[i])))
+            .collect();
+        let mut k = keep.iter();
+        ans.comps.retain(|_| *k.next().unwrap());
+        let mut k = keep.iter();
+        items.retain(|_| *k.next().unwrap());
+    }
+    setaparam("__fish_cw", ans.comps.iter().map(|c| c.word.clone()).collect());
+    // zsh would quote a control character `$'\n'`, which fish reads as `$` and
+    // `\n`; such a match goes in escaped as fish escapes it
+    setaparam(
+        "__fish_ce",
+        ans.comps
+            .iter()
+            .map(|c| if c.word.chars().any(char::is_control) { escape_for_insert(&c.word) } else { String::new() })
+            .collect(),
+    );
+    setaparam("__fish_cd", ans.comps.iter().map(|c| c.desc.clone()).collect());
+    setaparam("__fish_cs", ans.comps.iter().map(|c| if c.no_space { "1" } else { "0" }.to_string()).collect());
     // the pager has the terminal's rows less those of the prompt and the line
     // (fish screen.rs `pager_available_height`)
     let columns = crate::ported::utils::adjustcolumns();
     let line_rows = crate::ported::zle::zle_refresh::NLNCT.load(std::sync::atomic::Ordering::Relaxed).max(1) as usize;
     let rows = crate::ported::utils::adjustlines().saturating_sub(line_rows);
-    let page = pager::render(&items, &prefix, columns, rows, disclosure);
+    let page = pager::render(&items, &prefix, columns, rows, disclosure, search.is_some());
     setaparam("__fish_cdisp", page.cells);
     setsparam("__fish_crows", &page.rows.to_string());
     setsparam("__fish_cmore", &page.progress);
