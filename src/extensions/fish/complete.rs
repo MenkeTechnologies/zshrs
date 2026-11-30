@@ -1930,6 +1930,7 @@ pub(crate) struct FishData {
     pub dirs: [String; 4],
     extra_completions: String,
     extra_functions: String,
+    extra_conf: String,
     files: HashSet<String>,
     /// the same, in the order `status list-files` gives them
     listed: Vec<String>,
@@ -2008,7 +2009,7 @@ pub(crate) fn fish_data() -> Option<&'static FishData> {
             .map_or(0, |d| d.as_secs());
         let cache = zshrs_home().join("fish-data").join(format!("{}-{stamp}", meta.len()));
         // the index names its lines' layout: a new layout is a new file
-        let index = cache.join("index-2");
+        let index = cache.join("index-3");
         let text = match std::fs::read_to_string(&index) {
             Ok(t) => t,
             Err(_) => {
@@ -2017,7 +2018,7 @@ pub(crate) fn fish_data() -> Option<&'static FishData> {
                     &[
                         "echo $__fish_sysconf_dir; echo $__fish_data_dir; echo $__fish_help_dir; echo $__fish_man_dir; echo $__fish_bin_dir; \
                          status get-file __fish_build_paths.fish 2>/dev/null | source; \
-                         echo $__extra_completionsdir; echo $__extra_functionsdir; status list-files",
+                         echo $__extra_completionsdir; echo $__extra_functionsdir; echo $__extra_confdir; status list-files",
                     ],
                 )?;
                 write_atomic(&index, &out);
@@ -2032,6 +2033,7 @@ pub(crate) fn fish_data() -> Option<&'static FishData> {
         }
         let extra_completions = lines.next()?.to_string();
         let extra_functions = lines.next()?.to_string();
+        let extra_conf = lines.next()?.to_string();
         let listed: Vec<String> = lines.map(str::to_string).collect();
         Some(FishData {
             exe,
@@ -2040,6 +2042,7 @@ pub(crate) fn fish_data() -> Option<&'static FishData> {
             dirs,
             extra_completions,
             extra_functions,
+            extra_conf,
             files: listed.iter().cloned().collect(),
             listed,
         })
@@ -2101,7 +2104,9 @@ fn status_file(argv: &[String]) -> i32 {
     }
 }
 
-/// fish's default `fish_function_path` / `fish_complete_path` (share/config.fish).
+/// fish's default `fish_function_path` / `fish_complete_path` (share/config.fish),
+/// with the vendor dirs config.fish keeps in `$__fish_vendor_*dirs` and its empty
+/// `$__fish_added_user_paths`.
 /// fish's `share/config.fish` sets `$fish_function_path` and `$fish_complete_path`
 /// to these defaults before the user's configuration runs, so a `set -p
 /// fish_complete_path ~/x` there adds to them; `--no-config` (`-f`) leaves them
@@ -2118,13 +2123,32 @@ pub(crate) fn search_path_assignments() -> String {
             let dirs: Vec<String> = default_search_path(kind).iter().map(q).collect();
             format!("typeset -ga {var}=({})\n", dirs.join(" "))
         })
+        .chain(["completions", "functions", "conf"].iter().map(|kind| {
+            let dirs: Vec<String> = vendor_dirs(kind).iter().map(q).collect();
+            format!("typeset -ga __fish_vendor_{kind}dirs=({})\n", dirs.join(" "))
+        }))
+        .chain(std::iter::once("typeset -ga __fish_added_user_paths=()\n".to_string()))
         .collect()
 }
 
 fn default_search_path(kind: &str) -> Vec<String> {
     let config = format!("{}/fish", env_dir("XDG_CONFIG_HOME", ".config"));
-    let user_data = format!("{}/fish", env_dir("XDG_DATA_HOME", ".local/share"));
     let cache = format!("{}/fish", env_dir("XDG_CACHE_HOME", ".cache"));
+    let mut out = vec![format!("{config}/{kind}")];
+    if let Some(d) = fish_data() {
+        out.push(format!("{}/{kind}", d.sysconf));
+    }
+    out.extend(vendor_dirs(kind));
+    if kind == "completions" {
+        out.push(format!("{cache}/generated_completions"));
+    }
+    out
+}
+
+/// config.fish's `$__fish_vendor_{kind}dirs` (`completions`, `functions` or `conf`):
+/// the user's data dir, each of `$XDG_DATA_DIRS`, then the build's own vendor dir.
+fn vendor_dirs(kind: &str) -> Vec<String> {
+    let user_data = format!("{}/fish", env_dir("XDG_DATA_HOME", ".local/share"));
     let xdg: Vec<String> = match std::env::var("XDG_DATA_DIRS") {
         Ok(v) if !v.is_empty() => v
             .split(':')
@@ -2133,22 +2157,18 @@ fn default_search_path(kind: &str) -> Vec<String> {
             .collect(),
         _ => vec!["/usr/local/share/fish".to_string(), "/usr/share/fish".to_string()],
     };
-    let vendor = if kind == "functions" { "vendor_functions.d" } else { "vendor_completions.d" };
-    let mut out = vec![format!("{config}/{kind}")];
-    let data = fish_data();
-    if let Some(d) = data {
-        out.push(format!("{}/{kind}", d.sysconf));
-    }
-    out.push(format!("{user_data}/{vendor}"));
+    let vendor = format!("vendor_{kind}.d");
+    let mut out = vec![format!("{user_data}/{vendor}")];
     out.extend(xdg.iter().map(|d| format!("{d}/{vendor}")));
-    if let Some(d) = data {
-        let extra = if kind == "functions" { &d.extra_functions } else { &d.extra_completions };
+    if let Some(d) = fish_data() {
+        let extra = match kind {
+            "functions" => &d.extra_functions,
+            "completions" => &d.extra_completions,
+            _ => &d.extra_conf,
+        };
         if !extra.is_empty() && !out.contains(extra) {
             out.push(extra.clone());
         }
-    }
-    if kind == "completions" {
-        out.push(format!("{cache}/generated_completions"));
     }
     out
 }

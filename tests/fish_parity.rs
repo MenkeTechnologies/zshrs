@@ -628,3 +628,34 @@ fn errors_are_reported_as_fish_reports_them() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(got, want, "stdout and stderr differ from fish");
 }
+
+/// With its configuration (no `-f`), as fish without `--no-config`: share/config.fish's
+/// globals (`__fish_vendor_*dirs`, `__fish_added_user_paths`) are listed, the session is
+/// not private (`fish_private_mode` and `fish_history` unset, `history merge` succeeds),
+/// and the user's LC_ALL is listed with its value.
+#[test]
+fn variable_listing_matches_fish_with_its_configuration() {
+    let Some(reference) = fish() else { return };
+    let home = scratch("listing-home");
+    let script = "set -L | string match -rv '^fish_pid '; set -q fish_private_mode; echo $status; \
+                  set -q fish_history; echo $status; history merge; echo $status; complete -C 'env LC_A'";
+    let listing = |bin: &Path, args: &[&str]| {
+        let out = Command::new(bin)
+            .args(args)
+            .args(["-c", script])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("LC_ALL", "C.UTF-8")
+            .current_dir(&home)
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn shell");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let want = listing(&reference, &[]);
+    let got = listing(Path::new(env!("CARGO_BIN_EXE_zshrs")), &["--fish"]);
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(want.contains("\n__fish_vendor_confdirs "), "fish lists no vendor dirs:\n{want}");
+    assert_eq!(got, want, "zshrs and fish list different variables");
+}

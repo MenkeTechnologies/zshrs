@@ -170,10 +170,13 @@ status() {
     *) print -u2 -r -- "status $1: invalid subcommand"; return 2 ;;
   esac
 }
+# sort the arguments by code point, as fish sorts variable names, into the caller's
+# __srt (the C collation is local to this function: the listing shows the user's LC_ALL)
+__fish_cpsort() { local LC_ALL=C; __srt=("${(@o)@}") }
 __fish_set_list() {
   # locals are `__`-prefixed: they show up in $parameters while this runs and are skipped
-  local __sc= __nm= __ex= __lg= __n __k __line __v __t __fish_ev LC_ALL=C   # fish sorts names by code point
-  local -a __vals __out __in
+  local __sc= __nm= __ex= __lg= __n __k __line __v __t __fish_ev
+  local -a __vals __out __in __srt
   local __hasin=
   for __k; do [[ $__k == --in=* ]] && __hasin=1; done
   for __k; do
@@ -196,14 +199,15 @@ __fish_set_list() {
     __fish_uvar_list ${__nm:+-n} ${__ex:+-x} ${__lg:+-L}
     return 0
   fi
-  for __n in ${(ok)parameters}; do
+  __fish_cpsort "${(@k)parameters}"
+  for __n in "${__srt[@]}"; do
     __k=$__n
     case $__n in
       _fl_top_*) __k=${__n#_fl_top_}; [[ $__sc == g ]] && continue; [[ -n $__hasin ]] && continue ;;
       _fl<->_*) __k=${__n#_fl<->_}; [[ $__sc == g ]] && continue; [[ -n $__hasin && -z ${__in[(r)$__n]} ]] && continue ;;
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
-      __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|LC_ALL|__vals|__out|__in|__hasin|__virtual|__fn|__fv) continue ;;
+      __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__srt|__hasin|__virtual|__fn|__fv) continue ;;
       __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
       __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
@@ -249,7 +253,7 @@ __fish_set_list() {
     if (( ${#__fish_av} > 1 )) || [[ -n ${__fish_av[1]-} ]]; then
       __fish_escape_var "${__fish_av[@]}"; __out+=("argv $__fish_ev")
     else __out+=(argv); fi
-    __out=("${(@o)__out}")
+    __fish_cpsort "${__out[@]}"; __out=("${__srt[@]}")
   fi
   if [[ $__sc != l ]]; then
     # variables fish has that no zsh parameter stands for
@@ -258,11 +262,13 @@ __fish_set_list() {
       __fish_config_dir ${__fish_config_dir[1]} __fish_data_dir ${__fish_data_dir[1]}
       __fish_help_dir ${__fish_help_dir[1]} __fish_man_dir ${__fish_man_dir[1]}
       __fish_sysconf_dir ${__fish_sysconf_dir[1]} __fish_user_data_dir ${__fish_user_data_dir[1]}
-      argv '' fish_bind_mode default fish_history '' fish_killring ''
-      fish_private_mode 1 fish_terminal_color_theme '' history '' hostname ${HOST%%.*}
+      argv '' fish_bind_mode default fish_killring ''
+      fish_terminal_color_theme '' history '' hostname ${HOST%%.*}
       pipestatus 0 status 0 status_generation 0 COLUMNS ${COLUMNS:-80} LINES ${LINES:-24}
       EUID $EUID IFS x
     )
+    (( ${+__fish_virt_fish_private_mode} )) && __virtual[fish_private_mode]=${__fish_virt_fish_private_mode[1]-}
+    (( ${+__fish_virt_fish_history} )) && __virtual[fish_history]=${__fish_virt_fish_history[1]-}
     for __k in ${(k)__virtual}; do
       [[ -n $__ex ]] && continue
       (( ${+__out[(r)$__k]} )) && continue
@@ -277,7 +283,7 @@ __fish_set_list() {
     # fish lists SHLVL among the exported variables (no value) even when it
     # inherited none and a non-interactive shell left it unset
     [[ -n $__ex ]] && (( ! ${+SHLVL} )) && __out+=(SHLVL)
-    __out=("${(@o)__out}")
+    __fish_cpsort "${__out[@]}"; __out=("${__srt[@]}")
   fi
   (( ${#__out} )) && print -rl -- "${(@)__out}"
   return 0
@@ -338,7 +344,10 @@ for __n in path cdpath fpath manpath mailpath module_path signals options comman
 done
 unset __n
 # variables fish always has that no zsh parameter stands for: readable through `$$name`
-typeset -ga __fish_virt_status_generation=(0) __fish_virt_fish_killring=() __fish_virt_history=() __fish_virt_fish_bind_mode=(default) __fish_virt_fish_private_mode=(1) __fish_virt_fish_history=('') __fish_virt_IFS=($'\n \t')
+typeset -ga __fish_virt_status_generation=(0) __fish_virt_fish_killring=() __fish_virt_history=() __fish_virt_fish_bind_mode=(default) __fish_virt_IFS=($'\n \t')
+# `--no-config` (`-f`) is also fish's private mode: fish_private_mode is 1 and
+# fish_history empty; otherwise neither is set
+[[ -o rcs ]] || typeset -ga __fish_virt_fish_private_mode=(1) __fish_virt_fish_history=('')
 __fish_zmap+=(fish_history __fish_virt_fish_history IFS __fish_virt_IFS status '?' status_generation __fish_virt_status_generation fish_killring __fish_virt_fish_killring history __fish_virt_history fish_bind_mode __fish_virt_fish_bind_mode fish_private_mode __fish_virt_fish_private_mode)
 (( COLUMNS )) || COLUMNS=80
 (( LINES )) || LINES=24
@@ -597,12 +606,13 @@ __fish_set_dynamic() {
   # the variables fish always has, bar `_` and the terminal colour theme
   if [[ -n $query ]]; then
     case $n in
-      status|status_generation|fish_killring|fish_history|fish_bind_mode|fish_private_mode|history|pipestatus|hostname|fish_pid|COLUMNS|LINES|EUID|IFS) return 0 ;;
+      status|status_generation|fish_killring|fish_bind_mode|history|pipestatus|hostname|fish_pid|COLUMNS|LINES|EUID|IFS) return 0 ;;
       _|fish_terminal_color_theme) return 1 ;;
     esac
   fi
   case $n in
     PATH) n=path ;; CDPATH) n=cdpath ;; MANPATH) n=manpath ;; hostname) n=HOST ;;
+    fish_history|fish_private_mode) n=__fish_virt_$n ;;
     path|cdpath|fpath|manpath|mailpath|module_path|signals|options|commands|functions|aliases|parameters|history|widgets|keymaps|modules|nameddirs|userdirs|galiases|saliases|funcstack|jobtexts|builtins|reswords|status|prompt|psvar|watch) n=_fish_v_$n ;;
   esac
   # a local in view (`__fish_lm`, emit.rs `dynamic_names`), unless the global is asked for;
@@ -830,7 +840,8 @@ functions() {
     return 0
   fi
   if [[ -n $e ]]; then for a in $n; do unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnlines[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
-  if (( ! ${#n} )); then print -rl -- ${(ko)functions}; return 0; fi
+  # no names lists them, as -n does
+  if (( ! ${#n} )); then __fish_function_names ${alln:+-a}; return 0; fi
   for a in $n; do
     if [[ -n $details ]] && ! { (( $+functions[$a] )) || __fish_autoload_ok $a }; then
       if [[ -n $verbose ]]; then print -rl -- n/a n/a 0 n/a n/a; else print -r -- n/a; fi
@@ -1252,7 +1263,8 @@ __fish_builtin_history() {
       __fish_history_print $color "${hits[@]}" ;;
     append) shift; __fish_hist_app+=("$*"); print -s -r -- "$*" 2>/dev/null; return 0 ;;
     save) builtin fc -W 2>/dev/null; return 0 ;;
-    merge) [[ -o interactive ]] || { print -u2 -r -- "history: can't merge history in private mode"; return 2; }
+    merge) (( ${+__fish_virt_fish_private_mode} )) && { print -u2 -r -- "history: can't merge history in private mode"; return 2; }
+      [[ -o interactive ]] || return 0
       builtin fc -R 2>/dev/null; return 0 ;;
     clear)
       __fish_history_delete --all

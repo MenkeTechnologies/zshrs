@@ -320,7 +320,7 @@ impl Emitter {
                     "argv" => "1".to_string(),
                     // fish's own variables, which no zsh parameter stands for (`_` is not set)
                     "_" => "0".to_string(),
-                    "status" | "status_generation" | "fish_killring" | "fish_history" | "fish_bind_mode" | "fish_private_mode" | "history"
+                    "status" | "status_generation" | "fish_killring" | "fish_bind_mode" | "history"
                     | "pipestatus" | "hostname" | "fish_pid" | "COLUMNS" | "LINES" | "EUID" | "IFS"
                         if zn == zname(&n) =>
                     {
