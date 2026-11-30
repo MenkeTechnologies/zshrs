@@ -16,7 +16,7 @@
 //! export arrays; a list is joined with `:` for names ending in `PATH` and
 //! with a space otherwise, which is also what fish puts in the environment.
 
-use super::parse::{index_has_brace_space, Cmd, Conn, DPart, Job, Loc, Part, Pipe, Redir, Script, Stmt, VarRef, Word};
+use super::parse::{index_has_brace_space, index_is_invalid, Cmd, Conn, DPart, Job, Loc, Part, Pipe, Redir, Script, Stmt, VarRef, Word};
 
 /// Lowercase fish variable names that collide with zsh special parameters. A fish
 /// `for path in $list` must not rewrite `$PATH`, so these live under a prefix.
@@ -1039,7 +1039,7 @@ impl Emitter {
         }) {
             "array indices start at 1, not 0."
         } else if parts().any(|p| match p {
-            Part::Var(v) => index_has_brace_space(v),
+            Part::Var(v) => index_has_brace_space(v) || index_is_invalid(v),
             // a substituted command's index takes numbers and `..` only
             Part::Cmd(_, Some(toks), _) => toks.iter().any(|t| !t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.')),
             _ => false,

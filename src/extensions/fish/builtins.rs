@@ -2384,6 +2384,29 @@ fn math(args: &[String]) -> i32 {
         Ok(o) => o,
         Err(e) => return err("math", &e),
     };
+    // math.rs: a scale is `max` or 0 to 15, a base is hex or octal (16, 8), and a scale
+    // other than 0 only goes with base 10
+    let scale_opt = match o.val('s') {
+        None => None,
+        Some("max") => Some(15),
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if (0..=15).contains(&n) => Some(n as usize),
+            _ => {
+                eprintln!("math: {v}: invalid scale");
+                return 2;
+            }
+        },
+    };
+    if let Some(b) = o.val('b') {
+        if !matches!(b, "hex" | "16" | "octal" | "8") {
+            eprintln!("math: {b}: invalid base value");
+            return 2;
+        }
+        if scale_opt.is_some_and(|n| n != 0) {
+            eprintln!("math: invalid option combination, non-zero scale value only valid for base 10");
+            return 2;
+        }
+    }
     // math.rs: the operands, or the lines of a redirected stdin instead, joined by spaces
     let expr = if stdin_redirected() { inputs(&[], false).join(" ") } else { o.rest.join(" ") };
     if expr.is_empty() {
@@ -2392,7 +2415,7 @@ fn math(args: &[String]) -> i32 {
     }
     match eval_math(&expr) {
         Ok(v) => {
-            let scale = o.num('s').map_or(6, |s| s.clamp(0, 15) as usize);
+            let scale = scale_opt.unwrap_or(6);
             match format_math(v, scale, o.val('b')) {
                 Some(s) => {
                     println!("{s}");

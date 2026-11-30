@@ -963,7 +963,12 @@ impl Parser {
                         t.push(n);
                         self.i += 1;
                     }
-                    parts.push(Part::Raw(t));
+                    // fish has no `~+` / `~-` (zsh's PWD and OLDPWD): they stay as written
+                    if t == "~-" || (t == "~" && self.peek() == Some('+')) {
+                        parts.push(Part::Lit(t));
+                    } else {
+                        parts.push(Part::Raw(t));
+                    }
                 }
                 '{' if self.brace_unclosed() => {
                     return Err("fish: Unexpected end of string, incomplete parameter expansion".to_string());
@@ -1366,6 +1371,26 @@ fn mark_brace_spaces(body: &str) -> String {
 /// neither whitespace nor a number, the expansion error "Invalid index value".
 pub fn index_has_brace_space(v: &VarRef) -> bool {
     v.index.as_ref().is_some_and(|ix| ix.iter().any(|t| t.contains(BRACE_SPACE)))
+}
+
+/// An index fish's `parse_slice` cannot read: a literal that is not a number or a `..` range
+/// (`$x[a]`, `$x[1,2]`); one that names a variable is judged by what it expands to.
+pub fn index_is_invalid(v: &VarRef) -> bool {
+    let number = |t: &str| {
+        let t = t.strip_prefix('-').unwrap_or(t);
+        t.chars().all(|c| c.is_ascii_digit())
+    };
+    v.index.as_ref().is_some_and(|ix| {
+        ix.iter().any(|t| {
+            if t.contains('(') || t.contains(BRACE_SPACE) {
+                return false;
+            }
+            if t.contains('$') {
+                return false;
+            }
+            !t.split("..").all(number)
+        })
+    })
 }
 
 /// A part inside a literal brace group gets its spaces back.
