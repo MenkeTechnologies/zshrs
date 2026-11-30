@@ -40,6 +40,11 @@ fn run(argv: &[String]) -> i32 {
                 &text,
             )
         }
+        // a completion's `-a` list, which the completer runs as an argument of
+        // `__fish_cl_words` (complete.rs `ShellEval::args`): fish expands it with
+        // no command around it, so a substitution failing there reports only its
+        // own error, not the command it was an argument of
+        "cmdsub" if arg(6).starts_with("__fish_cl_words ") => return 0,
         "cmdsub" => {
             // expand.rs:933-977: the message for the substitution's status
             let msg = match num(2) {

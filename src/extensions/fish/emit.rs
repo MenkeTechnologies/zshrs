@@ -718,7 +718,12 @@ impl Emitter {
                     return err;
                 }
                 let v = var.text().map(|t| self.zn(&t)).unwrap_or_else(|| "_fish_v".into());
+                // a wildcard that matches nothing leaves the list without it, not an
+                // error (fish `for`); `null_glob_loop` covers the words in the list, and
+                // `null_glob` the ones put together ahead of it (`$dir*`, hoisted)
+                let lenient = std::mem::replace(&mut self.null_glob, true);
                 let items: Vec<String> = list.iter().map(|w| self.word_list(w)).collect();
+                self.null_glob = lenient;
                 // a loop variable is local to the function, even when a global of that name
                 // exists; a list that reads the variable itself must see the outer value first
                 let local_var = self.fn_depth > 0 && !v.starts_with("_fish") && !items.iter().any(|i| reads_var(i, &v));
@@ -1445,7 +1450,10 @@ impl Emitter {
                 if word.is_empty() {
                     word.push_str("''");
                 }
-                if self.null_glob && alt.iter().any(|p| matches!(p, Part::Raw(r) if r.starts_with('*'))) {
+                // put together ahead of the command, a wildcard matching nothing must
+                // not stop the script (zsh's NOMATCH): the command's own wildcard test
+                // reports it as fish does, and `set`, `count` and `for` take it as none
+                if alt.iter().any(|p| matches!(p, Part::Raw(r) if r.starts_with('*'))) {
                     word.push_str("(N)");
                 }
                 word
