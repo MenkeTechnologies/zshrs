@@ -725,6 +725,8 @@ typeset -gA __fish_erased
 # defines yet is autoloaded first, as fish would
 __fish_inproc() {
   if (( ! ${+functions[$1]} && ! ${+commands[$1]} && ! ${+builtins[$1]} )); then __fish_autoload_ok $1 2>/dev/null; fi
+  # (a stand-in's first call loads fish's metadata, which a forked stage would lose)
+  (( ${+__fish_standin_body[$1]} )) && __fish_standin_meta $1
   __fish_gsets $1
 }
 # does function $1 set a global, itself or through a function it calls?
