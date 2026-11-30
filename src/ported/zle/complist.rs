@@ -6357,6 +6357,24 @@ pub fn domenuselect(
             || name == "up-line-or-search"
             || name == "vi-up-line-or-history"
         {
+            // !!! RUST-ONLY — not in complist.c. `zshrs --fish`: up from the
+            // first match of fish's pager (its first row and column) ends the
+            // selection, the word back as typed and the list still shown
+            // unselected (fish reader.rs UpLine: `selection_is_at_top` →
+            // SelectionMotion::Deselect). `broken = 2` is the exit that keeps
+            // the list (`after_complete`'s ret 3 restores the line only);
+            // `__fish_deselected` tells the preamble's up/down widgets that
+            // the next up or down selects again.
+            if crate::extensions::emulation_startup::fish_mode()
+                && gcell(p).and_then(|g| g.name.clone()).as_deref() == Some("fish")
+                && cell(p).is_some_and(|m| m.rnum == 1)
+            {
+                MSELECT.store(-1, Ordering::SeqCst);
+                crate::ported::params::setsparam("__fish_deselected", "1");
+                acc = 0;
+                broken = 2;
+                break;
+            }
             // c:2849-2884
             mode = 0;
             wrap = 0;

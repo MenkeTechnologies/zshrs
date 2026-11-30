@@ -332,6 +332,73 @@ pub fn forced_rows(group: Option<&str>) -> Option<usize> {
     crate::ported::params::getsparam("__fish_pager_rows")?.parse().ok().filter(|&r| r > 0)
 }
 
+/// fish reader.rs `command_ends_paging` for the zle widgets that do what
+/// fish's commands do: editing the line or moving by words or lines, the
+/// history searches, cancel. Completion, moving by characters, up and down
+/// and repainting leave the pager up.
+fn ends_paging(widget: &str) -> bool {
+    matches!(
+        widget.trim_start_matches('.'),
+        "self-insert"
+            | "self-insert-unmeta"
+            | "bracketed-paste"
+            | "backward-delete-char"
+            | "vi-backward-delete-char"
+            | "delete-char"
+            | "delete-char-or-list"
+            | "kill-line"
+            | "backward-kill-line"
+            | "kill-whole-line"
+            | "kill-buffer"
+            | "kill-word"
+            | "backward-kill-word"
+            | "vi-kill-word"
+            | "yank"
+            | "yank-pop"
+            | "transpose-chars"
+            | "transpose-words"
+            | "up-case-word"
+            | "down-case-word"
+            | "capitalize-word"
+            | "beginning-of-line"
+            | "end-of-line"
+            | "forward-word"
+            | "emacs-forward-word"
+            | "vi-forward-word"
+            | "vi-forward-blank-word"
+            | "backward-word"
+            | "emacs-backward-word"
+            | "vi-backward-word"
+            | "vi-backward-blank-word"
+            | "beginning-of-buffer-or-history"
+            | "end-of-buffer-or-history"
+            | "undo"
+            | "redo"
+            | "history-search-backward"
+            | "history-search-forward"
+            | "history-beginning-search-backward"
+            | "history-beginning-search-forward"
+            | "history-incremental-search-backward"
+            | "history-incremental-search-forward"
+            | "history-incremental-pattern-search-backward"
+            | "history-incremental-pattern-search-forward"
+            | "send-break"
+            | "__fish_cancel"
+    )
+}
+
+/// Before zle runs the widget bound to a key: fish takes its pager down
+/// when the command ends paging, so a list zsh would leave on screen goes
+/// and the next TAB completes afresh.
+pub fn end_paging(widget: &str) {
+    use crate::ported::zle::zle_refresh::{CLEARLIST, LISTSHOWN};
+    use std::sync::atomic::Ordering;
+    if LISTSHOWN.load(Ordering::Relaxed) != 0 && ends_paging(widget) {
+        CLEARLIST.store(1, Ordering::Relaxed);
+        crate::ported::zle::zle_h::invalidatelist();
+    }
+}
+
 use super::set_color::{transition, Face};
 
 /// The face a list of colour variables gives (fish `resolve_spec_uncached`):

@@ -1821,6 +1821,30 @@ if [[ -o interactive ]]; then
   zle -N __fish_complete_and_search
   bindkey -M emacs '^[[Z' __fish_complete_and_search
   bindkey -M viins '^[[Z' __fish_complete_and_search
+  # up from the first match ends the selection with the list still shown
+  # (complist sets __fish_deselected); the up or down after that selects
+  # again, the last match or the first (fish reader.rs UpLine/DownLine with a
+  # pager shown but nothing selected); otherwise they move through history
+  __fish_pager_updown() {
+    if [[ -n $__fish_deselected && $LASTWIDGET == (complete-word|reverse-menu-complete|__fish_menu_select|__fish_complete_and_search) ]]; then
+      __fish_deselected=
+      [[ $WIDGET == *up-* ]] && zle -U $'\e[Z'
+      zle __fish_menu_select
+    else
+      zle ${WIDGET#__fish_pager_}
+    fi
+  }
+  # the pager's state between completions (_fish_complete, complist), made
+  # here so `set -n` counts them among the shell's own
+  typeset -g __fish_pager_rows=0 __fish_pager_cut __fish_deselected
+  zle -N __fish_pager_up-line-or-history __fish_pager_updown
+  zle -N __fish_pager_down-line-or-history __fish_pager_updown
+  for __n in emacs viins; do
+    bindkey -M $__n '^[[A' __fish_pager_up-line-or-history
+    bindkey -M $__n '^[OA' __fish_pager_up-line-or-history
+    bindkey -M $__n '^[[B' __fish_pager_down-line-or-history
+    bindkey -M $__n '^[OB' __fish_pager_down-line-or-history
+  done
   # fish's escape is `cancel`: it closes the pager and drops the suggestion, and the line stays
   __fish_cancel() { POSTDISPLAY=; zle -R }
   zle -N __fish_cancel

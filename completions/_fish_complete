@@ -12,7 +12,7 @@
 
 # the rows fish's pager shows, for the list zsh draws (calclist reads it on
 # every redraw); none until this completion lists something
-typeset -g __fish_pager_rows=0 __fish_pager_cut
+typeset -g __fish_pager_rows=0 __fish_pager_cut __fish_deselected=
 # where the cursor is (command word, argument, variable, user) is decided from
 # the fish text itself: zsh strips precommands (`command`, `builtin`, `exec`)
 # from $words, fish does not

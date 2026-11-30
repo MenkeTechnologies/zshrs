@@ -1337,6 +1337,12 @@ pub fn zlecore() {
         // Native ZLE effects (extensions/zle_fx.rs) get first refusal: suggestion
         // accept and history-search keys are handled without running the widget,
         // the way fish's reader commands intercept before readline dispatch.
+        // !!! RUST-ONLY — not in zle_main.c. `zshrs --fish`: a key whose
+        // command ends fish's paging takes the completion list down first
+        // (fish reader.rs `command_ends_paging` → `clear_pager`).
+        if crate::extensions::emulation_startup::fish_mode() {
+            crate::fish::pager::end_paging(&thingy.nam);
+        }
         if crate::zle_fx::on_pre_widget(&thingy.nam) {
             // handled natively
         } else if let Some(widget) = &current_widget {
