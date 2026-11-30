@@ -171,6 +171,10 @@ fn env_fixups() -> String {
     );
     out.push_str(&install_dirs());
     out.push_str(&complete::search_path_assignments());
+    let standins = complete::standin_names();
+    if !standins.is_empty() {
+        out.push_str(&format!("__fish_standin_wrap {}\n", standins.join(" ")));
+    }
     if !extras.is_empty() {
         // one statement each: a failure on one must not skip the rest
         for n in &extras {
@@ -307,7 +311,7 @@ mod tests {
         let out = t("echo *.txt ?x");
         assert_eq!(
             out,
-            "{ __fish_gs=$?; if ! () { setopt localoptions nullglob; set -- *.txt; (( $# )) } \"$@\"; then __fish_xerr=124; __fish_error wildcard 1 5 5 'echo *.txt ?x'; __fish_ret 124; else __fish_ret $__fish_gs; echo *.txt '?x'\nfi; }"
+            "{ __fish_gs=$?; if () { setopt localoptions nullglob; set -- *.txt; (( ! $# )) } \"$@\" && () { set -- '*'.txt; (( $# )) } \"$@\"; then __fish_xerr=124; __fish_error wildcard 1 5 5 'echo *.txt ?x'; __fish_ret 124; else __fish_ret $__fish_gs; echo *.txt '?x'\nfi; }"
         );
     }
 

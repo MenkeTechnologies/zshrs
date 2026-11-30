@@ -2822,6 +2822,15 @@ fn preamble_functions() -> &'static HashSet<String> {
     })
 }
 
+/// The preamble's stand-ins for functions the installed fish ships
+/// (`functions/history.fish`, ...), in name order.
+pub(crate) fn standin_names() -> Vec<String> {
+    let Some(d) = fish_data() else { return Vec::new() };
+    let mut names: Vec<String> = preamble_functions().iter().filter(|n| d.files.contains(&format!("functions/{n}.fish"))).cloned().collect();
+    names.sort();
+    names
+}
+
 /// The entries of the directory `prefix` names that the typed last component
 /// matches (fish's fuzzy match: case-insensitive prefixes, substrings, ...;
 /// the caller keeps the best kind). Dot entries only when a dot is typed.

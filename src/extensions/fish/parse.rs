@@ -734,7 +734,12 @@ impl Parser {
     fn cmd_switch(&mut self) -> PResult<Cmd> {
         self.eat_kw("switch");
         self.skip_blank();
-        let subject = self.word()?.ok_or("fish: switch: Expected exactly one argument")?;
+        let at = self.i;
+        let mut subject = self.word()?.ok_or("fish: switch: Expected exactly one argument")?;
+        // (its errors point at it)
+        if subject.loc.is_none() {
+            subject.loc = Some(Box::new(self.loc(at, self.i)));
+        }
         let mut cases = Vec::new();
         loop {
             self.skip_separators();

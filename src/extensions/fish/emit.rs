@@ -764,7 +764,28 @@ impl Emitter {
                 if let Some(err) = Self::index_error(std::slice::from_ref(subject)) {
                     return err;
                 }
-                let mut out = format!("case {} in\n", self.word_scalar(subject));
+                // the subject is expanded as an argument is: a wildcard matching nothing
+                // is fish's wildcard error (status 124) unless the word's variables were
+                // empty, and more than one value is an error (status 2,
+                // parse_execution.rs `run_switch_statement`)
+                let list = self.word_list(subject);
+                let words = self.word_list(&literal_wildcards(subject));
+                let at = subject.loc.as_deref().cloned().unwrap_or_default();
+                let place = format!("{} {} {} {}", at.line, at.col, at.len, squote(&at.text));
+                let mut out = String::from("{ __fish_sws=$?; ");
+                if has_glob(std::slice::from_ref(subject)) {
+                    out.push_str(&format!(
+                        "() {{ setopt localoptions nullglob; __fish_swv=({list}) }} \"$@\"\n\
+                         if (( ! ${{#__fish_swv}} )) && () {{ set -- {words}; (( $# )) }} \"$@\"; then \
+                         __fish_xerr=124; __fish_error wildcard {place}; __fish_ret 124; el"
+                    ));
+                } else {
+                    out.push_str(&format!("__fish_swv=({list})\n"));
+                }
+                out.push_str(&format!(
+                    "if (( ${{#__fish_swv}} > 1 )); then __fish_error switch ${{#__fish_swv}} {place}; __fish_ret 2; else __fish_ret $__fish_sws\n\
+                     case ${{__fish_swv[1]-}} in\n"
+                ));
                 // with no case matched, or an empty one, `$status` stays as it was
                 // (parse_execution.rs `run_switch_statement` runs no job then)
                 for (pats, body) in cases {
@@ -775,6 +796,7 @@ impl Emitter {
                 }
                 out.push_str("(*) __fish_ret $? ;;\nesac");
                 out.push_str(&self.redirs(redirs));
+                out.push_str("\nfi; }");
                 out
             }
             Cmd::Function { header, body, src, lines, line } => self.function(header, body, src, lines, *line),
@@ -805,15 +827,34 @@ impl Emitter {
         match w.text() {
             // (an empty pattern matches the empty string; zsh's `()` is not a pattern)
             Some(t) if t.is_empty() => "''".to_string(),
-            Some(t) => t
-                .chars()
-                .map(|c| match c {
-                    '*' => "*".to_string(),
+            Some(t) => {
+                // fish's pattern text (parse_util `unescape_wildcards`): `\*` is a
+                // literal `*`, `\\` stays two backslashes, any other backslash is
+                // literal (`?` is no wildcard, so `\?` is two characters too):
+                // `case "a\*"` matches only `a*`
+                let lit = |c: char| match c {
                     c if c.is_ascii_alphanumeric() || c == '_' => c.to_string(),
                     c if (c as u32) < 0x20 => format!("$'\\x{:02x}'", c as u32),
                     c => format!("\\{c}"),
-                })
-                .collect(),
+                };
+                let mut out = String::new();
+                let mut chars = t.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match (c, chars.peek()) {
+                        ('*', _) => out.push('*'),
+                        ('\\', Some('*')) => {
+                            out.push_str(&lit('*'));
+                            chars.next();
+                        }
+                        ('\\', Some('\\')) => {
+                            out.push_str(&lit('\\').repeat(2));
+                            chars.next();
+                        }
+                        (c, _) => out.push_str(&lit(c)),
+                    }
+                }
+                out
+            }
             // a variable holds patterns, one per element
             None => {
                 let s = self.word_scalar(w);
@@ -1072,8 +1113,10 @@ impl Emitter {
         for w in globs {
             let Some(at) = w.loc.as_deref() else { continue };
             let word = self.word_list(w);
+            let words = self.word_list(&literal_wildcards(w));
             out.push_str(&format!(
-                "if ! () {{ setopt localoptions nullglob; set -- {word}; (( $# )) }} \"$@\"; then __fish_xerr=124; {}; __fish_ret 124; el",
+                // (a word whose variables are empty is no word, and no wildcard to match)
+                "if () {{ setopt localoptions nullglob; set -- {word}; (( ! $# )) }} \"$@\" && () {{ set -- {words}; (( $# )) }} \"$@\"; then __fish_xerr=124; {}; __fish_ret 124; el",
                 report(at)
             ));
         }
@@ -1831,6 +1874,21 @@ fn may_run_nothing(s: &Script) -> bool {
         }
     }
     s.iter().all(|st| st.conn == Conn::Seq && !st.job.negate && !st.job.bg && st.job.cmds.len() == 1 && cmd(&st.job.cmds[0].0))
+}
+
+/// `w` with its wildcards as literal text: what it expands to before globbing, which
+/// tells a word whose variables were empty (no word, so no error) from a wildcard
+/// that matched nothing.
+fn literal_wildcards(w: &Word) -> Word {
+    let mut w = w.clone();
+    for p in &mut w.parts {
+        if let Part::Raw(r) = p {
+            if r.starts_with('*') {
+                *p = Part::Lit(r.clone());
+            }
+        }
+    }
+    w
 }
 
 fn has_glob(words: &[Word]) -> bool {

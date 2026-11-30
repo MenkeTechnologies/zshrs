@@ -208,7 +208,7 @@ __fish_set_list() {
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
       __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__srt|__hasin|__virtual|__fn|__fv) continue ;;
-      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst)) continue ;;
+      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst|sws|swv)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
       __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
       __*) (( ${+__fish_internal[$__n]} )) && continue; [[ $__sc == l ]] && continue ;;
@@ -744,9 +744,15 @@ __fish_gsets() {
 __fish_autoload_ok() { [[ -z ${__fish_erased[$1]+x} ]] && __fish_autoload "$1" }
 # a preamble stand-in for a fish function answers `functions -D`, `type` and the like from the fish
 # file it stands for: the file is sourced once for its metadata and the stand-in is put back
-typeset -gA __fish_standin_done
+typeset -gA __fish_standin_done __fish_standin_body __fish_standin_wrapped
+__fish_sms=0
 __fish_standin_meta() {
   local n=$1 saved
+  # (a stand-in still wrapped by __fish_standin_wrap goes back to its own body)
+  if [[ -n ${__fish_standin_body[$n]+x} ]]; then
+    [[ ${functions[$n]-} == ${__fish_standin_wrapped[$n]} ]] && functions[$n]=${__fish_standin_body[$n]}
+    unset "__fish_standin_body[$n]" "__fish_standin_wrapped[$n]"
+  fi
   [[ -n ${__fish_fnsrc[$n]+x} || -n ${__fish_standin_done[$n]+x} ]] && return 0
   (( ${+functions[$n]} )) || return 1
   __fish_standin_done[$n]=1
@@ -756,6 +762,19 @@ __fish_standin_meta() {
   __fish_autoload $n 2>/dev/null
   unfunction -- $n 2>/dev/null
   eval "$saved"
+}
+# fish autoloads one of its functions (`history`, `isatty`, ...) the first time it is
+# called, and from then on lists it with its description (`complete -C`): each stand-in
+# for one (the names come from the shell, mod.rs) loads that metadata on its first call
+__fish_standin_wrap() {
+  local n
+  for n; do
+    (( ${+functions[$n]} )) || continue
+    __fish_standin_body[$n]=${functions[$n]}
+    functions[$n]="__fish_sms=\$?; __fish_standin_meta $n; __fish_ret \$__fish_sms
+${functions[$n]}"
+    __fish_standin_wrapped[$n]=${functions[$n]}
+  done
 }
 # fish's `which` finds files only; `umask` prints four octal digits
 which() {

@@ -23,7 +23,7 @@ use unicode_width::UnicodeWidthChar;
 
 const SEP: char = '\x1e';
 
-/// `__fish_error wildcard LINE COL LEN TEXT`, `__fish_error cmdsub STATUS LINE
+/// `__fish_error wildcard LINE COL LEN TEXT`, `__fish_error switch COUNT LINE COL LEN TEXT`, `__fish_error cmdsub STATUS LINE
 /// COL LEN TEXT`, `__fish_error unknown NAME`, `__fish_error trace`.
 fn run(argv: &[String]) -> i32 {
     let num = |i: usize| argv.get(i).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -40,6 +40,10 @@ fn run(argv: &[String]) -> i32 {
                 &text,
             )
         }
+        // `switch` whose subject is more than one value (parse_execution.rs
+        // `run_switch_statement`; the message ends in a newline, so a blank line
+        // comes before the source line)
+        "switch" => backtrace(&format!("switch: Expected at most one argument, got {}\n", num(2)), num(3), num(4), num(5), &arg(6)),
         // a completion's `-a` list, which the completer runs as an argument of
         // `__fish_cl_words` (complete.rs `ShellEval::args`): fish expands it with
         // no command around it, so a substitution failing there reports only its
