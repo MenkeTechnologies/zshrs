@@ -17,8 +17,50 @@
 //!
 //! The slot is a lock-free pointer rather than a `Mutex`: a mutex held by some
 //! other thread at the moment of `fork()` stays locked forever in the child.
+//!
+//! The workers are started with `pthread_create` directly, not
+//! `std::thread::spawn`, for the same reason. Every std thread takes a
+//! process-wide mutex on start and on exit to record its stack-overflow guard
+//! (`LOCK` in std's `sys/pal/unix/stack_overflow/thread_info.rs`). When any
+//! thread of the parent is starting or exiting at the moment of `fork()`, that
+//! mutex is locked forever in the child, and every std thread the child starts
+//! blocks before running a line of its closure.
 
 use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// Stack size for the workers, std's default for spawned threads (`RUST_MIN_STACK`
+/// unset); `pthread_create`'s own default is 512 KiB on macOS.
+const WORKER_STACK: usize = 2 * 1024 * 1024;
+
+/// rayon's `spawn_handler`: one detached pthread running the worker's loop.
+fn spawn_worker(thread: rayon::ThreadBuilder) -> std::io::Result<()> {
+    extern "C" fn start(arg: *mut libc::c_void) -> *mut libc::c_void {
+        // SAFETY: `arg` is the box leaked below, handed to exactly this thread.
+        let thread = unsafe { Box::from_raw(arg.cast::<rayon::ThreadBuilder>()) };
+        thread.run();
+        std::ptr::null_mut()
+    }
+    let stack = thread.stack_size().unwrap_or(WORKER_STACK);
+    let arg = Box::into_raw(Box::new(thread)).cast::<libc::c_void>();
+    // SAFETY: `attr` is initialised before use and destroyed after; on failure
+    // the box was not handed to a thread, so it is reclaimed here.
+    let rc = unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        libc::pthread_attr_init(&mut attr);
+        libc::pthread_attr_setstacksize(&mut attr, stack);
+        libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_DETACHED);
+        let mut tid: libc::pthread_t = std::mem::zeroed();
+        let rc = libc::pthread_create(&mut tid, &attr, start, arg);
+        libc::pthread_attr_destroy(&mut attr);
+        rc
+    };
+    if rc != 0 {
+        // SAFETY: no thread received `arg`.
+        drop(unsafe { Box::from_raw(arg.cast::<rayon::ThreadBuilder>()) });
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
+}
 
 struct Entry {
     pid: u32,
@@ -40,7 +82,10 @@ pub fn pool() -> Option<&'static rayon::ThreadPool> {
                 return Some(&entry.pool);
             }
         }
-        let pool = rayon::ThreadPoolBuilder::new().build().ok()?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .spawn_handler(spawn_worker)
+            .build()
+            .ok()?;
         let fresh = Box::into_raw(Box::new(Entry { pid, pool }));
         match CURRENT.compare_exchange(seen, fresh, Ordering::AcqRel, Ordering::Acquire) {
             // SAFETY: `fresh` was just leaked and is never freed.
