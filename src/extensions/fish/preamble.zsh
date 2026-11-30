@@ -1313,8 +1313,275 @@ __fish_keyname() {
   esac
 }
 integer __fish_nbinds=0
+# the bindings a script made, as `bind` lists them: "mode US sets-mode US key US commands US file"
+# (commands joined by \x02), in the order made
+typeset -ga __fish_binds
+# fish's name for a key given as the characters it sends (`\cx`, `\ex`) or as a name
+__fish_bind_canon() {
+  local k=$1 c
+  if (( ${#k} == 1 )); then
+    c=$(( #k ))
+    case $c in
+      9) print -rn -- tab; return ;; 13) print -rn -- enter; return ;; 27) print -rn -- escape; return ;;
+      32) print -rn -- space; return ;; 127) print -rn -- backspace; return ;; 0) print -rn -- ctrl-space; return ;;
+    esac
+    (( c >= 1 && c <= 26 )) && { print -rn -- "ctrl-${(#)$(( c + 96 ))}"; return }
+  elif [[ ${k[1]} == $'\e' && ${#k} == 2 ]]; then print -rn -- "alt-${k[2]}"; return
+  fi
+  print -rn -- "$k"
+}
+# fish's preset bindings, which every listing begins with
+__fish_bind_presets="bind --preset '' self-insert
+bind --preset enter execute
+bind --preset tab complete
+bind --preset ctrl-c cancel-commandline
+bind --preset ctrl-d exit
+bind --preset ctrl-e bind
+bind --preset ctrl-s pager-toggle-search
+bind --preset ctrl-u backward-kill-line
+bind --preset backspace backward-delete-char
+bind --preset up up-line
+bind --preset down down-line
+bind --preset right forward-char
+bind --preset left backward-char
+bind --preset ctrl-p up-line
+bind --preset ctrl-n down-line
+bind --preset ctrl-b backward-char
+bind --preset ctrl-f forward-char
+bind --preset \\e\\[A up-line
+bind --preset \\e\\[B down-line
+bind --preset \\e\\[C forward-char
+bind --preset \\e\\[D backward-char"
+# `bind --function-names` and `bind --key-names`
+__fish_bind_functions="accept-autosuggestion
+and
+backward-bigword
+backward-bigword-end
+backward-char
+backward-char-passive
+backward-delete-char
+backward-jump
+backward-jump-till
+backward-kill-bigword
+backward-kill-line
+backward-kill-path-component
+backward-kill-token
+backward-kill-word
+backward-path-component
+backward-token
+backward-word
+backward-word-end
+begin-selection
+begin-undo-group
+beginning-of-buffer
+beginning-of-history
+beginning-of-line
+cancel
+cancel-commandline
+capitalize-word
+clear-commandline
+clear-screen
+complete
+complete-and-search
+delete-char
+delete-or-exit
+down-line
+downcase-selection
+downcase-word
+end-of-buffer
+end-of-history
+end-of-line
+end-selection
+end-undo-group
+execute
+exit
+expand-abbr
+force-repaint
+forward-bigword
+forward-bigword-end
+forward-bigword-vi
+forward-char
+forward-char-passive
+forward-jump
+forward-jump-till
+forward-path-component
+forward-single-char
+forward-token
+forward-word
+forward-word-end
+forward-word-vi
+get-key
+history-delete
+history-last-token-search-backward
+history-last-token-search-forward
+history-pager
+history-pager-delete
+history-prefix-search-backward
+history-prefix-search-forward
+history-search-backward
+history-search-forward
+history-token-search-backward
+history-token-search-forward
+insert-line-over
+insert-line-under
+jump-till-matching-bracket
+jump-to-matching-bracket
+kill-a-bigword
+kill-a-word
+kill-bigword
+kill-bigword-vi
+kill-inner-bigword
+kill-inner-line
+kill-inner-word
+kill-line
+kill-path-component
+kill-selection
+kill-token
+kill-whole-line
+kill-word
+kill-word-vi
+nextd-or-forward-word
+or
+pager-toggle-search
+prevd-or-backward-word
+redo
+repaint
+repaint-mode
+repeat-jump
+repeat-jump-reverse
+scrollback-push
+self-insert
+self-insert-notfirst
+suppress-autosuggestion
+swap-selection-start-stop
+togglecase-char
+togglecase-selection
+transpose-chars
+transpose-words
+undo
+up-line
+upcase-selection
+upcase-word
+yank
+yank-pop"
+__fish_bind_keynames="backspace
+comma
+delete
+down
+end
+enter
+escape
+f1
+f10
+f11
+f12
+f2
+f3
+f4
+f5
+f6
+f7
+f8
+f9
+home
+insert
+left
+menu
+minus
+pagedown
+pageup
+printscreen
+right
+space
+tab
+up"
+# one binding record as `bind` prints it
+__fish_bind_fmt() {
+  local cmd line
+  local -a fs=("${(@ps:\x1f:)1}")
+  line=bind
+  [[ $fs[1] != default ]] && line+=" -M $fs[1]"
+  [[ $fs[2] != $fs[1] ]] && line+=" -m $fs[2]"
+  line+=" $(string escape -- "$fs[3]")"
+  for cmd in "${(@ps:\x02:)fs[4]}"; do line+=" $(string escape -- "$cmd")"; done
+  print -r -- $line
+}
+# every binding, grouped under the file that made it (the full listing)
+__fish_bind_list() {
+  local rec file=
+  local -a fs
+  for rec in "${__fish_binds[@]}"; do
+    fs=("${(@ps:\x1f:)rec}")
+    [[ -n $1 && $fs[1] != $2 ]] && continue
+    [[ $fs[5] != $file ]] && { file=$fs[5]; print -r -- "# Defined in $file:"; }
+    __fish_bind_fmt $rec
+  done
+}
 __fish_bind() {
-  local erase= key= cmd w body
+  setopt localoptions extendedglob
+  local erase= key= cmd w body mode=default sets= user= all= rec f k i found modegiven=
+  local -a pos
+  # (the table of what a script bound, which `bind` shows back)
+  local -a __fa=("$@") __fp=()
+  i=1
+  while (( i <= ${#__fa} )); do
+    case ${__fa[i]} in
+      -M|--mode) mode=${__fa[i+1]}; modegiven=1; (( i += 2 )); continue ;;
+      -m|--sets-mode) sets=${__fa[i+1]}; (( i += 2 )); continue ;;
+      -e|--erase) erase=1 ;;
+      --user) user=1 ;;
+      -a|--all) all=1 ;;
+      -L|--list-modes|-K|--key-names|-f|--function-names|-h|--help|--preset|-s|--silent|--silent=*) ;;
+      -k|--key) print -u2 -r -- "bind: the -k/--key syntax is no longer supported. See \`bind --help\` and \`bind --key-names\`"; return 2 ;;
+      --) __fp+=("${(@)__fa[i+1,-1]}"); break ;;
+      -*) ;;
+      *) __fp+=("${__fa[i]}") ;;
+    esac
+    (( i++ ))
+  done
+  [[ -n $sets ]] || sets=$mode
+  for k in "${__fa[@]}"; do
+    case $k in
+      -f|--function-names) print -r -- "$__fish_bind_functions"; return 0 ;;
+      -K|--key-names) print -r -- "$__fish_bind_keynames"; return 0 ;;
+      -L|--list-modes)
+        print -r -- default
+        for rec in "${__fish_binds[@]}"; do f=("${(@ps:\x1f:)rec}"); print -r -- $f[1] $f[2]; done | tr ' ' '\n' | awk '!s[$0]++ && $0 != "default"'
+        return 0 ;;
+    esac
+  done
+  if (( ! ${#__fp} )) && [[ -z $erase ]] && (( ! ${#${(M)__fa:#(-L|--list-modes|-K|--key-names|-f|--function-names|-h|--help)}} )); then
+    [[ -z $user && -z $modegiven ]] && print -r -- "$__fish_bind_presets"
+    __fish_bind_list "$modegiven" "$mode"
+    return 0
+  fi
+  if (( ${#__fp} )); then
+    k=$(__fish_bind_canon "${__fp[1]}")
+    if [[ $k == [a-z]##-* ]] && [[ ${k%%-*} != (ctrl|alt|shift|super|hyper|meta) ]]; then
+      print -u2 -r -- "bind: unknown modifier '${k%%-*}' in '$k'"; return 1
+    fi
+    found=0
+    for i in {1..${#__fish_binds}}; do
+      f=("${(@ps:\x1f:)__fish_binds[i]}")
+      [[ $f[1] == $mode && $f[3] == $k ]] && { found=$i; break }
+    done
+    if [[ -n $erase ]]; then
+      (( found )) && __fish_binds[found]=()
+      (( found )) || { print -u2 -r -- "bind: No binding found for key '$k'"; return 1 }
+    elif (( ${#__fp} == 1 )); then
+      if [[ $mode == default ]]; then
+        for rec in "${(f)__fish_bind_presets}"; do
+          [[ ${${(z)rec}[3]} == $(string escape -- "$k") ]] && print -r -- $rec
+        done
+      fi
+      (( found )) && { __fish_bind_fmt $__fish_binds[found]; return 0 }
+      [[ $mode == default ]] && [[ -n ${(M)${(f)__fish_bind_presets}:#bind --preset $(string escape -- "$k") *} ]] && return 0
+      print -u2 -r -- "bind: No binding found for key '$k'"; return 1
+    else
+      rec="$mode"$'\x1f'"$sets"$'\x1f'"$k"$'\x1f'"${(pj:\x02:)${(@)__fp[2,-1]}}"$'\x1f'"${__fish_srcfile:-$__fish_file}"
+      if (( found )); then __fish_binds[found]=$rec; else __fish_binds+=("$rec"); fi
+    fi
+  fi
   local -a pos
   while (( $# )); do
     case $1 in
