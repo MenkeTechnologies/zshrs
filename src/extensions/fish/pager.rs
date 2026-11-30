@@ -23,10 +23,32 @@ const PREFIX_MAX_LEN: usize = 9;
 const ELLIPSIS: char = '…';
 
 /// One completion as the pager shows it: its text (pager prefix included)
-/// and its description.
+/// and its description. `prefix`: how many characters the text starts with
+/// are the pager prefix (0 when it is shown without one).
 pub struct Item {
     pub text: String,
     pub desc: String,
+    pub prefix: usize,
+}
+
+/// The parts of a cell fish paints in a colour of their own (pager.rs
+/// `completion_print_item`); the rest of the cell is the background.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// the pager prefix (`fish_pager_color_prefix`)
+    Prefix,
+    /// the completion, and the parentheses round the description
+    Completion,
+    /// the description
+    Description,
+}
+
+/// How a cell is painted: its parts as (first, last) character positions,
+/// and whether it is on a secondary (odd) row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Paint {
+    pub spans: Vec<(usize, usize, Part)>,
+    pub secondary: bool,
 }
 
 /// What the list looks like.
@@ -35,6 +57,8 @@ pub struct Page {
     /// Per item, the cell it is shown as; empty for an item that is not
     /// listed (joined into an earlier item's cell, or in a row not disclosed).
     pub cells: Vec<String>,
+    /// Per item, how its cell is painted.
+    pub paint: Vec<Paint>,
     /// Rows shown.
     pub rows: usize,
     /// fish's progress line (`…and 3 more rows`), empty when there is none.
@@ -43,7 +67,8 @@ pub struct Page {
 
 /// fish `PagerComp`: one cell, the completions sharing a description.
 struct Cell {
-    texts: Vec<String>,
+    /// each completion's text, and how long its pager prefix is
+    texts: Vec<(String, usize)>,
     /// the items it stands for, the first one listed
     first: usize,
     desc: String,
@@ -131,8 +156,20 @@ fn spaces(out: &mut String, n: usize, max: usize) -> usize {
     print_max(out, &" ".repeat(n), max, false)
 }
 
-/// fish `completion_print_item`: one cell in its column's width.
-fn print_cell(c: &Cell, col: Column) -> String {
+/// [`print_max`], recording the characters it appended as `part` of the cell.
+fn print_part(out: &mut String, paint: &mut Vec<(usize, usize, Part)>, s: &str, max: usize, part: Part) -> usize {
+    let start = out.chars().count();
+    let used = print_max(out, s, max, false);
+    let end = out.chars().count();
+    if end > start {
+        paint.push((start, end - 1, part));
+    }
+    used
+}
+
+/// fish `completion_print_item`: one cell in its column's width, and how it
+/// is painted.
+fn print_cell(c: &Cell, col: Column) -> (String, Vec<(usize, usize, Part)>) {
     let comp_width = if c.preferred_width() <= col.width {
         c.comp_width
     } else {
@@ -148,12 +185,23 @@ fn print_cell(c: &Cell, col: Column) -> String {
         cw
     };
     let mut out = String::new();
+    let mut paint = Vec::new();
     let mut comp_remaining = comp_width;
-    for (i, t) in c.texts.iter().enumerate() {
+    for (i, (t, prefix)) in c.texts.iter().enumerate() {
         if i > 0 {
             comp_remaining -= print_max(&mut out, "  ", comp_remaining, true);
         }
+        let start = out.chars().count();
         comp_remaining -= print_max(&mut out, t, comp_remaining, i + 1 < c.texts.len());
+        // the prefix in its role, what follows it in the completion's
+        let end = out.chars().count();
+        let split = (start + prefix).min(end);
+        if split > start {
+            paint.push((start, split - 1, Part::Prefix));
+        }
+        if end > split {
+            paint.push((split, end - 1, Part::Completion));
+        }
     }
     let mut desc_remaining = col.width - comp_width + comp_remaining;
     if c.desc_width > 0 && desc_remaining > 4 {
@@ -161,12 +209,12 @@ fn print_cell(c: &Cell, col: Column) -> String {
         // descriptions line up in the column unless one is too wide
         let pad = desc_remaining.saturating_sub(col.width.saturating_sub(col.desc_align).max(c.desc_width + 2));
         desc_remaining -= spaces(&mut out, pad, desc_remaining);
-        desc_remaining -= print_max(&mut out, "(", 1, false);
-        desc_remaining -= print_max(&mut out, &c.desc, desc_remaining - 1, false);
-        desc_remaining -= print_max(&mut out, ")", 1, false);
+        desc_remaining -= print_part(&mut out, &mut paint, "(", 1, Part::Completion);
+        desc_remaining -= print_part(&mut out, &mut paint, &c.desc, desc_remaining - 1, Part::Description);
+        desc_remaining -= print_part(&mut out, &mut paint, ")", 1, Part::Completion);
     }
     spaces(&mut out, desc_remaining, desc_remaining);
-    out
+    (out, paint)
 }
 
 fn divide_round_up(n: usize, d: usize) -> usize {
@@ -202,19 +250,19 @@ pub fn render(items: &[Item], prefix: &str, term_width: usize, term_height: usiz
         let desc = mangle_description(&item.desc);
         if prefix == "-" && !desc.is_empty() {
             if let Some(&at) = by_desc.get(&desc) {
-                cells[at].texts.push(item.text.clone());
+                cells[at].texts.push((item.text.clone(), item.prefix));
                 continue;
             }
             by_desc.insert(desc.clone(), cells.len());
         }
-        cells.push(Cell { texts: vec![item.text.clone()], first: i, desc, comp_width: 0, desc_width: 0 });
+        cells.push(Cell { texts: vec![(item.text.clone(), item.prefix)], first: i, desc, comp_width: 0, desc_width: 0 });
     }
     // fish `measure_completion_infos`
     for c in &mut cells {
-        c.comp_width = c.texts.iter().map(|t| width(t)).sum::<usize>() + SPACER * (c.texts.len() - 1);
+        c.comp_width = c.texts.iter().map(|(t, _)| width(t)).sum::<usize>() + SPACER * (c.texts.len() - 1);
         c.desc_width = width(&c.desc);
     }
-    let mut page = Page { cells: vec![String::new(); items.len()], ..Page::default() };
+    let mut page = Page { cells: vec![String::new(); items.len()], paint: vec![Paint::default(); items.len()], ..Page::default() };
     if cells.is_empty() && search {
         // everything is filtered out
         page.progress = "(no matches)".to_string();
@@ -257,7 +305,10 @@ pub fn render(items: &[Item], prefix: &str, term_width: usize, term_height: usiz
         let shown = if state == Disclosure::Selecting { rows } else { rows.min(height) };
         for (idx, c) in cells.iter().enumerate() {
             if idx % rows < shown {
-                page.cells[c.first] = print_cell(c, columns[idx / rows]);
+                let (cell, spans) = print_cell(c, columns[idx / rows]);
+                page.cells[c.first] = cell;
+                // fish render_completions paints odd rows as secondary (`row % 2 != 0`)
+                page.paint[c.first] = Paint { spans, secondary: idx % rows % 2 != 0 };
             }
         }
         page.rows = shown;
@@ -281,12 +332,121 @@ pub fn forced_rows(group: Option<&str>) -> Option<usize> {
     crate::ported::params::getsparam("__fish_pager_rows")?.parse().ok().filter(|&r| r > 0)
 }
 
+use super::set_color::{transition, Face};
+
+/// The face a list of colour variables gives (fish `resolve_spec_uncached`):
+/// the first that names one, else the terminal's.
+fn face_of(vars: &[&str]) -> Face {
+    vars.iter()
+        .find_map(|v| {
+            let words = crate::ported::params::getaparam(v).or_else(|| crate::ported::params::getsparam(v).map(|s| vec![s]))?;
+            if words.iter().all(String::is_empty) {
+                return None;
+            }
+            Face::from_words(&words)
+        })
+        .unwrap_or(Face::DEFAULT)
+}
+
+/// The face of pager role `role` (`background`, `prefix`, `completion`,
+/// `description`) in a cell that is `selected` or on a `secondary` row:
+/// fish's role variable, then its fallback (highlight.rs `get_fallback`: a
+/// selected or secondary role falls back to the plain one, the selected
+/// background to `fish_color_search_match`), then `fish_color_normal`.
+fn role_face(role: &str, selected: bool, secondary: bool) -> Face {
+    let state = if selected { "selected_" } else if secondary { "secondary_" } else { "" };
+    let var = format!("fish_pager_color_{state}{role}");
+    let fallback = if state.is_empty() {
+        String::new()
+    } else if selected && role == "background" {
+        "fish_color_search_match".to_string()
+    } else {
+        format!("fish_pager_color_{role}")
+    };
+    face_of(&[&var, &fallback, "fish_color_normal"])
+}
+
+/// A face as the parameters of its SGR sequence from the terminal's
+/// default, after a reset (`0;1;4`), as complist's colour slots hold them;
+/// `0` for the default itself.
+fn sgr_params(face: Face) -> String {
+    let seq = transition(Face::DEFAULT, face).0;
+    let params = seq.trim_start_matches("\x1b[").trim_end_matches('m');
+    // from a reset: going back to a cell's background after its bold prefix
+    // must end the bold
+    if params.is_empty() { "0".to_string() } else { format!("0;{params}") }
+}
+
+/// The colours of a cell: its background, then its prefix, completion and
+/// description, each a foreground role over the background role (fish
+/// `HighlightSpec::with_fg_bg`).
+fn cell_faces(selected: bool, secondary: bool) -> [String; 4] {
+    let bg = role_face("background", selected, secondary);
+    let over_bg = |role: &str| sgr_params(role_face(role, selected, secondary).with_background_of(bg));
+    [
+        sgr_params(face_of(&["fish_color_normal"]).with_background_of(bg)),
+        over_bg("prefix"),
+        over_bg("completion"),
+        over_bg("description"),
+    ]
+}
+
+/// The cells of the list on screen, by the text they are shown as, with
+/// the colours of each kind of cell ([plain, secondary] × [unselected,
+/// selected]).
+struct Painted {
+    cells: std::collections::HashMap<String, Paint>,
+    faces: [[[String; 4]; 2]; 2],
+}
+
+static PAINTED: std::sync::Mutex<Option<Painted>> = std::sync::Mutex::new(None);
+
+/// Keep how the cells of `page` are painted, for complist to draw them in
+/// fish's colours (see [`cell_colours`]); the colour variables are read now.
+pub fn remember(page: &Page) {
+    let cells = page.cells.iter().zip(&page.paint).filter(|(c, _)| !c.is_empty()).map(|(c, p)| (c.clone(), p.clone())).collect();
+    let faces = [false, true].map(|secondary| [false, true].map(|selected| cell_faces(selected, secondary)));
+    *PAINTED.lock().unwrap() = Some(Painted { cells, faces });
+}
+
+/// complist's colours for cell `display` of group `group`, when the list is
+/// fish's pager: the colour of the cell, then one per part, and the
+/// (first, last) character of each part (complist's `patcols`, `begpos`
+/// and `endpos`).
+pub fn cell_colours(group: &str, display: &str, selected: bool) -> Option<(Vec<String>, Vec<(i32, i32)>)> {
+    if group != "fish" || !crate::extensions::emulation_startup::fish_mode() {
+        return None;
+    }
+    let painted = PAINTED.lock().unwrap();
+    let painted = painted.as_ref()?;
+    let paint = painted.cells.get(display)?;
+    let faces = &painted.faces[usize::from(paint.secondary)][usize::from(selected)];
+    // complist counts bytes (clnicezputs `doiscol(i++)` per byte): from the
+    // first byte of a part's first character to the last of its last
+    let starts: Vec<usize> = display.char_indices().map(|(b, _)| b).chain(std::iter::once(display.len())).collect();
+    let mut cols = vec![faces[0].clone()];
+    let mut regions = Vec::new();
+    for &(first, last, part) in &paint.spans {
+        let (Some(&b), Some(&e)) = (starts.get(first), starts.get(last + 1)) else { continue };
+        cols.push(faces[1 + part as usize].clone());
+        regions.push((b as i32, e as i32 - 1));
+    }
+    Some((cols, regions))
+}
+
+/// The escape sequences that start and end fish's progress line (`…and 3
+/// more rows`, `rows 1 to 9 of 20`, `(no matches)`): `fish_pager_color_progress`.
+pub fn progress_sgr() -> (String, String) {
+    let face = face_of(&["fish_pager_color_progress", "fish_color_normal"]);
+    (transition(Face::DEFAULT, face).0, transition(face, Face::DEFAULT).0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn items(v: &[(&str, &str)]) -> Vec<Item> {
-        v.iter().map(|(t, d)| Item { text: t.to_string(), desc: d.to_string() }).collect()
+        v.iter().map(|(t, d)| Item { text: t.to_string(), desc: d.to_string(), prefix: 0 }).collect()
     }
 
     /// fish lists `tig <TAB>` in an 80-column terminal as three columns,
@@ -334,7 +494,7 @@ mod tests {
     /// says how many rows are left; once disclosed every row is shown.
     #[test]
     fn disclosure() {
-        let many: Vec<Item> = (0..60).map(|i| Item { text: format!("item{i:02}-with-a-long-name-x"), desc: String::new() }).collect();
+        let many: Vec<Item> = (0..60).map(|i| Item { text: format!("item{i:02}-with-a-long-name-x"), desc: String::new(), prefix: 0 }).collect();
         let p = render(&many, "item", 80, 20, Disclosure::First, false);
         assert_eq!(p.rows, 9);
         assert_eq!(p.progress, "…and 11 more rows");
@@ -347,13 +507,42 @@ mod tests {
         assert_eq!(p.progress, "");
     }
 
+    /// A cell's parts as fish paints them: the pager prefix, the rest of the
+    /// completion, the parentheses with the completion, the description; a
+    /// cell on an odd row is secondary.
+    #[test]
+    fn cells_are_painted_in_parts() {
+        let v = vec![
+            Item { text: "…/afclip".into(), desc: "Audio".into(), prefix: 3 },
+            Item { text: "/usr/bin/Asset".into(), desc: String::new(), prefix: 0 },
+        ];
+        // 20 columns: one column, the description lined up with the
+        // second completion's
+        let p = render(&v, "…/a", 20, 40, Disclosure::First, false);
+        assert_eq!(p.cells[0], "…/afclip     (Audio)");
+        assert_eq!(
+            p.paint[0],
+            Paint {
+                spans: vec![
+                    (0, 2, Part::Prefix),
+                    (3, 7, Part::Completion),
+                    (13, 13, Part::Completion),
+                    (14, 18, Part::Description),
+                    (19, 19, Part::Completion),
+                ],
+                secondary: false,
+            }
+        );
+        assert_eq!(p.paint[1], Paint { spans: vec![(0, 13, Part::Completion)], secondary: true });
+    }
+
     /// The search field of complete-and-search takes a row: with 23 rows
     /// free the first list shows 11 rows, with the field 10 (fish shows
     /// `/usr/bin/a` that way in a 24-row terminal); a search that leaves
     /// nothing says so.
     #[test]
     fn search_field_takes_a_row() {
-        let many: Vec<Item> = (0..60).map(|i| Item { text: format!("item{i:02}-with-a-long-name-x"), desc: String::new() }).collect();
+        let many: Vec<Item> = (0..60).map(|i| Item { text: format!("item{i:02}-with-a-long-name-x"), desc: String::new(), prefix: 0 }).collect();
         assert_eq!(render(&many, "item", 80, 23, Disclosure::First, false).rows, 11);
         let p = render(&many, "item", 80, 23, Disclosure::First, true);
         assert_eq!(p.rows, 10);

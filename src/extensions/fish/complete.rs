@@ -3558,6 +3558,7 @@ fn query_cmd(argv: &[String]) -> i32 {
                 pager::escape_symbolic(&ans.comps[i].word)
             },
             desc: ans.comps[i].desc.clone(),
+            prefix: if wants_prefix(i) { prefix.chars().count() } else { 0 },
         })
         .collect();
     // fish `completion_info_passes_filter`: with the search field holding
@@ -3598,9 +3599,14 @@ fn query_cmd(argv: &[String]) -> i32 {
     let line_rows = crate::ported::zle::zle_refresh::NLNCT.load(std::sync::atomic::Ordering::Relaxed).max(1) as usize;
     let rows = crate::ported::utils::adjustlines().saturating_sub(line_rows);
     let page = pager::render(&items, &prefix, columns, rows, disclosure, search.is_some());
+    // the colours the cells are drawn in, and the progress line's
+    pager::remember(&page);
     setaparam("__fish_cdisp", page.cells);
     setsparam("__fish_crows", &page.rows.to_string());
     setsparam("__fish_cmore", &page.progress);
+    let (progress_on, progress_off) = pager::progress_sgr();
+    setsparam("__fish_cprog", &progress_on);
+    setsparam("__fish_cprogoff", &progress_off);
     0
 }
 

@@ -19,7 +19,7 @@ typeset -g __fish_pager_rows=0 __fish_pager_cut
 [[ $compstate[context] == (command|parameter|tilde) ]] || return 1
 
 local -a __fish_cw __fish_cd __fish_cs __fish_ce __fish_cdisp replace close opts run_w run_d run_opts
-local __fish_cf __fish_ck __fish_cu __fish_cq __fish_clist __fish_ct __fish_cqt __fish_crows __fish_cmore
+local __fish_cf __fish_ck __fish_cu __fish_cq __fish_clist __fish_ct __fish_cqt __fish_crows __fish_cmore __fish_cprog __fish_cprogoff
 local lead i w key prev search was_cut=$__fish_pager_cut
 local -a disclose
 local line=$LBUFFER raw=$words[CURRENT] bare_word
@@ -112,9 +112,11 @@ done
 _fish_complete_flush
 unfunction _fish_complete_flush
 __fish_pager_rows=$__fish_crows
-# fish's line under a list cut short
+# fish's line under a list cut short, in fish_pager_color_progress, which
+# also paints the `rows A to B of N` of a list scrolled while selecting
+zstyle ':completion:*' select-prompt "%{$__fish_cprog%}%r%{$__fish_cprogoff%}"
 if [[ -n $__fish_cmore ]]; then
-  compadd -J fish-more -x "${__fish_cmore//\%/%%}"
+  compadd -J fish-more -x "%{$__fish_cprog%}${__fish_cmore//\%/%%}%{$__fish_cprogoff%}"
   [[ -z $disclose ]] && __fish_pager_cut=1
 fi
 if (( $+__fish_search )); then

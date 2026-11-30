@@ -3594,7 +3594,43 @@ pub fn clprintm(
         // gate COL_HI/COL_DU on the slot being set (C:1851-1854) — an empty
         // slot falls back to an SGR reset inside zcputs_slot.
         let mut subcols = 0i32;
-        if m_ref.gnum == mselect {
+        // !!! RUST-ONLY — not in complist.c. `zshrs --fish`: a cell of fish's
+        // pager (group `fish`) is painted as fish paints it, its prefix,
+        // completion and description each in its `fish_pager_color_*` role
+        // over the cell's background, the selected cell in the selected
+        // roles (fish pager.rs `completion_print_item`). The parts go
+        // through the in-string colouring `putmatchcol` sets up for a
+        // `(#b)` pattern (c:890-893): `patcols`, then each part's first and
+        // last character as `begpos` / `endpos`.
+        // Without ZLS_COLORS complist has no `lc=` / `rc=` (getcols c:513-530)
+        // and its slots hold whole sequences, so the colours are wrapped
+        // here; its `no=` is empty then too, so the cell is reset after it.
+        let fish_cell = crate::fish::pager::cell_colours(&group, display, m_ref.gnum == mselect);
+        let mut fish_reset: Option<String> = None;
+        if let Some((mut cols, regions)) = fish_cell {
+            let bare = MCOLORS
+                .lock()
+                .map(|mc| [COL_LC, COL_RC].iter().all(|&i| mc.files.get(i).and_then(|f| f.col.as_deref()).unwrap_or("").is_empty()))
+                .unwrap_or(true);
+            if bare {
+                for c in &mut cols {
+                    *c = format!("\x1b[{c}m");
+                }
+            }
+            fish_reset = Some(if bare { "\x1b[0m".to_string() } else { "0".to_string() });
+            let mut begp = vec![0xfffffff; MAX_POS];
+            let mut endp = vec![0xfffffff; MAX_POS];
+            for (i, &(b, e)) in regions.iter().take(MAX_POS).enumerate() {
+                begp[i] = b;
+                endp[i] = e;
+            }
+            *PATCOLS.lock().unwrap() = cols;
+            PATCOLS_IDX.store(0, Ordering::Relaxed);
+            *BEGPOS.lock().unwrap() = begp;
+            *ENDPOS.lock().unwrap() = endp;
+            NREFS.store(regions.len().min(MAX_POS) as i32, Ordering::Relaxed);
+            subcols = 1;
+        } else if m_ref.gnum == mselect {
             zcputs_slot(COL_MA); // c:1850/1866
         } else if (m_ref.flags & CMF_NOLIST) != 0 {
             zcputs_slot(COL_HI); // c:1852/1868
@@ -3625,6 +3661,10 @@ pub fn clprintm(
         // BEFORE the modec marker and the width padding, and reports the abort
         // up to compprintlist. Falling through printed a partial cell and kept
         // the listing going after the user pressed a dismissing key.
+        if let Some(reset) = &fish_reset {
+            // (RUST-ONLY, see the fish cell above)
+            zlrputs(reset);
+        }
         if ret != 0 {
             zcoff(); // c:1875
             return 1; // c:1876
