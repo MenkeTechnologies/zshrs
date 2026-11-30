@@ -907,9 +907,11 @@ impl Emitter {
         });
         let mut inner = String::new();
         let outer_pre = self.pre_chain.len();
-        for (v, _, key) in &inherited {
+        for (v, z, key) in &inherited {
             let m = self.declare_block_local(v);
-            inner.push_str(&format!("(( ${{+{key}}} )) && local -a {m}=(\"${{(@)key_arr}}\")\n").replace("key_arr", &format!("{key}[@]")));
+            // a variable that was unset when the function was defined is not inherited:
+            // the function sees whatever the name holds when it runs
+            inner.push_str(&format!("if (( ${{+{key}}} )); then local -a {m}=(\"${{{key}[@]}}\"); else local -a {m}=(\"${{(@){z}}}\"); fi\n"));
         }
         for (k, a) in argnames.iter().enumerate() {
             let m = self.declare_block_local(a);
@@ -1172,6 +1174,11 @@ impl Emitter {
             }
             // argparse sets the caller's `argv`, which a function cannot do: the parse
             // leaves the operands in `__fish_argv` and the caller's own `set --` takes them
+            // fish has no kill builtin: it is the system's
+            Some("kill") => {
+                let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
+                format!("__fish_kill {}", all.join(" "))
+            }
             Some("argparse") => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
                 format!(

@@ -172,7 +172,7 @@ status() {
 }
 __fish_set_list() {
   # locals are `__`-prefixed: they show up in $parameters while this runs and are skipped
-  local __sc= __nm= __ex= __lg= __n __k __line __v __t __fish_ev
+  local __sc= __nm= __ex= __lg= __n __k __line __v __t __fish_ev LC_ALL=C   # fish sorts names by code point
   local -a __vals __out __in
   local __hasin=
   for __k; do [[ $__k == --in=* ]] && __hasin=1; done
@@ -203,7 +203,7 @@ __fish_set_list() {
       _fl<->_*) __k=${__n#_fl<->_}; [[ $__sc == g ]] && continue; [[ -n $__hasin && -z ${__in[(r)$__n]} ]] && continue ;;
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
-      __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__hasin|__virtual|__fn|__fv) continue ;;
+      __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|LC_ALL|__vals|__out|__in|__hasin|__virtual|__fn|__fv) continue ;;
       __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
       __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
@@ -965,6 +965,41 @@ __fish_jobreg() {
 }
 # fish's `jobs`: newest first, `Job Group State Command` columns without a header,
 # and a status of 1 when nothing is listed
+# fish has no kill builtin: it runs the system's, after expanding `%N` to the process id of job N
+__fish_kill() {
+  local a p e
+  local -a out=()
+  for a in "$@"; do
+    if [[ $a == %<-> ]]; then
+      p=
+      for p e in ${(kv)__fish_jobtab}; do
+        [[ ${e%%$'\t'*} == ${a#%} ]] && { out+=($p); continue 2 }
+      done
+    fi
+    out+=("$a")
+  done
+  command kill "${out[@]}"
+}
+# fish's disown takes process ids (the last job when none is given) and forgets the job
+disown() {
+  local p e a best= bid=-1 rc=0
+  if (( ! $# )); then
+    for p e in ${(kv)__fish_jobtab}; do
+      kill -0 $p 2>/dev/null && (( ${e%%$'\t'*} > bid )) && { bid=${e%%$'\t'*}; best=$p; }
+    done
+    [[ -n $best ]] || { print -u2 -r -- "disown: There are no suitable jobs"; return 1 }
+    unset "__fish_jobtab[$best]"
+    return 0
+  fi
+  for a in "$@"; do
+    [[ $a == <-> ]] || { print -u2 -r -- "disown: '$a' is not a valid process ID"; return 2 }
+  done
+  for a in "$@"; do
+    if (( ${+__fish_jobtab[$a]} )) && kill -0 $a 2>/dev/null; then unset "__fish_jobtab[$a]"
+    else print -u2 -r -- "disown: Could not find job '$a'"; fi
+  done
+  return 0
+}
 jobs() {
   local mode= q= p e last= a f
   local -a rows=() want=() c
