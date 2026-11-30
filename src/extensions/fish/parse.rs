@@ -1098,9 +1098,17 @@ impl Parser {
                         None => break,
                     }
                 }
-                Ok(Some(char::from_u32(v).map(String::from).unwrap_or_default()))
+                Ok(Some(self.bytes_to_text(v, 0o200..=0o377)))
             }
-            'x' | 'X' => Ok(Some(self.hex_escape(2, c))),
+            'x' | 'X' => {
+                let at = self.i;
+                let text = self.hex_escape(2, c);
+                // a byte of 0x80 or more starts a UTF-8 sequence the following escapes finish
+                match text.chars().next().map(u32::from) {
+                    Some(v) if text.chars().count() == 1 && (0x80..=0xff).contains(&v) && self.i > at => Ok(Some(self.bytes_to_text(v, 0x80..=0xff))),
+                    _ => Ok(Some(text)),
+                }
+            }
             'u' => Ok(Some(self.hex_escape(4, c))),
             'U' => Ok(Some(self.hex_escape(8, c))),
             'c' => match self.peek() {
@@ -1111,6 +1119,73 @@ impl Parser {
                 _ => simple('c'),
             },
             other => simple(other),
+        }
+    }
+
+    /// The byte escape (`\xHH` or `\OOO`) at the cursor, when there is one of 0x80 or more.
+    fn next_byte_escape(&mut self) -> Option<u32> {
+        let save = self.i;
+        if self.peek() != Some('\\') {
+            return None;
+        }
+        self.i += 1;
+        let v = match self.peek() {
+            Some('x' | 'X') => {
+                self.i += 1;
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 2 {
+                    match self.peek().and_then(|d| d.to_digit(16)) {
+                        Some(d) => {
+                            v = v * 16 + d;
+                            self.i += 1;
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if n == 0 { None } else { Some(v) }
+            }
+            Some(d @ '0'..='3') => {
+                let mut v = d.to_digit(8).unwrap_or(0);
+                self.i += 1;
+                let mut n = 1;
+                while n < 3 {
+                    match self.peek().and_then(|d| d.to_digit(8)) {
+                        Some(d) => {
+                            v = v * 8 + d;
+                            self.i += 1;
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                Some(v)
+            }
+            _ => None,
+        };
+        match v {
+            Some(v) if (0x80..=0xff).contains(&v) => Some(v),
+            _ => {
+                self.i = save;
+                None
+            }
+        }
+    }
+
+    /// `first`, a byte escape of 0x80 or more, with the byte escapes that follow it: valid UTF-8
+    /// together, they are the character fish writes; a lone byte stays the Latin-1 character.
+    fn bytes_to_text(&mut self, first: u32, range: std::ops::RangeInclusive<u32>) -> String {
+        if !range.contains(&first) {
+            return char::from_u32(first).map(String::from).unwrap_or_default();
+        }
+        let mut bytes = vec![first as u8];
+        while let Some(b) = self.next_byte_escape() {
+            bytes.push(b as u8);
+        }
+        match String::from_utf8(bytes.clone()) {
+            Ok(t) => t,
+            Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
         }
     }
 
