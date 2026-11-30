@@ -630,11 +630,26 @@ impl Emitter {
         let outer = std::mem::take(&mut self.hoists);
         let outer_gate = std::mem::take(&mut self.gate_job);
         let text = self.cmd_inner(c);
-        let mine = std::mem::replace(&mut self.hoists, outer);
+        let mut mine = std::mem::replace(&mut self.hoists, outer);
         let gate = std::mem::replace(&mut self.gate_job, outer_gate);
         if mine.is_empty() {
             return text;
         }
+        // `$pipestatus[…]`: every command run to build the words (the index helper too)
+        // replaces zsh's `$pipestatus`, so it is saved, with `$?`, by one assignment
+        // before any of them, and the command reads the copy
+        if mine.iter().any(|h| h.contains(" pipestatus \"")) {
+            for h in &mut mine {
+                *h = h.replace(" pipestatus \"", " __fish_pss \"").replace("${pipestatus[@]}", "${__fish_pss[@]}");
+            }
+            let text = self.cmd_hoisted(c, mine, gate, text.replace("${pipestatus", "${__fish_pss").replace(")pipestatus}", ")__fish_pss}"));
+            return format!("{{ __fish_pss=(\"${{pipestatus[@]}}\") __fish_pst=$?; __fish_ret $__fish_pst; {text}; }}");
+        }
+        self.cmd_hoisted(c, mine, gate, text)
+    }
+
+    /// A command whose words needed commands run first (`mine`), put together.
+    fn cmd_hoisted(&self, c: &Cmd, mine: Vec<String>, gate: bool, text: String) -> String {
         // a substitution that failed (see `capture`) has reported it: the command does not
         // run and its status is the substitution's
         let text = if gate {
@@ -1064,6 +1079,25 @@ impl Emitter {
     }
 
     fn simple(&mut self, words: &[Word], redirs: &[Redir]) -> String {
+        // `builtin NAME …` is fish's builtin NAME, which is this translation's NAME (the
+        // translated `set`/`read`, the preamble's `type`/`functions`/`echo`, a native
+        // command), not zsh's builtin of that name; `history` is the builtin under the
+        // function fish wraps it in
+        if words.first().and_then(Word::bare) == Some("builtin") {
+            if let Some(n) = words.get(1).and_then(Word::bare) {
+                const KEYWORDS: &[&str] = &[
+                    "!", "and", "begin", "builtin", "case", "command", "else", "end", "for", "function", "if", "not", "or",
+                    "switch", "time", "while",
+                ];
+                if !KEYWORDS.contains(&n) && super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n) {
+                    let mut rest = words[1..].to_vec();
+                    if n == "history" {
+                        rest[0].parts = vec![Part::Lit("__fish_builtin_history".to_string())];
+                    }
+                    return self.simple(&rest, redirs);
+                }
+            }
+        }
         let piped_in = std::mem::take(&mut self.piped_in);
         if let Some(err) = Self::index_error(words) {
             return err;
@@ -1495,7 +1529,11 @@ impl Emitter {
         let line = self.cur_line;
         // (inside the substitution `$status` is its own)
         let status_as = self.status_as.take();
+        // (and its first command sees the `$pipestatus` of the command before it, kept
+        // in `__fish_npa` by the prologue below, as a function's does)
+        let entry = std::mem::replace(&mut self.entry_pending, true);
         let inner = self.body(s);
+        self.entry_pending = entry;
         self.status_as = status_as;
         self.hoist_id += 1;
         let v = format!("__fc{}", self.hoist_id);
@@ -1528,7 +1566,7 @@ impl Emitter {
             None => String::new(),
         };
         self.hoists.push(format!(
-            "{v}=${{ local __fish_incs=$? __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'{line}${{__fish_bt:+$'\\x1d'$__fish_bt}} __fish_srcfn= __fish_src={} __fish_xerr=0; __fish_ret $__fish_incs\n{inner}\n__fish_cs=$?; {fail}print -rn x; __fish_ret $__fish_cs }}",
+            "{v}=${{ local __fish_incs=$? __fish_npa=(\"${{pipestatus[@]}}\") __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'{line}${{__fish_bt:+$'\\x1d'$__fish_bt}} __fish_srcfn= __fish_src={} __fish_xerr=0; __fish_ret_pipeline \"${{__fish_npa[@]}}\"\n{inner}\n__fish_cs=$?; {fail}print -rn x; __fish_ret $__fish_cs }}",
             squote(src)
         ));
         v

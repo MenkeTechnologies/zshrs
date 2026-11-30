@@ -194,7 +194,7 @@ pub(crate) fn escape(s: &str) -> String {
     let plain = escape_for_insert(s);
     // (the characters fish writes as a backslash escape, which no quotes can hold:
     // \x1a and \x1c-\x1f it leaves inside quotes)
-    let complex = s.chars().any(|c| matches!(c, '\x00'..='\x19' | '\x7f'));
+    let complex = s.chars().any(|c| matches!(c, '\x00'..='\x19' | '\x1b' | '\x7f'));
     if plain == s || complex {
         return plain;
     }

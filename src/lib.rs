@@ -129,6 +129,8 @@ pub mod fork_safe_pool;
 pub mod signal_queue_guard;
 /// `subscript_escape` submodule (Rust-only; see the module docs).
 pub mod subscript_escape;
+/// `typeset_pack` submodule (Rust-only; see the module docs).
+pub mod typeset_pack;
 /// `scalar_range_cut` submodule (Rust-only; see the module docs).
 pub mod scalar_range_cut;
 /// `byte_units` submodule (Rust-only; see the module docs): the

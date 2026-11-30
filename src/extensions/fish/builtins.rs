@@ -12,7 +12,7 @@ use std::io::{BufRead, Read, Write};
 
 /// Register every fish command in the native-command table.
 pub fn register_all() {
-    for name in ["string", "math", "count", "contains", "path", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "set_color"] {
+    for name in ["string", "math", "count", "contains", "path", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize"] {
         crate::native_cmds::register(name, move |argv| run(argv));
     }
 }
@@ -29,6 +29,17 @@ pub fn run(argv: &[String]) -> i32 {
     if rc == 0 && WRITE_FAILED.replace(false) { 1 } else { rc }
 }
 
+thread_local! {
+    /// The statuses `__fish_ret_pipeline A B …` asked `$pipestatus` to be, taken by the shell when
+    /// it records the command's status (ported/jobs.rs, after `pipestats[0] = lastval`).
+    static PIPESTATUS_REPLAY: std::cell::RefCell<Option<Vec<i32>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The `$pipestatus` a `__fish_ret_pipeline A B …` just asked for, once.
+pub fn take_pipestatus_replay() -> Option<Vec<i32>> {
+    PIPESTATUS_REPLAY.with(|r| r.borrow_mut().take())
+}
+
 fn run_command(argv: &[String]) -> i32 {
     let args = &argv[1..];
     match argv[0].as_str() {
@@ -39,7 +50,22 @@ fn run_command(argv: &[String]) -> i32 {
         // the translation's way of setting `$?` (a function's `return`): native, as it runs
         // around nearly every command
         "__fish_ret" => args.first().and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+        // `__fish_ret_pipeline A B …`: a pipeline's statuses put back, `$pipestatus` becomes
+        // them and the last is `$?` (what a substitution's prologue hands its body)
+        "__fish_ret_pipeline" => {
+            let st: Vec<i32> = args.iter().map(|s| s.trim().parse().unwrap_or(0)).collect();
+            if st.len() > 1 {
+                PIPESTATUS_REPLAY.with(|r| *r.borrow_mut() = Some(st.clone()));
+            }
+            st.last().copied().unwrap_or(0)
+        }
         "set_color" => super::set_color::run(argv),
+        "__fish_uvar_list" => uvar_list(args),
+        "__fish_colorize" => super::highlight::run(argv),
+        "__fish_escape_var" => {
+            crate::ported::params::setsparam("__fish_ev", &escape_variable(args));
+            0
+        }
         "contains" => contains(args),
         "path" => path(args),
         "__fish_printf" => printf(args),
@@ -1339,33 +1365,8 @@ fn escape(s: &str, style: &str) -> String {
             .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:02X}_", c as u32) })
             .collect(),
         "regex" => fancy_regex::escape(s).into_owned(),
-        _ => {
-            let plain = !s.is_empty()
-                && s.chars().all(|c| c.is_alphanumeric() || "_./-+,:@%=".contains(c));
-            if plain {
-                s.to_string()
-            } else if s.chars().any(|c| (c as u32) < 0x20 || c == '\x7f') {
-                s.chars()
-                    .map(|c| match c {
-                        '\n' => "\\n".to_string(),
-                        '\t' => "\\t".to_string(),
-                        '\r' => "\\r".to_string(),
-                        '\x08' => "\\b".to_string(),
-                        '\x1b' => "\\e".to_string(),
-                        c if (1..0x1a).contains(&(c as u32)) => format!("\\c{}", (b'a' + c as u8 - 1) as char),
-                        '\x1a'..='\x1f' => c.to_string(),
-                        c if (c as u32) < 0x20 || c == '\x7f' => format!("\\x{:02x}", c as u32),
-                        c if c.is_alphanumeric() => c.to_string(),
-                        c => format!("\\{c}"),
-                    })
-                    .collect()
-            } else if s.contains('\'') && !s.contains(['"', '$']) {
-                // a quote and nothing that double quotes would expand: fish prefers them
-                format!("\"{}\"", s.replace('\\', "\\\\"))
-            } else {
-                format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
-            }
-        }
+        // fish `escape_string` in the script style, as everywhere fish quotes a word
+        _ => super::complete::escape(s),
     }
 }
 
@@ -1635,8 +1636,9 @@ fn printf_float(arg: &str, failed: &mut bool) -> f64 {
 }
 
 /// Backslash escapes of a format or `%b` argument. Returns false after `\c`, which ends
-/// all output.
-fn printf_escapes(s: &str, out: &mut Vec<u8>, percent_b: bool) -> bool {
+/// all output, and the error for a `\x`, `\u` or `\U` with no hex digit after it, which
+/// ends `printf` there (printf.rs `print_esc` → `fatal_error`).
+fn printf_escapes(s: &str, out: &mut Vec<u8>, percent_b: bool) -> Result<bool, &'static str> {
     let b: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < b.len() {
@@ -1659,7 +1661,7 @@ fn printf_escapes(s: &str, out: &mut Vec<u8>, percent_b: bool) -> bool {
             'v' => out.push(11),
             'e' => out.push(27),
             '\\' => out.push(b'\\'),
-            'c' => return false,
+            'c' => return Ok(false),
             '0'..='7' => {
                 // up to three octal digits (`%b` also takes a leading 0)
                 let mut v = c.to_digit(8).unwrap_or(0);
@@ -1686,7 +1688,11 @@ fn printf_escapes(s: &str, out: &mut Vec<u8>, percent_b: bool) -> bool {
                     n += 1;
                 }
                 if n == 0 {
-                    out.extend_from_slice(format!("\\{c}").as_bytes());
+                    return Err(if c == 'x' {
+                        "missing hexadecimal number in escape"
+                    } else {
+                        "Missing hexadecimal number in Unicode escape"
+                    });
                 } else if c == 'x' {
                     out.push(v as u8);
                 } else if let Some(ch) = char::from_u32(v) {
@@ -1701,7 +1707,7 @@ fn printf_escapes(s: &str, out: &mut Vec<u8>, percent_b: bool) -> bool {
             }
         }
     }
-    true
+    Ok(true)
 }
 
 fn pad(text: &str, width: usize, left: bool) -> String {
@@ -1745,8 +1751,10 @@ fn printf(args: &[String]) -> i32 {
                     }
                 }
                 let piece: String = f[i..j.min(f.len())].iter().collect();
-                if !printf_escapes(&piece, &mut out, false) {
-                    break 'passes;
+                match printf_escapes(&piece, &mut out, false) {
+                    Ok(true) => {}
+                    Ok(false) => break 'passes,
+                    Err(msg) => return printf_fatal(&out, msg),
                 }
                 i = j;
                 continue;
@@ -1862,7 +1870,14 @@ fn printf(args: &[String]) -> i32 {
                     let a = args.get(next).cloned().unwrap_or_default();
                     next += 1;
                     let mut tmp = Vec::new();
-                    let go_on = printf_escapes(&a, &mut tmp, true);
+                    let go_on = match printf_escapes(&a, &mut tmp, true) {
+                        Ok(go_on) => go_on,
+                        // (what the argument gave before the bad escape is written too)
+                        Err(msg) => {
+                            out.extend_from_slice(&tmp);
+                            return printf_fatal(&out, msg);
+                        }
+                    };
                     let text = String::from_utf8_lossy(&tmp).into_owned();
                     out.extend_from_slice(pad(&text, wnum, flags.contains('-')).as_bytes());
                     if !go_on {
@@ -1886,6 +1901,15 @@ fn printf(args: &[String]) -> i32 {
     let _ = so.write_all(&out);
     let _ = so.flush();
     i32::from(failed)
+}
+
+/// The output so far, then the error that ends `printf` (status 1).
+fn printf_fatal(out: &[u8], msg: &str) -> i32 {
+    let mut so = std::io::stdout().lock();
+    let _ = so.write_all(out);
+    let _ = so.flush();
+    eprintln!("{msg}");
+    1
 }
 
 // ---- universal variables ----------------------------------------------------------
@@ -1956,6 +1980,11 @@ fn uvar_decode(s: &str) -> String {
 /// Read the file and define each variable in the running shell: a list is a zsh array, an
 /// exported one is tied to its exported scalar like `set -x` does.
 fn uvar_load() -> i32 {
+    // `-f` is fish's --no-config, under which fish neither reads nor writes the
+    // universal variables: `set -U` sets the variable for this shell only
+    if !crate::ported::zsh_h::isset(crate::ported::zsh_h::RCS) {
+        return 0;
+    }
     let Ok(text) = std::fs::read_to_string(uvar_path()) else { return 0 };
     let q = super::emit::squote;
     let mut code = String::new();
@@ -1993,9 +2022,65 @@ fn uvar_load() -> i32 {
     0
 }
 
+/// `set -U` (`__fish_uvar_list [-n] [-x] [-L]`): the universal variables, from the
+/// file, as fish's `set` lists any scope (builtins/set.rs `list`): sorted, the value
+/// escaped (`expand_escape_variable`) and cut to 60 characters and `…` when it is over
+/// 64, unless `-L`; `-n` names only, `-x` the exported ones only.
+fn uvar_list(args: &[String]) -> i32 {
+    // `-f` is fish's --no-config, under which fish neither reads nor writes the
+    // universal variables: `set -U` sets the variable for this shell only
+    if !crate::ported::zsh_h::isset(crate::ported::zsh_h::RCS) {
+        return 0;
+    }
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let (names_only, exported_only, long) = (has("-n"), has("-x"), has("-L"));
+    let text = std::fs::read_to_string(uvar_path()).unwrap_or_default();
+    let mut vars: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        let Some(mut rest) = line.strip_prefix("SETUVAR ") else { continue };
+        let mut export = false;
+        while let Some(flag) = rest.strip_prefix("--") {
+            let (f, tail) = flag.split_once(' ').unwrap_or((flag, ""));
+            export |= f == "export";
+            rest = tail;
+        }
+        let Some((name, value)) = rest.split_once(':') else { continue };
+        if exported_only && !export {
+            continue;
+        }
+        let items = if value == "\\x1d" || value.is_empty() { Vec::new() } else { value.split("\\x1e").map(uvar_decode).collect() };
+        vars.push((name.to_string(), items));
+    }
+    vars.sort();
+    let mut out = String::new();
+    for (name, items) in vars {
+        out.push_str(&name);
+        if !names_only && !(items.is_empty() || items.len() == 1 && items[0].is_empty()) {
+            let mut val: Vec<char> = escape_variable(&items).chars().collect();
+            let shorten = !long && val.len() > 64;
+            if shorten {
+                val.truncate(60);
+            }
+            out.push(' ');
+            out.extend(val);
+            if shorten {
+                out.push('…');
+            }
+        }
+        out.push('\n');
+    }
+    print!("{out}");
+    0
+}
+
 /// `__fish_uvar_write [--export] NAME VALUE…` sets a variable in the file, `-e NAME` removes it.
 /// The file is rewritten whole, keeping every other line, and replaced atomically.
 fn uvar_write(args: &[String]) -> i32 {
+    // `-f` is fish's --no-config, under which fish neither reads nor writes the
+    // universal variables: `set -U` sets the variable for this shell only
+    if !crate::ported::zsh_h::isset(crate::ported::zsh_h::RCS) {
+        return 0;
+    }
     let (erase, export, rest) = match args.first().map(String::as_str) {
         Some("-e") => (true, false, &args[1..]),
         Some("--export") => (false, true, &args[1..]),
@@ -2919,4 +3004,26 @@ fn test(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// fish `expand_escape_variable` (expand.rs:229): a variable's elements as `set`
+/// lists them, each in single quotes when there are several or it has a space and
+/// it holds no control character fish will not quote (`is_quotable`), else escaped.
+/// `__fish_escape_var ELEMENT…` leaves it in `$__fish_ev`.
+fn escape_variable(elems: &[String]) -> String {
+    let quotable = |s: &str| !s.chars().any(|c| "\n\t\r\x08\x1B".contains(c));
+    let mut out = String::new();
+    for el in elems {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if (elems.len() > 1 || el.contains(' ')) && quotable(el) {
+            out.push('\'');
+            out.push_str(el);
+            out.push('\'');
+        } else {
+            out.push_str(&super::complete::escape(el));
+        }
+    }
+    out
 }

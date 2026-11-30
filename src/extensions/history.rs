@@ -712,9 +712,11 @@ pub fn with_session_engine<R>(f: impl FnOnce(&HistoryEngine) -> R) -> Option<R> 
 /// Whether this shell may write `$HISTFILE`. `$HISTFILE` is zsh's file:
 /// zshrs keeps its own history in the SQLite index + text mirror and
 /// writes `$HISTFILE` only in `--zsh` mode, where it stands in for zsh.
-/// Sharing the file let zshrs's writes clobber zsh's history.
+/// Sharing the file let zshrs's writes clobber zsh's history. `--fish` runs
+/// in zsh's mode with fish's personality, and fish keeps its own history: it
+/// neither reads `$HISTFILE` as its history nor writes it.
 pub fn histfile_writable() -> bool {
-    crate::IS_ZSH_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    crate::IS_ZSH_MODE.load(std::sync::atomic::Ordering::Relaxed) && !crate::extensions::emulation_startup::fish_mode()
 }
 
 /// Whether `path` names the file `$HISTFILE` points at. Compared through

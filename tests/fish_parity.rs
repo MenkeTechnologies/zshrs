@@ -459,9 +459,12 @@ fn universal_variables_share_fish_variables_with_fish() {
     let cfg = scratch("uvar");
     let home = scratch("uvar-home");
     let zshrs = env!("CARGO_BIN_EXE_zshrs");
+    // (with its configuration, as fish is run below: under `-f`, fish's `--no-config`,
+    // neither shell reads or writes the universal file; the home is empty, so there are
+    // no startup files to read)
     let run_zshrs = |script: &str| {
         let mut child = Command::new(zshrs)
-            .args(["--fish", "-f"])
+            .args(["--fish"])
             .env_clear()
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &cfg)

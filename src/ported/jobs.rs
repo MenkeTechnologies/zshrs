@@ -5609,6 +5609,21 @@ pub fn waitonejob(jn: i32) {
                 deletejob(&mut tab, i, false);
             }
         }
+        // !!! RUST-ONLY !!! !!! FISH-MODE GATE !!! — the translation's `__fish_ret_pipeline A B …`
+        // (src/extensions/fish/builtins.rs) puts back a pipeline's statuses, which a
+        // command substitution or function prologue has to hand on as fish does: they
+        // become `pipestats[]` and `$pipestatus` instead of `(lastval)`.
+        if let Some(stats) = crate::fish::builtins::take_pipestatus_replay() {
+            let count = stats.len().min(MAX_PIPESTATS);
+            if let Ok(mut pguard) = PIPESTATS.get_or_init(|| Mutex::new([0; MAX_PIPESTATS])).lock() {
+                pguard[..count].copy_from_slice(&stats[..count]);
+            }
+            if let Ok(mut nguard) = NUMPIPESTATS.get_or_init(|| Mutex::new(0)).lock() {
+                *nguard = count;
+            }
+            crate::ported::params::setaparam("pipestatus", stats[..count].iter().map(i32::to_string).collect());
+            return;
+        }
         // c:1754 — `pipestats[0] = lastval;`
         let lastval = crate::ported::builtin::LASTVAL.load(std::sync::atomic::Ordering::Relaxed);
         let p = PIPESTATS.get_or_init(|| Mutex::new([0; MAX_PIPESTATS]));

@@ -6704,12 +6704,22 @@ impl ZshCompiler {
         } else {
             self.break_patches.len()
         };
-        // count on stack (compile the arg word), then the builtin name.
+        // count on stack (compile the arg word), whether the word has any quoting,
+        // then the builtin name. An unquoted word that expands to nothing is
+        // removed from the argument list (c:Src/subst.c prefork / remnulargs), so
+        // `continue $empty` is `continue` with no count, not a count of 0.
         self.compile_word_str(count_word);
+        let quoted = count_word.chars().any(|c| {
+            matches!(c, '"' | '\'' | '\\')
+                || c == crate::ported::zsh_h::Dnull
+                || c == crate::ported::zsh_h::Snull
+                || c == crate::ported::zsh_h::Bnull
+        });
+        self.builder.emit(Op::LoadInt(i64::from(quoted)), 0);
         let nc = self.builder.add_constant(Value::str(name));
         self.builder.emit(Op::LoadConst(nc), 0);
         self.builder.emit(
-            Op::CallBuiltin(crate::vm_helper::BUILTIN_BREAK_COUNT_VALIDATE, 2),
+            Op::CallBuiltin(crate::vm_helper::BUILTIN_BREAK_COUNT_VALIDATE, 3),
             0,
         );
         // Stash the validated count (Int, or 0 on the error path).

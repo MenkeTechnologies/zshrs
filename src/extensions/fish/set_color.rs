@@ -148,49 +148,56 @@ fn color_params(c: Color, base: Option<u8>) -> String {
 }
 
 /// On / off for the styles that have an off switch (`ResettableStyle`).
-#[derive(Clone, Copy, PartialEq)]
-enum Switch {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Switch {
     Unchanged,
     On(u8),
     Off,
 }
 
-pub fn run(argv: &[String]) -> i32 {
-    let args = &argv[1..];
-    // "Some code passes variables to set_color that don't exist": no arguments is a quiet failure
-    if args.is_empty() {
-        return 1;
-    }
-    let mut fg_opts: Vec<Color> = Vec::new();
-    let mut bg: Vec<Color> = Vec::new();
-    let mut ul_color: Vec<Color> = Vec::new();
-    let (mut bold, mut dim, mut reset, mut print) = (false, false, false, false);
-    let (mut italics, mut reverse, mut strike, mut underline) = (Switch::Unchanged, Switch::Unchanged, Switch::Unchanged, Switch::Unchanged);
-    let mut operands: Vec<&str> = Vec::new();
-    let fail = |msg: String| {
-        eprintln!("set_color: {msg}");
-        2
+/// The words of a `set_color` call (or of a `fish_color_*` variable) as fish parses
+/// them (text_face.rs `parse_text_face_and_options`).
+#[derive(Default)]
+struct Spec {
+    fg: Vec<Color>,
+    bg: Vec<Color>,
+    ul_color: Vec<Color>,
+    bold: bool,
+    dim: bool,
+    reset: bool,
+    print: bool,
+    italics: Option<Switch>,
+    reverse: Option<Switch>,
+    strike: Option<Switch>,
+    underline: Option<Switch>,
+    operands: Vec<String>,
+}
+
+/// Why the words did not parse: an error message (status 2), an unknown option (fish
+/// adds the call's trailer), or a status to return quietly.
+enum ParseErr {
+    Fail(String),
+    Unknown(String),
+    Status(i32),
+}
+
+fn parse(args: &[String]) -> Result<Spec, ParseErr> {
+    let mut sp = Spec::default();
+    let color = |v: &str, into: &mut Vec<Color>| match Color::parse(v) {
+        Some(c) => {
+            into.push(c);
+            Ok(())
+        }
+        None => Err(ParseErr::Fail(format!("Unknown color '{v}'"))),
     };
-    let unknown_option = |opt: &str| {
-        eprint!("set_color: {opt}: unknown option\n\n{}", super::report::trailer("set_color"));
-        2
-    };
-    macro_rules! color {
-        ($v:expr, $into:expr) => {
-            match Color::parse($v) {
-                Some(c) => $into.push(c),
-                None => return fail(format!("Unknown color '{}'", $v)),
-            }
-        };
-    }
-    let switch = |name: &str, arg: Option<&str>, on: u8| -> Result<Switch, String> {
+    let switch = |name: &str, arg: Option<&str>, on: u8| -> Result<Switch, ParseErr> {
         match arg {
             None | Some("on") => Ok(Switch::On(on)),
             Some("off") => Ok(Switch::Off),
-            Some(v) => Err(format!("--{name}: invalid option argument: {v}")),
+            Some(v) => Err(ParseErr::Fail(format!("--{name}: invalid option argument: {v}"))),
         }
     };
-    let underline_style = |arg: Option<&str>| -> Result<Switch, String> {
+    let underline_style = |arg: Option<&str>| -> Result<Switch, ParseErr> {
         Ok(match arg.unwrap_or("single") {
             "single" => Switch::On(1),
             "double" => Switch::On(2),
@@ -198,7 +205,7 @@ pub fn run(argv: &[String]) -> i32 {
             "dotted" => Switch::On(4),
             "dashed" => Switch::On(5),
             "off" => Switch::Off,
-            v => return Err(format!("invalid underline style: {v}")),
+            v => return Err(ParseErr::Fail(format!("invalid underline style: {v}"))),
         })
     };
     let mut i = 0;
@@ -206,7 +213,7 @@ pub fn run(argv: &[String]) -> i32 {
         let a = args[i].as_str();
         i += 1;
         if a == "--" {
-            operands.extend(args[i..].iter().map(String::as_str));
+            sp.operands.extend(args[i..].iter().cloned());
             break;
         }
         if let Some(long) = a.strip_prefix("--") {
@@ -224,36 +231,24 @@ pub fn run(argv: &[String]) -> i32 {
             };
             match name {
                 "foreground" | "background" | "underline-color" | "theme" => {
-                    let Some(v) = required() else { return 2 };
+                    let Some(v) = required() else { return Err(ParseErr::Status(2)) };
                     match name {
-                        "foreground" => color!(&v, fg_opts),
-                        "background" => color!(&v, bg),
-                        "underline-color" => color!(&v, ul_color),
+                        "foreground" => color(&v, &mut sp.fg)?,
+                        "background" => color(&v, &mut sp.bg)?,
+                        "underline-color" => color(&v, &mut sp.ul_color)?,
                         _ => {}
                     }
                 }
-                "bold" => bold = true,
-                "dim" => dim = true,
-                "reset" => reset = true,
-                "print-colors" => print = true,
-                "help" => return 0,
-                "italics" => match switch("italics", value, 3) {
-                    Ok(s) => italics = s,
-                    Err(e) => return fail(e),
-                },
-                "reverse" => match switch("reverse", value, 7) {
-                    Ok(s) => reverse = s,
-                    Err(e) => return fail(e),
-                },
-                "strikethrough" => match switch("strikethrough", value, 9) {
-                    Ok(s) => strike = s,
-                    Err(e) => return fail(e),
-                },
-                "underline" => match underline_style(value) {
-                    Ok(s) => underline = s,
-                    Err(e) => return fail(e),
-                },
-                _ => return unknown_option(a),
+                "bold" => sp.bold = true,
+                "dim" => sp.dim = true,
+                "reset" => sp.reset = true,
+                "print-colors" => sp.print = true,
+                "help" => return Err(ParseErr::Status(0)),
+                "italics" => sp.italics = Some(switch("italics", value, 3)?),
+                "reverse" => sp.reverse = Some(switch("reverse", value, 7)?),
+                "strikethrough" => sp.strike = Some(switch("strikethrough", value, 9)?),
+                "underline" => sp.underline = Some(underline_style(value)?),
+                _ => return Err(ParseErr::Unknown(a.to_string())),
             }
             continue;
         }
@@ -274,50 +269,235 @@ pub fn run(argv: &[String]) -> i32 {
                                     i += 1;
                                     v.clone()
                                 }
-                                None => return 2,
+                                None => return Err(ParseErr::Status(2)),
                             },
                         };
-                        if c == 'f' { color!(&v, fg_opts) } else { color!(&v, bg) }
-                        break;
-                    }
-                    'o' => bold = true,
-                    'd' => dim = true,
-                    'c' => print = true,
-                    'h' => return 0,
-                    'i' | 'r' | 's' | 'u' => {
-                        let r = match c {
-                            'i' => switch("italics", attached.as_deref(), 3).map(|s| italics = s),
-                            'r' => switch("reverse", attached.as_deref(), 7).map(|s| reverse = s),
-                            's' => switch("strikethrough", attached.as_deref(), 9).map(|s| strike = s),
-                            _ => underline_style(attached.as_deref()).map(|s| underline = s),
-                        };
-                        if let Err(e) = r {
-                            return fail(e);
+                        if c == 'f' {
+                            color(&v, &mut sp.fg)?
+                        } else {
+                            color(&v, &mut sp.bg)?
                         }
                         break;
                     }
-                    _ => return unknown_option(&format!("-{c}")),
+                    'o' => sp.bold = true,
+                    'd' => sp.dim = true,
+                    'c' => sp.print = true,
+                    'h' => return Err(ParseErr::Status(0)),
+                    'i' => {
+                        sp.italics = Some(switch("italics", attached.as_deref(), 3)?);
+                        break;
+                    }
+                    'r' => {
+                        sp.reverse = Some(switch("reverse", attached.as_deref(), 7)?);
+                        break;
+                    }
+                    's' => {
+                        sp.strike = Some(switch("strikethrough", attached.as_deref(), 9)?);
+                        break;
+                    }
+                    'u' => {
+                        sp.underline = Some(underline_style(attached.as_deref())?);
+                        break;
+                    }
+                    _ => return Err(ParseErr::Unknown(format!("-{c}"))),
                 }
             }
             continue;
         }
-        operands.push(a);
+        sp.operands.push(a.to_string());
     }
+    Ok(sp)
+}
+
+/// A text face: what the colour and style words resolve to (fish `TextFace`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Face {
+    fg: Color,
+    bg: Color,
+    ul_color: Color,
+    bold: bool,
+    dim: bool,
+    italics: Switch,
+    reverse: Switch,
+    strike: Switch,
+    underline: Switch,
+}
+
+impl Face {
+    /// The terminal's own face (fish `TextFace::terminal_default`): every style that
+    /// can be switched off is off.
+    pub(crate) const DEFAULT: Face = Face {
+        fg: Color::Normal,
+        bg: Color::Normal,
+        ul_color: Color::Normal,
+        bold: false,
+        dim: false,
+        italics: Switch::Off,
+        reverse: Switch::Off,
+        strike: Switch::Off,
+        underline: Switch::Off,
+    };
+
+    /// The face a `fish_color_*` value names (fish `parse_text_face_for_highlight`),
+    /// `None` when it names nothing (so the next variable in the fallback chain is
+    /// tried). Words that do not parse name nothing.
+    pub(crate) fn from_words(words: &[String]) -> Option<Face> {
+        let sp = parse(words).ok()?;
+        let mut fg = sp.fg;
+        for o in &sp.operands {
+            fg.extend(Color::parse(o));
+        }
+        let named = sp.reset
+            || sp.bold
+            || sp.dim
+            || !fg.is_empty()
+            || !sp.bg.is_empty()
+            || !sp.ul_color.is_empty()
+            || sp.italics.is_some()
+            || sp.reverse.is_some()
+            || sp.strike.is_some()
+            || sp.underline.is_some();
+        if !named {
+            return None;
+        }
+        let pick = |c: Option<Color>| match c {
+            Some(Color::Reset) | None => Color::Normal,
+            Some(c) => c,
+        };
+        Some(Face {
+            fg: pick(best(&fg)),
+            bg: pick(best(&sp.bg)),
+            ul_color: pick(best(&sp.ul_color)),
+            bold: sp.bold,
+            dim: sp.dim,
+            // (what the words leave unsaid is the terminal default's: off)
+            italics: sp.italics.unwrap_or(Switch::Off),
+            reverse: sp.reverse.unwrap_or(Switch::Off),
+            strike: sp.strike.unwrap_or(Switch::Off),
+            underline: sp.underline.unwrap_or(Switch::Off),
+        })
+    }
+
+    /// This face with the background set to the terminal's (fish's `colorize`).
+    pub(crate) fn without_background(mut self) -> Face {
+        self.bg = Color::Normal;
+        self
+    }
+
+    /// This face's background and reverse taken from `other` (fish
+    /// `resolve_spec_uncached` for a background role).
+    pub(crate) fn with_background_of(mut self, other: Face) -> Face {
+        self.bg = other.bg;
+        if self.reverse != Switch::On(7) {
+            self.reverse = other.reverse;
+        }
+        self
+    }
+}
+
+/// The escape sequence that turns the terminal from face `last` to `face`, and the
+/// face it is in afterwards (fish terminal.rs `set_text_face_internal` through one
+/// SGR): bold and dim have no off switch, so leaving them resets everything first.
+pub(crate) fn transition(last: Face, face: Face) -> (String, Face) {
+    let mut params: Vec<String> = Vec::new();
+    let mut now = last;
+    if (now.bold && !face.bold) || (now.dim && !face.dim) {
+        params.push(String::new());
+        now = Face::DEFAULT;
+    }
+    if face.fg != now.fg {
+        params.push(if face.fg == Color::Normal { "39".into() } else { color_params(face.fg, Some(30)) });
+        now.fg = face.fg;
+    }
+    if face.bg != now.bg {
+        params.push(if face.bg == Color::Normal { "49".into() } else { color_params(face.bg, Some(40)) });
+        now.bg = face.bg;
+    }
+    if face.ul_color != now.ul_color {
+        params.push(if face.ul_color == Color::Normal { "59".into() } else { color_params(face.ul_color, None) });
+        now.ul_color = face.ul_color;
+    }
+    if face.bold && !now.bold {
+        params.push("1".into());
+        now.bold = true;
+    }
+    if face.underline != now.underline {
+        match face.underline {
+            Switch::On(1) => params.push("4".into()),
+            Switch::On(n) => params.push(format!("4:{n}")),
+            Switch::Off => params.push("24".into()),
+            Switch::Unchanged => {}
+        }
+        if face.underline != Switch::Unchanged {
+            now.underline = face.underline;
+        }
+    }
+    if face.dim && !now.dim {
+        params.push("2".into());
+        now.dim = true;
+    }
+    for (want, have, off) in [
+        (face.italics, &mut now.italics, "23"),
+        (face.reverse, &mut now.reverse, "27"),
+        (face.strike, &mut now.strike, "29"),
+    ] {
+        if want != *have {
+            match want {
+                Switch::On(n) => params.push(n.to_string()),
+                Switch::Off => params.push(off.into()),
+                Switch::Unchanged => continue,
+            }
+            *have = want;
+        }
+    }
+    if params.is_empty() || crate::ported::params::getsparam("TERM").as_deref() == Some("dumb") {
+        return (String::new(), now);
+    }
+    (format!("\x1b[{}m", params.join(";")), now)
+}
+
+pub fn run(argv: &[String]) -> i32 {
+    let args = &argv[1..];
+    // "Some code passes variables to set_color that don't exist": no arguments is a quiet failure
+    if args.is_empty() {
+        return 1;
+    }
+    let sp = match parse(args) {
+        Ok(sp) => sp,
+        Err(ParseErr::Fail(msg)) => {
+            eprintln!("set_color: {msg}");
+            return 2;
+        }
+        Err(ParseErr::Unknown(opt)) => {
+            eprint!("set_color: {opt}: unknown option\n\n{}", super::report::trailer("set_color"));
+            return 2;
+        }
+        Err(ParseErr::Status(st)) => return st,
+    };
+    let Spec { fg: fg_opts, bg, ul_color, bold, dim, mut reset, print, italics, reverse, strike, underline, operands } = sp;
+    let (italics, reverse, strike, underline) = (
+        italics.unwrap_or(Switch::Unchanged),
+        reverse.unwrap_or(Switch::Unchanged),
+        strike.unwrap_or(Switch::Unchanged),
+        underline.unwrap_or(Switch::Unchanged),
+    );
     if !operands.is_empty() && !fg_opts.is_empty() {
-        return fail("--foreground: option cannot be used with a non-option argument".to_string());
+        eprintln!("set_color: --foreground: option cannot be used with a non-option argument");
+        return 2;
     }
     if print {
         if !fg_opts.is_empty() {
-            return fail("--foreground --print-colors: options cannot be used together".to_string());
+            eprintln!("set_color: --foreground --print-colors: options cannot be used together");
+            return 2;
         }
-        let names: Vec<&str> = if operands.is_empty() {
-            NAMED.iter().filter(|n| n.2).map(|n| n.0).chain(std::iter::once("normal")).collect()
+        let names: Vec<String> = if operands.is_empty() {
+            NAMED.iter().filter(|n| n.2).map(|n| n.0.to_string()).chain(std::iter::once("normal".to_string())).collect()
         } else {
             operands
         };
         let mut out = String::new();
         for n in names {
-            out.push_str(n);
+            out.push_str(&n);
             out.push('\n');
         }
         print!("{out}");
@@ -325,11 +505,11 @@ pub fn run(argv: &[String]) -> i32 {
     }
     // "for historical reasons" `reset` only resets as the first argument
     let mut fg = fg_opts;
-    if operands.first() == Some(&"reset") {
+    if operands.first().map(String::as_str) == Some("reset") {
         print!("\x1b[m");
         return 0;
     }
-    for o in operands {
+    for o in &operands {
         if o == "reset" {
             continue;
         }
@@ -340,7 +520,10 @@ pub fn run(argv: &[String]) -> i32 {
                 }
                 fg.push(c);
             }
-            None => return fail(format!("Unknown color '{o}'")),
+            None => {
+                eprintln!("set_color: Unknown color '{o}'");
+                return 2;
+            }
         }
     }
     let fg = best(&fg);

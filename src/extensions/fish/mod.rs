@@ -21,6 +21,7 @@ pub mod emit;
 pub mod pager;
 pub mod parse;
 pub mod report;
+pub mod highlight;
 pub mod set_color;
 pub mod setcmd;
 pub mod term;
@@ -272,7 +273,7 @@ mod tests {
         // marker `status is-command-substitution` reads, the block fish's errors list,
         // its source); a failed last command is carried out to the command around it,
         // which reports it and does not run
-        let run = "__fc1=${ local __fish_incs=$? __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'1${__fish_bt:+$'\\x1d'$__fish_bt} __fish_srcfn= __fish_src='ls' __fish_xerr=0; __fish_ret $__fish_incs\nls ${${__fish_at::=1 0 2}:+}\n__fish_cs=$?; (( __fish_xerr && __fish_cs == __fish_xerr )) && { __fish_xe=$__fish_cs; __fish_xa='1 COL 4'; __fish_xt='TEXT'; }; print -rn x; __fish_ret $__fish_cs }";
+        let run = "__fc1=${ local __fish_incs=$? __fish_npa=(\"${pipestatus[@]}\") __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'1${__fish_bt:+$'\\x1d'$__fish_bt} __fish_srcfn= __fish_src='ls' __fish_xerr=0; __fish_ret_pipeline \"${__fish_npa[@]}\"\nls ${${__fish_at::=1 0 2}:+}\n__fish_cs=$?; (( __fish_xerr && __fish_cs == __fish_xerr )) && { __fish_xe=$__fish_cs; __fish_xa='1 COL 4'; __fish_xt='TEXT'; }; print -rn x; __fish_ret $__fish_cs }";
         let run = |col: usize, text: &str| run.replace("COL", &col.to_string()).replace("TEXT", text);
         let gated = |cmd: &str| format!("{{ __fish_hs=$?; if (( __fish_xe )); then __fish_error cmdsub $__fish_xe ${{=__fish_xa}} \"$__fish_xt\"; __fish_hs=$__fish_xe; __fish_xe=0; __fish_ret $__fish_hs; else __fish_ret $__fish_hs; {cmd}\nfi; }}");
         assert_eq!(

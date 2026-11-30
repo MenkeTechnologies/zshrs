@@ -4652,15 +4652,16 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
             match v {
                 // Array → splice items as separate elements (splat);
                 // empty array contributes nothing (empty elision).
+                // (each element escaped: crate::typeset_pack::PACK_ESC)
                 Value::Array(items) => {
                     for item in items.iter() {
                         out.push('\u{1f}');
-                        out.push_str(&item.to_str());
+                        crate::typeset_pack::pack_elem(&mut out, &item.to_str());
                     }
                 }
                 other => {
                     out.push('\u{1f}');
-                    out.push_str(&other.to_str());
+                    crate::typeset_pack::pack_elem(&mut out, &other.to_str());
                 }
             }
         }
@@ -8398,14 +8399,20 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
     });
 
     // `break N`/`continue N` with a RUNTIME level count. Pops [count,
-    // name]; math-evaluates count (c:builtin.c:5811 `mathevali`); on
+    // quoted, name]; math-evaluates count (c:builtin.c:5811 `mathevali`); on
     // count <= 0 emits `argument is not positive: N` via zerrnam (sets
     // errflag → abort, c:5813) and pushes Int(0) (matches no jump-table
     // entry → control falls through to the errflag abort). Otherwise
     // pushes Int(count) for the compiled jump table to dispatch on.
     vm.register_builtin(BUILTIN_BREAK_COUNT_VALIDATE, |vm, _argc| {
         let name = vm.pop().to_str();
+        let quoted = vm.pop().to_int() != 0;
         let count_s = vm.pop().to_str();
+        // an unquoted count word that expanded to nothing is no argument at all:
+        // the innermost loop, as a bare `break`/`continue`
+        if count_s.is_empty() && !quoted {
+            return Value::Int(1);
+        }
         // c:5816 — mathevali zerr's a bad expression itself; its errflag
         // then suppresses the zerrnam below.
         let count = match crate::ported::math::mathevali(&count_s) {

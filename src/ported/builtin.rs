@@ -1084,8 +1084,7 @@ pub fn execbuiltin(
                             // REJOIN_SEP around each element (fusevm_bridge
                             // BUILTIN_TYPESET_PAREN_PACK); unpack it the way
                             // bin_typeset does.
-                            let mut elems: Vec<&str> =
-                                val[1..val.len() - 1].split('\u{1f}').collect();
+                            let mut elems: Vec<String> = crate::typeset_pack::split_packed(&val[1..val.len() - 1]);
                             if elems.first().is_some_and(|e| e.is_empty()) {
                                 elems.remove(0);
                             }
@@ -1097,7 +1096,7 @@ pub fn execbuiltin(
                             xtrerr_fputs("("); // c:455
                             for e in elems {
                                 xtrerr_fputs(" "); // c:479
-                                xtrerr_fputs(&quotedzputs(e)); // c:480-481
+                                xtrerr_fputs(&quotedzputs(&e)); // c:480-481
                             }
                             xtrerr_fputs(" )"); // c:485
                             emitted = true;
@@ -4636,6 +4635,7 @@ thread_local! {
     static TYPESET_M_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+
 /// Port of `bin_typeset()` from `Src/builtin.c:2655`.
 /// C decl: `bin_typeset(char *name, char **argv, LinkList assigns, Options ops, int func)`
 /// C: `int bin_typeset(char *name, char **argv, LinkList assigns,
@@ -5753,7 +5753,7 @@ pub fn bin_typeset(
                     // fragments are dropped: a `[k]=` triad's empty VALUE
                     // (c:Src/subst.c:77) is an element and must keep its
                     // slot, as in the generic array-init path below.
-                    let mut v: Vec<String> = inner.split('\u{1f}').map(String::from).collect();
+                    let mut v: Vec<String> = crate::typeset_pack::split_packed(inner);
                     if v.first().is_some_and(|s| s.is_empty()) {
                         v.remove(0);
                     }
@@ -7910,7 +7910,7 @@ pub fn bin_typeset(
                     // to match). Boundary empties from the `=(` / `)` argv
                     // fragments are removed by the first/last-empty trim
                     // immediately below.
-                    inner.split('\u{1f}').map(String::from).collect::<Vec<_>>()
+                    crate::typeset_pack::split_packed(inner)
                 } else {
                     inner.split_whitespace().map(String::from).collect()
                 };

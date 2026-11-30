@@ -62,16 +62,17 @@ __fish_command_query() {
 # clamped to the last element (a range wholly past the end is skipped); an empty `a` is
 # 1 for the first index, an empty `b` is -1.
 __fish_index() {
-  local __dest=$1 __name=$2 __s=$3 __t __a __b __n __i __j __d
-  local -a __toks __src __idx __out
+  # (the list is read before any command runs: `$pipestatus` is the caller's only until then)
+  local __dest=$1 __name=$2 __s=$3 __t __a __b __n __i __j __d __set=${(P)+2} __src=("${(@P)2}")
+  local -a __toks __idx __out
   # fish lets whitespace stand on either side of `..` (`[2 ..3]`, `[1.. ]`)
   while [[ $__s == *" .."* ]]; do __s=${__s// ../..}; done
   while [[ $__s == *".. "* ]]; do __s=${__s//.. /..}; done
   __toks=(${=__s})
   if [[ $__name == - ]]; then
     __src=("${@:4}")
-  elif (( ${(P)+__name} )); then
-    __src=("${(@P)__name}")
+  elif (( ! __set )); then
+    __src=()
   fi
   __n=$#__src
   for __t in $__toks; do
@@ -171,13 +172,14 @@ status() {
 }
 __fish_set_list() {
   # locals are `__`-prefixed: they show up in $parameters while this runs and are skipped
-  local __sc= __nm= __ex= __lg= __n __k __line __v __t
+  local __sc= __nm= __ex= __lg= __n __k __line __v __t __fish_ev
   local -a __vals __out __in
   local __hasin=
   for __k; do [[ $__k == --in=* ]] && __hasin=1; done
   for __k; do
     case $__k in
-      --global|--universal) __sc=g ;;
+      --universal) __sc=U ;;
+      --global) __sc=g ;;
       --local) __sc=l ;;
       --names) __nm=1 ;;
       --long) __lg=1 ;;
@@ -185,10 +187,15 @@ __fish_set_list() {
       --export) __ex=1 ;;
       --*) ;;
       -*) for __v in ${(s::)__k#-}; do
-            case $__v in g|U) __sc=g ;; l) __sc=l ;; n) __nm=1 ;; L) __lg=1 ;; x) __ex=1 ;; esac
+            case $__v in g) __sc=g ;; U) __sc=U ;; l) __sc=l ;; n) __nm=1 ;; L) __lg=1 ;; x) __ex=1 ;; esac
           done ;;
     esac
   done
+  # the universal scope is the file's (its variables are globals here as well)
+  if [[ $__sc == U ]]; then
+    __fish_uvar_list ${__nm:+-n} ${__ex:+-x} ${__lg:+-L}
+    return 0
+  fi
   for __n in ${(ok)parameters}; do
     __k=$__n
     case $__n in
@@ -197,16 +204,21 @@ __fish_set_list() {
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
       __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__hasin|__virtual|__fn|__fv) continue ;;
-      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps)) continue ;;
+      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
       __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
       __*) (( ${+__fish_internal[$__n]} )) && continue; [[ $__sc == l ]] && continue ;;
       _fish_x|_fl*|_fish_v_*|.*) continue ;;
-      # zsh's own parameters, which fish does not have
-      CPUTYPE|HOST|INFOPATH|KEYTIMEOUT|LISTMAX|LOGNAME|MACHTYPE|MAILCHECK|OSTYPE|TIMEFMT|TMPPREFIX|TTY|VENDOR|ZSH_*|signals) continue ;;
+      # zsh's own parameters, which fish does not have (unless they came from the
+      # environment, as anything exported does)
+      CPUTYPE|HOST|INFOPATH|KEYTIMEOUT|LISTMAX|LOGNAME|MACHTYPE|MAILCHECK|OSTYPE|TIMEFMT|TMPPREFIX|TTY|VENDOR|ZSH_*|signals)
+        [[ $__sc != l && ${parameters[$__n]} == *export* ]] || continue ;;
       chpwd_functions|precmd_functions|preexec_functions|zshexit_functions|periodic_functions|*_functions) continue ;;
       dirprev|dirnext) (( ${#${(P)__n}} )) || continue ;;
-      PWD|SHLVL|OLDPWD) [[ -n $__ex ]] || continue ;;
+      PWD) [[ -n $__ex ]] || continue ;;
+      # fish has these only when they came from the environment (zsh sets OLDPWD
+      # itself, unexported)
+      SHLVL|OLDPWD) [[ $__sc != l && ${parameters[$__n]} == *export* ]] || continue ;;
       path) __k=PATH; [[ $__sc == l ]] && continue ;;
       cdpath) __k=CDPATH; [[ $__sc == l ]] && continue ;;
       manpath) __k=MANPATH; [[ $__sc == l ]] && continue ;;
@@ -217,15 +229,14 @@ __fish_set_list() {
     [[ -n $__ex && $__t != *export* ]] && continue
     if [[ -n $__nm ]]; then __out+=($__k); continue; fi
     # the path variables are lists in fish: their elements, from the tied arrays
-    if [[ $__n == (PATH|CDPATH|MANPATH) ]]; then __vals=("${(@P)${(L)__n}}")
+    if [[ $__n == (PATH|CDPATH|MANPATH|FPATH) ]]; then __vals=("${(@P)${(L)__n}}")
     elif (( ${+parameters[__fx_$__n]} )); then __vals=("${(@P)${:-__fx_$__n}}")   # an exported list
     elif [[ $__t == array* ]]; then __vals=("${(@P)__n}")
     else __vals=("${(P)__n}"); fi
     __line=$__k
-    if (( ${#__vals} == 1 )); then
-      [[ -n ${__vals[1]} ]] && __line+=" ${(q-)__vals[1]}"
-    else
-      for __v in "${__vals[@]}"; do __line+=" '${__v//\'/\\\'}'"; done
+    # (a variable whose one element is empty lists with no value, as one with none)
+    if (( ${#__vals} > 1 )) || [[ -n ${__vals[1]-} ]]; then
+      __fish_escape_var "${__vals[@]}"; __line+=" $__fish_ev"
     fi
     # `set` shortens a long value to 60 characters and an ellipsis; `set -L` does not
     if [[ -z $__lg ]] && (( ${#__line} - ${#__k} - 1 > 64 )); then
@@ -235,9 +246,8 @@ __fish_set_list() {
   done
   # a function's own `argv` is always local to it
   if [[ -n $__hasin ]]; then
-    if (( ${#__fish_av} == 1 )); then __out+=("argv ${(q-)__fish_av[1]}")
-    elif (( ${#__fish_av} )); then
-      __line=argv; for __v in "${__fish_av[@]}"; do __line+=" '${__v//\'/\\\'}'"; done; __out+=($__line)
+    if (( ${#__fish_av} > 1 )) || [[ -n ${__fish_av[1]-} ]]; then
+      __fish_escape_var "${__fish_av[@]}"; __out+=("argv $__fish_ev")
     else __out+=(argv); fi
     __out=("${(@o)__out}")
   fi
@@ -248,7 +258,7 @@ __fish_set_list() {
       __fish_config_dir ${__fish_config_dir[1]} __fish_data_dir ${__fish_data_dir[1]}
       __fish_help_dir ${__fish_help_dir[1]} __fish_man_dir ${__fish_man_dir[1]}
       __fish_sysconf_dir ${__fish_sysconf_dir[1]} __fish_user_data_dir ${__fish_user_data_dir[1]}
-      argv '' fish_bind_mode default fish_history '' fish_killring '' fish_pid $$
+      argv '' fish_bind_mode default fish_history '' fish_killring ''
       fish_private_mode 1 fish_terminal_color_theme '' history '' hostname ${HOST%%.*}
       pipestatus 0 status 0 status_generation 0 COLUMNS ${COLUMNS:-80} LINES ${LINES:-24}
       EUID $EUID IFS x
@@ -259,7 +269,7 @@ __fish_set_list() {
       [[ -n ${(M)__out:#$__k( *|)} ]] && continue
       if [[ -n $__nm ]]; then __out+=($__k)
       elif [[ $__k == IFS ]]; then __out+=('IFS \n\ \t')
-      elif [[ -n ${__virtual[$__k]} ]]; then __line="$__k ${(q-)__virtual[$__k]}"
+      elif [[ -n ${__virtual[$__k]} ]]; then __fish_escape_var "${__virtual[$__k]}"; __line="$__k $__fish_ev"
         if [[ -z $__lg ]] && (( ${#__line} - ${#__k} - 1 > 64 )); then __line="$__k ${__line[$(( ${#__k} + 2 )),$(( ${#__k} + 61 ))]}…"; fi
         __out+=($__line)
       else __out+=($__k); fi
@@ -407,7 +417,8 @@ __fish_pvsplit() {
 }
 # Is NAME in the universal variable file?
 __fish_uvar_has() {
-  [[ -r $__fish_uvar_file ]] || return 1
+  # (none under -f, fish's --no-config, which leaves the universal file alone)
+  [[ -o rcs && -r $__fish_uvar_file ]] || return 1
   local __l
   for __l in "${(@f)$(<$__fish_uvar_file)}"; do
     [[ $__l == SETUVAR\ * ]] || continue
@@ -1078,32 +1089,53 @@ dirh() {
 # fish lists its history newest first and, on a terminal, through a pager
 # (history.fish:75-99): __fish_anypager's choice of $PAGER when it exists, else
 # less, lv, most or more, with less told to act like cat when the list fits
+# the lines `builtin history search` prints: syntax-coloured as fish colours them
+# (fish/highlight.rs) when --color is `always`, or `auto` and stdout is a terminal
 __fish_history_print() {
+  local color=$1; shift
   (( $# )) || return 0
-  if [[ ! -t 1 ]]; then print -rl -- "$@"; return 0; fi
+  if [[ $color == always || ( $color == auto && -t 1 ) ]]; then __fish_colorize "$@"
+  else print -rl -- "$@"; fi
+}
+typeset -ga __fish_hist_app
+# fish's `history` function (functions/history.fish): a search, the default, shown
+# through a pager in colour when stdout is a terminal; `builtin history` otherwise
+history() {
+  local sub=search color=
+  case ${1-} in
+    search|delete|merge|save|clear|clear-session|append) sub=$1; shift ;;
+  esac
+  [[ $sub != search ]] && { __fish_builtin_history $sub "$@"; return }
+  if [[ ! -t 1 ]]; then __fish_builtin_history search "$@"; return; fi
   local -a pager=(${(z)PAGER-})
-  local p
+  local p a
   if [[ -z ${pager[1]-} ]] || (( ! $+commands[${pager[1]}] )); then
     pager=(cat)
     for p in less lv most more; do (( $+commands[$p] )) && { pager=($p); break }; done
   fi
   [[ ${(t)LESS} == *export* ]] || local -x LESS="--quit-if-one-screen --RAW-CONTROL-CHARS"
   [[ ${(t)LV} == *export* ]] || local -x LV=-c
-  print -rl -- "$@" | $pager
+  for a; do [[ $a == --color(=*|) ]] && color=1; done
+  __fish_builtin_history search ${color:---color=always} "$@" | $pager
 }
-typeset -ga __fish_hist_app
-history() {
-  local sub=${1-} term limit= mode=contains a k
+# fish's `builtin history`
+__fish_builtin_history() {
+  local sub=${1-} term limit= mode=contains color=auto a k
   local -a newest=()
   for k in ${(kOn)history}; do newest+=("${history[$k]}"); done
-  # `history append` in a shell with no history list of its own (a script)
+  # `history append` in a shell with no history list of its own (a script); fish's
+  # history holds a command once, at its newest place
   newest=("${(Oa@)__fish_hist_app}" "${(@)newest}")
+  newest=("${(@u)newest}")
   case $sub in
     search) shift
       while [[ ${1-} == -* ]]; do
         case $1 in
           -e|--exact) mode=exact ;; -p|--prefix) mode=prefix ;; -c|--contains) mode=contains ;;
           -n|--max) limit=$2; shift ;;
+          --color=*) color=${1#--color=} ;;
+          --color) color=$2; shift ;;
+          --) shift; break ;;
         esac
         shift
       done
@@ -1115,7 +1147,7 @@ history() {
         *) hits=(${(M)newest:#*${(b)term}*}) ;;
       esac
       [[ -n $limit ]] && hits=(${hits[1,limit]})
-      __fish_history_print "${hits[@]}" ;;
+      __fish_history_print $color "${hits[@]}" ;;
     append) shift; __fish_hist_app+=("$*"); print -s -r -- "$*" 2>/dev/null; return 0 ;;
     save) builtin fc -W 2>/dev/null; return 0 ;;
     merge) [[ -o interactive ]] || { print -u2 -r -- "history: can't merge history in private mode"; return 2; }
@@ -1148,7 +1180,7 @@ history() {
       builtin fc -p
       for k in "${keep[@]}"; do print -s -r -- "$k"; done
       return 0 ;;
-    '') __fish_history_print "${newest[@]}" ;;
+    '') __fish_history_print $color "${newest[@]}" ;;
   esac
   return 0
 }
@@ -1707,7 +1739,9 @@ if [[ -o interactive ]]; then
 fi
 # the `__` names above are the shell's own; `set -n` lists none of them
 typeset -gA __fish_internal
-for __n in ${(k)parameters[(I)__*]}; do __fish_internal[$__n]=1; done
+# (not the ones imported from the environment, such as macOS's __CF_USER_TEXT_ENCODING:
+# fish lists those)
+for __n in ${(k)parameters[(I)__*]}; do [[ ${parameters[$__n]} == *export* ]] || __fish_internal[$__n]=1; done
 unset __n
 # fish's share/config.fish: the default theme's colours, for the variables not already set
 # (after the snapshot above: `set --names` in fish_config reads it). `-f` is fish's
