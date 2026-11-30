@@ -343,53 +343,103 @@ __fish_zmap+=(fish_history __fish_virt_fish_history IFS __fish_virt_IFS status '
 (( COLUMNS )) || COLUMNS=80
 (( LINES )) || LINES=24
 typeset -ga __fish_abbr_order
+# fish's abbr (builtins/abbr.rs). A record is "position US expansion US regex US function US
+# cursor-marker US commands" (US = \x1f, the commands joined by \x02), kept in the order added.
+# Only a plain one (no regex, function or command restriction) is also a zsh alias, which is
+# what expands it at the prompt.
 __fish_abbr() {
-  local op=show pos=command a name exp
-  local -a args
+  local pos=command a name exp regex= func= cursor= op= rec old new i line
+  local -a args=() cmds=() ops=() f
+  local us=$'\x1f'
   while (( $# )); do
     a=$1; shift
     case $a in
-      -a|--add) op=add ;; -e|--erase) op=erase ;; -l|--list) op=list ;;
-      -s|--show) op=show ;; -q|--query) op=query ;; -r|--rename) op=rename ;;
-      -p|--position) pos=$1; shift ;; --position=*) pos=${a#*=} ;;
-      -f|--function|--regex|--command|-c) shift ;;
-      --set-cursor|--set-cursor=*) ;;
+      -a|--add) ops+=(add) ;; -e|--erase) ops+=(erase) ;; -l|--list) ops+=(list) ;;
+      -s|--show) ops+=(show) ;; -q|--query) ops+=(query) ;; --rename) ops+=(rename) ;;
+      -p|--position|-r|--regex|-f|--function|-c|--command)
+        (( $# )) || { print -u2 -r -- "abbr: $a: option requires an argument"; return 2 }
+        case $a in
+          -p|--position) pos=$1 ;; -r|--regex) regex=$1 ;; -f|--function) func=$1 ;; *) cmds+=($1) ;;
+        esac
+        shift ;;
+      --position=*) pos=${a#*=} ;; --regex=*) regex=${a#*=} ;;
+      --function=*) func=${a#*=} ;; --command=*) cmds+=(${a#*=}) ;;
+      --set-cursor) cursor=% ;; --set-cursor=*) cursor=${a#*=} ;;
+      -h|--help) return 0 ;;
       --) args+=("$@"); break ;;
-      -*) ;;
+      -*) print -u2 -r -- "abbr: $a: unknown option"; return 2 ;;
       *) args+=("$a") ;;
     esac
   done
-  [[ $op == show ]] && (( ${#args} )) && op=add
+  if (( ${#ops} > 1 )); then print -u2 -r -- "abbr: Cannot combine options ${ops[1]}, ${ops[2]}"; return 2; fi
+  op=${ops[1]:-}
+  [[ -z $op ]] && { (( ${#args} )) && op=add || op=show }
+  if [[ $pos != (command|anywhere) ]]; then
+    print -u2 -r -- "abbr: Invalid position '$pos'"$'\n'"Position must be one of: command, anywhere"; return 2
+  fi
   case $op in
     add)
-      (( ${#args} >= 2 )) || { print -u2 -r -- 'abbr --add: Requires at least two arguments'; return 2 }
+      if [[ -n $func ]]; then
+        (( ${#args} )) || { print -u2 -r -- 'abbr --add: Requires at least two arguments'; return 2 }
+        (( ${#args} == 1 )) || { print -u2 -r -- 'abbr: too many arguments'; return 2 }
+      else
+        (( ${#args} >= 2 )) || { print -u2 -r -- 'abbr --add: Requires at least two arguments'; return 2 }
+      fi
       name=$args[1]; exp="${(j: :)args[2,-1]}"
-      [[ -n ${__fish_abbrs[$name]+x} ]] || __fish_abbr_order+=($name)
-      __fish_abbrs[$name]="$pos"$'\x1f'"$exp"
-      if [[ $pos == anywhere ]]; then alias -g -- "$name=$exp"; else alias -- "$name=$exp"; fi ;;
+      if [[ $name == *[[:space:]]* ]]; then
+        print -u2 -r -- "abbr --add: Abbreviation '$name' cannot have spaces in the word"; return 2
+      fi
+      (( ${#cmds} )) && pos=anywhere
+      __fish_abbr_order=("${(@)__fish_abbr_order:#$name}" $name)
+      __fish_abbrs[$name]="$pos$us$exp$us$regex$us$func$us$cursor$us${(pj:\x02:)cmds}"
+      unalias -- "$name" 2>/dev/null
+      if [[ -z $regex && -z $func && ${#cmds} == 0 ]]; then
+        if [[ $pos == anywhere ]]; then alias -g -- "$name=$exp"; else alias -- "$name=$exp"; fi
+      fi ;;
     show)
       for name in "${__fish_abbr_order[@]}"; do
-        pos=${__fish_abbrs[$name]%%$'\x1f'*} exp=${__fish_abbrs[$name]#*$'\x1f'}
-        if [[ $pos == anywhere ]]; then print -r -- "abbr -a --position anywhere -- ${(q-)name} ${(q-)exp}"
-        else print -r -- "abbr -a -- ${(q-)name} ${(q-)exp}"; fi
+        f=("${(@ps:\x1f:)__fish_abbrs[$name]}")
+        line="abbr -a"
+        [[ $f[1] == anywhere ]] && line+=" --position anywhere"
+        [[ -n $f[3] ]] && line+=" --regex $(string escape -- "$f[3]")"
+        for i in ${(ps:\x02:)f[6]}; do line+=" --command $(string escape -- $i)"; done
+        [[ -n $f[5] ]] && line+=" --set-cursor=$(string escape -- "$f[5]")"
+        [[ -n $f[4] ]] && line+=" --function $(string escape -- $f[4])"
+        line+=" -- $(string escape -- $name)"
+        [[ -z $f[4] || -n $f[2] ]] && line+=" $(string escape -- "$f[2]")"
+        print -r -- $line
       done ;;
     list) (( ${#__fish_abbr_order} )) && print -rl -- "${__fish_abbr_order[@]}" ;;
     query)
-      (( ${#args} )) || return 1
-      for name in "${args[@]}"; do [[ -n ${__fish_abbrs[$name]+x} ]] || return 1; done ;;
+      for name in "${args[@]}"; do [[ -n ${__fish_abbrs[$name]+x} ]] && return 0; done
+      return 1 ;;
     erase)
+      (( ${#args} )) || return 1
+      i=0
       for name in "${args[@]}"; do
-        [[ -n ${__fish_abbrs[$name]+x} ]] || { print -u2 -r -- "abbr --erase: No abbreviation named $name"; continue }
+        [[ -n ${__fish_abbrs[$name]+x} ]] || { i=4; continue }
         unset "__fish_abbrs[$name]"
         __fish_abbr_order=("${(@)__fish_abbr_order:#$name}")
         unalias -- "$name" 2>/dev/null
-      done ;;
+      done
+      return $i ;;
     rename)
       (( ${#args} == 2 )) || { print -u2 -r -- 'abbr --rename: Requires exactly two arguments'; return 2 }
-      [[ -n ${__fish_abbrs[$args[1]]+x} ]] || { print -u2 -r -- "abbr --rename: No abbreviation named $args[1]"; return 2 }
-      pos=${__fish_abbrs[$args[1]]%%$'\x1f'*} exp=${__fish_abbrs[$args[1]]#*$'\x1f'}
-      __fish_abbr --erase "$args[1]"
-      __fish_abbr --add --position $pos -- "$args[2]" $=exp ;;
+      old=$args[1] new=$args[2]
+      [[ $new == *[[:space:]]* ]] && { print -u2 -r -- "abbr --rename: Abbreviation '$new' cannot have spaces in the word"; return 2 }
+      [[ -n ${__fish_abbrs[$old]+x} ]] || { print -u2 -r -- "abbr --rename: No abbreviation named $old with the specified command restrictions"; return 1 }
+      rec=$__fish_abbrs[$old]
+      f=("${(@ps:\x1f:)rec}")
+      if [[ -n $f[6] ]] && (( ! ${#cmds} )); then
+        print -u2 -r -- "abbr --rename: No abbreviation named $old with the specified command restrictions"; return 1
+      fi
+      [[ -n ${__fish_abbrs[$new]+x} ]] && { print -u2 -r -- "abbr --rename: Abbreviation $new already exists, cannot rename $old"; return 2 }
+      unset "__fish_abbrs[$old]"; unalias -- "$old" 2>/dev/null
+      __fish_abbrs[$new]=$rec
+      __fish_abbr_order[${__fish_abbr_order[(ie)$old]}]=$new
+      if [[ -z $f[3] && -z $f[4] && -z $f[6] ]]; then
+        if [[ $f[1] == anywhere ]]; then alias -g -- "$new=$f[2]"; else alias -- "$new=$f[2]"; fi
+      fi ;;
   esac
   return 0
 }
@@ -1326,6 +1376,7 @@ __fish_on_event() {
   esac
 }
 emit() {
+  (( $# )) || { print -u2 -r -- 'emit: expected event name'; return 2; }
   local ev=$1 f
   shift
   for f in ${=__fish_events[$ev]}; do $f "$@"; done
