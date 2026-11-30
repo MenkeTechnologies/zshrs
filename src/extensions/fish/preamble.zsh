@@ -2146,3 +2146,20 @@ fi
 if [[ -o rcs ]] && { [[ -o interactive ]] || (( ${+__fish_force_load_default_theme} )) } && __fish_status_file get-file functions/fish_config.fish >/dev/null 2>&1; then
   fish_config theme choose default --no-override
 fi
+# share/config.fish also defines the debugger's SIGTRAP handler (line 107),
+# which fish lists among its functions (`complete -C 'fish_s'`); what the
+# translator makes of it, with where fish says it comes from
+if [[ -o rcs ]]; then
+  function fish_sigtrap_handler {
+    __fish_frame function fish_sigtrap_handler "${(j: :)pipestatus}" "$@"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn=fish_sigtrap_handler __fish_xerr=0
+    __fish_ret $__fish_fs
+    breakpoint
+  }
+  __fish_fnsrc[fish_sigtrap_handler]=$'function fish_sigtrap_handler --description \'TRAP handler: debug prompt\' --no-scope-shadowing --on-signal SIGTRAP\n    breakpoint\nend'
+  __fish_fnlines[fish_sigtrap_handler]=$'function fish_sigtrap_handler --on-signal TRAP --no-scope-shadowing --description "TRAP handler: debug prompt"\n    breakpoint\nend'
+  __fish_fnline[fish_sigtrap_handler]=107
+  __fish_fnfile[fish_sigtrap_handler]=embedded:config.fish
+  __fish_fndesc[fish_sigtrap_handler]='TRAP handler: debug prompt'
+  __fish_fnshadow[fish_sigtrap_handler]=1
+  trap fish_sigtrap_handler TRAP
+fi
