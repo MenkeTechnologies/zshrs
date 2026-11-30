@@ -671,6 +671,8 @@ __fish_inproc() {
 typeset -gA __fish_gtrans
 __fish_gsets() {
   local n=$1 w
+  # (these change the shell's directory, which a forked pipeline stage could not)
+  case $n in cd|pushd|popd|prevd|nextd) return 0 ;; esac
   (( ${+__fish_gset[$n]} || ${+__fish_gtrans[$n]} )) && return 0
   (( ${2:-0} > 4 )) && return 1
   for w in ${=${__fish_fnsrc[$n]//[^A-Za-z0-9_]/ }}; do
@@ -1076,7 +1078,22 @@ __fish_chpwd() {
 chpwd_functions+=(__fish_chpwd)
 # `cd -` walks back through the directory history, as `prevd` does
 cd() {
-  if [[ $# == 1 && $1 == - ]]; then prevd; else builtin cd "$@"; fi
+  local -a ops=("$@")
+  while [[ ${ops[1]-} == -[LP] || ${ops[1]-} == -- ]]; do shift ops; done
+  if (( ${#ops} > 1 )); then print -u2 -r -- "cd: expected 1 arguments; got ${#ops}"; return 2; fi
+  if [[ ${ops[1]-x} == '' ]]; then print -u2 -r -- "cd: Empty directory '' does not exist"; return 1; fi
+  if [[ ${ops[1]-} == - ]]; then prevd; else builtin cd "$@"; fi
+}
+# fish's pushd with nothing to swap with, and popd with an empty stack, fail
+pushd() {
+  if (( ! $# && ! ${#dirstack} )); then print -u2 -r -- "pushd: no other directory"; return 1; fi
+  # a rotation (`pushd +2`) shows the stack, as fish's does
+  if [[ ${1-} == [+-]<-> ]]; then builtin pushd "$@" >/dev/null && dirs; return; fi
+  builtin pushd "$@"
+}
+popd() {
+  if (( ! ${#dirstack} )); then print -u2 -r -- "popd: Directory stack is empty…"; return 1; fi
+  builtin popd "$@"
 }
 prevd() {
   local n=1 d list=
