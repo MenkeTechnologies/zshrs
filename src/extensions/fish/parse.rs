@@ -97,6 +97,23 @@ impl Word {
             _ => None,
         }
     }
+
+    /// Can this word, once expanded, start with a `-`? A literal says so itself; in a quoted
+    /// word that opens with a variable or substitution, a literal `-` elsewhere in it is the
+    /// sign it may expand to just a dash (`"$x-"` with `x` empty). A bare `$x` is left alone:
+    /// it is by far the commonest and keeps the plain `echo`.
+    pub fn may_start_dash(&self) -> bool {
+        match self.parts.first() {
+            None => false,
+            Some(Part::Lit(t) | Part::Single(t) | Part::Raw(t)) => t.starts_with('-'),
+            Some(Part::Double(ds)) => match ds.first() {
+                None => false,
+                Some(DPart::Lit(t)) => t.starts_with('-'),
+                Some(_) => ds.iter().any(|d| matches!(d, DPart::Lit(t) if t.contains('-'))),
+            },
+            Some(Part::Var(_) | Part::Cmd(..)) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +227,9 @@ pub struct Parser {
     base: usize,
     /// Open `{ … }` blocks; a `}` at statement start closes one.
     braces: usize,
+    /// Open `while` / `for` loops in the function (or script) being read; `break` and
+    /// `continue` need one.
+    loops: usize,
 }
 
 /// Parse a whole fish script.
@@ -227,6 +247,7 @@ pub fn parse_at(src: &str, first: usize) -> PResult<Script> {
         nl,
         base: first - 1,
         braces: 0,
+        loops: 0,
     };
     let script = p.script(&[]).map_err(|e| format!("{e} (line {})", p.line_at(p.i)))?;
     match p.peek_kw() {
@@ -356,14 +377,14 @@ impl Parser {
                 }
             }
             match self.peek_word_text().as_deref() {
-                Some("and") => {
-                    self.i += 3;
-                    conn = Conn::And;
-                    continue;
-                }
-                Some("or") => {
-                    self.i += 2;
-                    conn = Conn::Or;
+                Some(kw @ ("and" | "or")) => {
+                    self.i += kw.len();
+                    conn = if kw == "and" { Conn::And } else { Conn::Or };
+                    // the command follows on the same line
+                    self.skip_blank();
+                    if matches!(self.peek(), None | Some('\n' | ';' | '#')) {
+                        return Err("fish: Expected a command, but found end of the input".to_string());
+                    }
                     continue;
                 }
                 _ => {}
@@ -382,6 +403,10 @@ impl Parser {
                 conn = Conn::Or;
                 self.skip_blank_nl();
             }
+        }
+        // `a &&` / `a; and` with nothing after it
+        if conn != Conn::Seq {
+            return Err("fish: Expected a command, but found end of the input".to_string());
         }
         Ok(out)
     }
@@ -567,7 +592,10 @@ impl Parser {
             Some("while") => {
                 self.eat_kw("while");
                 let cond = self.condition()?;
-                let body = self.script(&["end"])?;
+                self.loops += 1;
+                let body = self.script(&["end"]);
+                self.loops -= 1;
+                let body = body?;
                 self.expect_end()?;
                 Ok(Cmd::While {
                     cond,
@@ -582,7 +610,11 @@ impl Parser {
                 let line = self.line_at(start);
                 self.eat_kw("function");
                 let header = self.words_to_eol()?;
-                let body = self.script(&["end"])?;
+                // a function body is its own place: a loop around the definition does not count
+                let outer_loops = std::mem::take(&mut self.loops);
+                let body = self.script(&["end"]);
+                self.loops = outer_loops;
+                let body = body?;
                 self.expect_end()?;
                 let src: String = self.s[start..self.i].iter().collect();
                 let first = self.s[..start].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1);
@@ -686,7 +718,10 @@ impl Parser {
         }
         self.i += 2;
         let list = self.words_to_eol()?;
-        let body = self.script(&["end"])?;
+        self.loops += 1;
+        let body = self.script(&["end"]);
+        self.loops -= 1;
+        let body = body?;
         self.expect_end()?;
         Ok(Cmd::For {
             var,
@@ -793,6 +828,11 @@ impl Parser {
         }
         if words.is_empty() && redirs.is_empty() {
             return Err("fish: Expected a command".to_string());
+        }
+        if self.loops == 0 {
+            if let Some(name @ ("break" | "continue")) = words.first().and_then(|w| w.bare()) {
+                return Err(format!("fish: {name}: Not inside of loop"));
+            }
         }
         Ok(Cmd::Simple { words, redirs })
     }
@@ -928,8 +968,8 @@ impl Parser {
                         }
                         parts.push(p);
                     } else {
-                        lit.push('$');
-                        self.i += 1;
+                        // fish: a `$` that names no variable is a parse error
+                        return Err("fish: Expected a variable name after this $.".to_string());
                     }
                 }
                 '(' => {
@@ -1265,10 +1305,7 @@ impl Parser {
                         }
                         out.push(DPart::Cmd(s, sub));
                     }
-                    _ => {
-                        lit.push('$');
-                        self.i += 1;
-                    }
+                    _ => return Err("fish: Expected a variable name after this $.".to_string()),
                 },
                 Some(c) => {
                     lit.push(c);

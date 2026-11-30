@@ -1199,10 +1199,7 @@ impl Emitter {
             _ => {
                 let mut all: Vec<String> = rest.iter().map(|w| self.word_list(w)).collect();
                 // fish's `echo` takes -n -s -e -E (and `--`); zsh's does not
-                let flagged = rest
-                    .get(1)
-                    .and_then(|w| w.bare())
-                    .is_some_and(|t| t.starts_with('-'));
+                let flagged = rest.get(1).is_some_and(|w| w.may_start_dash());
                 if name.as_deref() == Some("echo") && flagged {
                     all[0] = "__fish_echo".into();
                 }
