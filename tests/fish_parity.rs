@@ -600,7 +600,8 @@ fn errors_are_reported_as_fish_reports_them() {
     std::fs::write(
         &main,
         format!(
-            "echo a*b zz*q\necho after $status\nfunction f\n    echo (ls q*z)\nend\nf\nsource {}\nnosuchcmd foo\necho (nosuchcmd x) st=$status\necho (false; ls q*z; true)\n",
+            "echo a*b zz*q\necho after $status\nfunction f\n    echo (ls q*z)\nend\nf\nsource {}\nnosuchcmd foo\necho (nosuchcmd x) st=$status\necho (false; ls q*z; true)\n\
+             nosuch_a 2>/dev/null\nbegin; echo q*zz; end 2>/dev/null\nfunction h; echo in; nosuch_b x; end; h 2>/dev/null\n",
             lib.display()
         ),
     )

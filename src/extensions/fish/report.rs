@@ -72,8 +72,28 @@ fn run(argv: &[String]) -> i32 {
         }
         _ => return 2,
     };
-    eprint!("{out}");
+    shell_stderr(&out);
     0
+}
+
+/// The shell's own standard error, kept when the shell starts (close-on-exec, so no
+/// command inherits it).
+static SHELL_STDERR: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// Write an error report where fish writes one: to the shell's standard error, which
+/// the redirections of the command or block it happened in do not move
+/// (`nosuch 2>/dev/null` still says "Unknown command").
+fn shell_stderr(text: &str) {
+    use std::io::Write;
+    match SHELL_STDERR.get() {
+        Some(&fd) if fd >= 0 => {
+            // SAFETY: `fd` was duplicated at startup and is never closed; the File is
+            // forgotten so dropping it does not close the descriptor
+            let mut f = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            let _ = f.write_all(text.as_bytes());
+        }
+        _ => eprint!("{text}"),
+    }
 }
 
 fn var(name: &str) -> String {
@@ -107,7 +127,9 @@ fn source_line(line: usize) -> String {
     let nth = |src: &str, n: usize| src.split('\n').nth(n.saturating_sub(1)).unwrap_or("").to_string();
     let func = var("__fish_srcfn");
     if !func.is_empty() {
-        let src = element("__fish_fnsrc", &func).unwrap_or_default();
+        // (the lines the definition is on as written: `functions` shows `__fish_fnsrc`,
+        // which fish reformats)
+        let src = element("__fish_fnlines", &func).unwrap_or_default();
         let first = element("__fish_fnline", &func)
             .and_then(|l| l.parse::<usize>().ok())
             .unwrap_or(1);
@@ -208,7 +230,7 @@ fn stack_trace() -> String {
     out
 }
 
-/// `__fish_frame function NAME ARG…`: the value `__fish_bt` takes in the function
+/// `__fish_frame function NAME PIPESTATUS ARG…`: the value `__fish_bt` takes in the function
 /// being entered (its block, entered at `__fish_at`'s line, then the enclosing ones)
 /// in `__fish_nf`,
 /// and a function's own file in `__fish_nfile`, for the scope's one `local`
@@ -219,9 +241,23 @@ fn frame(argv: &[String]) -> i32 {
     let sep = SEP.to_string();
     let mut fields = vec![argv.get(1).cloned().unwrap_or_default(), var("__fish_file")];
     if argv.get(1).map(String::as_str) == Some("function") {
+        // (`function NAME PIPESTATUS ARG…`: the caller's `$pipestatus` goes to `__fish_npa`,
+        // which the function's first statement reads for it)
         let name = argv.get(2).cloned().unwrap_or_default();
+        // (a function autoloaded by command_not_found_handler gets the statuses the handler
+        // was called with, which it hands over in `__fish_handover`)
+        let handover = var("__fish_handover");
+        let given = if handover.is_empty() {
+            argv.get(3).cloned().unwrap_or_default()
+        } else {
+            crate::ported::params::setsparam("__fish_handover", "");
+            handover
+        };
+        let statuses = given.split(' ').filter(|s| !s.is_empty()).map(str::to_string).collect();
+        crate::ported::params::setaparam("__fish_npa", statuses);
         fields.push(var("__fish_at").split(' ').next().unwrap_or("").to_string());
-        fields.extend(argv.iter().skip(2).cloned());
+        fields.push(name.clone());
+        fields.extend(argv.iter().skip(4).cloned());
         crate::ported::params::setsparam("__fish_nfile", &element("__fish_fnfile", &name).unwrap_or_default());
     } else {
         fields.push(argv.get(2).cloned().unwrap_or_default());
@@ -236,7 +272,34 @@ fn frame(argv: &[String]) -> i32 {
     status
 }
 
+/// fish `full_trailer` for a builtin's usage error: where the command is
+/// (`Parser::current_line`: `FILE (line N): ` or `Standard input (line N): `, the
+/// line, a caret at the command, the blocks it is in), then the help hint.
+pub fn trailer(cmd: &str) -> String {
+    let at = var("__fish_at");
+    let mut at = at.split(' ').map(|n| n.parse::<usize>().unwrap_or(0));
+    let (line, col) = (at.next().unwrap_or(0), at.next().unwrap_or(0));
+    let frames = frames();
+    let in_function = frames.iter().any(|f| f.starts_with("function"));
+    let interactive = crate::ported::zsh_h::interact() && frames.is_empty();
+    let prefix = if !interactive || in_function {
+        let file = var("__fish_file");
+        if file.is_empty() { format!("Standard input (line {line})") } else { format!("{} (line {line})", presentable(&file)) }
+    } else {
+        String::new()
+    };
+    let mut out = describe("", &prefix, &source_line(line), col, 0, interactive, interactive && !in_function);
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&stack_trace());
+    out.push_str(&format!("\n(Type 'help {cmd}' for related documentation)\n"));
+    out
+}
+
 pub fn register_all() {
+    // SAFETY: fcntl on the process's own fd 2; a failure leaves -1, and reports go to fd 2
+    SHELL_STDERR.get_or_init(|| unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 10) });
     crate::native_cmds::register("__fish_frame", |argv| frame(argv));
     crate::native_cmds::register("__fish_error", |argv| run(argv));
 }

@@ -45,6 +45,14 @@ pub struct Emitter {
     /// A substitution in the command being emitted reports its own failure, and the
     /// command does not run after one (see [`Emitter::capture`]).
     gate_job: bool,
+    /// What `$status` reads while a `set` is emitted: the status from before the
+    /// `set`, which its wrapper keeps in `__fish_ss` (an assignment resets `$?`).
+    pub(super) status_as: Option<&'static str>,
+    /// While a function's first statement is emitted `$pipestatus` is the caller's, which
+    /// `__fish_frame` keeps in `__fish_npa` (the function's opening commands replace it).
+    entry_pipestatus: bool,
+    /// The next statement emitted is a function body's first.
+    entry_pending: bool,
     /// Lexical scopes, innermost last; see [`Frame`].
     scopes: Vec<Frame>,
     local_id: usize,
@@ -246,6 +254,9 @@ fn dq_escape(s: &str) -> String {
 impl Emitter {
     /// The zsh parameter a fish name currently refers to, block-locals included.
     pub(super) fn zn(&self, name: &str) -> String {
+        if name == "pipestatus" && self.entry_pipestatus {
+            return "__fish_npa".to_string();
+        }
         self.local_of(name).unwrap_or_else(|| Self::global_of(name))
     }
 
@@ -475,7 +486,10 @@ impl Emitter {
         for (n, st) in script.iter().enumerate() {
             self.cur_line = st.job.line;
             self.guarded = st.conn != Conn::Seq;
+            let entry = std::mem::take(&mut self.entry_pending);
+            let outer_entry = std::mem::replace(&mut self.entry_pipestatus, entry);
             let job = self.job(&st.job);
+            self.entry_pipestatus = outer_entry;
             self.guarded = false;
             match (n, st.conn) {
                 (0, Conn::And) => out.push_str("(( ! $? )) && "),
@@ -595,8 +609,10 @@ impl Emitter {
             let text = squote(&without_markers(out.trim_start_matches("! ")));
             out.push_str(&format!(" & __fish_jobreg $! {text}"));
         }
+        // (a command that was not found keeps 127: its handler sets `__fish_xerr`, while
+        // one that ran and returned 127, `command -q NAME`, is inverted like any other)
         if wrap_not {
-            out = format!("{{ {out}; __fish_nrc=$?; if (( __fish_nrc == 127 )); then __fish_ret 127; else (( __fish_nrc != 0 )); fi; }}");
+            out = format!("{{ {{ __fish_ss=$?; __fish_xerr=0; __fish_ret $__fish_ss; }}; {out}; __fish_nrc=$?; if (( __fish_nrc == 127 && __fish_xerr == 127 )); then __fish_ret 127; else (( __fish_nrc != 0 )); fi; }}");
         }
         if j.timed {
             // fish's `time` report, on stderr after the job
@@ -741,7 +757,7 @@ impl Emitter {
                 out.push_str(&self.redirs(redirs));
                 out
             }
-            Cmd::Function { header, body, src, line } => self.function(header, body, src, *line),
+            Cmd::Function { header, body, src, lines, line } => self.function(header, body, src, lines, *line),
             Cmd::WithEnv { assigns, inner } => {
                 // the assignments live for the duration of the compound command
                 let vars: Vec<String> = assigns.iter().filter_map(|w| self.assignment(w)).collect();
@@ -789,7 +805,7 @@ impl Emitter {
         }
     }
 
-    fn function(&mut self, header: &[Word], body: &Script, src: &str, line: usize) -> String {
+    fn function(&mut self, header: &[Word], body: &Script, src: &str, lines: &str, line: usize) -> String {
         let mut name = None;
         let mut argnames: Vec<String> = Vec::new();
         let mut events: Vec<String> = Vec::new();
@@ -799,6 +815,7 @@ impl Emitter {
         let mut exit_pids: Vec<String> = Vec::new();
         let mut no_shadow = false;
         let mut desc: Option<String> = None;
+        let mut inherit: Vec<String> = Vec::new();
         let mut i = 0;
         while i < header.len() {
             let t = header[i].text().unwrap_or_default();
@@ -839,8 +856,12 @@ impl Emitter {
                     i += 1;
                 }
                 w if w.starts_with("--description=") => desc = Some(w["--description=".len()..].to_string()),
-                "-j"
-                | "--on-job-exit" | "-V" | "--inherit-variable" => i += 1,
+                "-V" | "--inherit-variable" => {
+                    inherit.extend(header.get(i).and_then(Word::text));
+                    i += 1;
+                }
+                w if w.starts_with("--inherit-variable=") => inherit.push(w["--inherit-variable=".len()..].to_string()),
+                "-j" | "--on-job-exit" => i += 1,
                 "-S" | "--no-scope-shadowing" => no_shadow = true,
                 s if s.starts_with('-') => {}
                 _ if name.is_none() => name = Some(t),
@@ -848,6 +869,16 @@ impl Emitter {
             }
         }
         let name = name.unwrap_or_default();
+        // `--inherit-variable NAME`: the function starts with its own copy of NAME as it
+        // was when the function was defined, kept in a global named after both
+        let inherited: Vec<(String, String, String)> = inherit
+            .iter()
+            .filter(|v| valid_param(v))
+            .map(|v| {
+                let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+                (v.clone(), self.zn(v), format!("__fish_inh_{hex}_{v}"))
+            })
+            .collect();
         self.fn_depth += 1;
         let saved_for_vars = std::mem::take(&mut self.for_vars);
         // the body is the function's own scope: its locals are `local`, under names no
@@ -861,6 +892,10 @@ impl Emitter {
         });
         let mut inner = String::new();
         let outer_pre = self.pre_chain.len();
+        for (v, _, key) in &inherited {
+            let m = self.declare_block_local(v);
+            inner.push_str(&format!("(( ${{+{key}}} )) && local -a {m}=(\"${{(@)key_arr}}\")\n").replace("key_arr", &format!("{key}[@]")));
+        }
         for (k, a) in argnames.iter().enumerate() {
             let m = self.declare_block_local(a);
             inner.push_str(&format!("local -a {m}=(\"${{(@)argv[{},{}]}}\")\n", k + 1, k + 1));
@@ -877,7 +912,9 @@ impl Emitter {
         // function turns its status into 0 if it is still 1.
         let track = std::mem::replace(&mut self.track_ran, !body.is_empty() && may_run_nothing(body));
         let tracked = self.track_ran;
+        self.entry_pending = true;
         let text = self.script(body);
+        self.entry_pending = false;
         self.track_ran = track;
         if let Some(f) = self.scopes.pop() {
             for d in f.entry {
@@ -892,13 +929,20 @@ impl Emitter {
         // made (`__fish_at`, set by the calling command) and its arguments; the
         // function's own file and source and `__fish_xerr` (see `capture`). `$status`
         // starts as the caller's, as in fish.
+        // and the translation's temporaries (`__fc1`, `__fa2`, `__fi3_0`) of its own: they
+        // are numbered from 1 in every translation, so a function it calls would reuse them
+        let temps = temporaries(&format!("{inner}{text}"));
+
         let q = quote_lit(&name);
         inner.insert_str(
             0,
             &format!(
-                "__fish_frame function {q} \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn={q} __fish_xerr=0; __fish_ret $__fish_fs\n"
+                "__fish_frame function {q} \"${{(j: :)pipestatus}}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn={q} __fish_xerr=0{temps}\n"
             ),
         );
+        // (the declarations above have reset `$?`: the caller's status, kept in
+        // `__fish_fs`, is what the body starts with)
+        inner.push_str("__fish_ret $__fish_fs\n");
         if tracked {
             inner.push_str(&format!(
                 "{{ __fish_es=$?; local __fish_nr=1; __fish_ret $__fish_es; }}\n{text}\n__fish_ret $(( __fish_nr ? 0 : $? ))"
@@ -925,9 +969,13 @@ impl Emitter {
         if sets_global(src) {
             out.push_str(&format!("\n__fish_gset[{}]=1", quote_lit(&name)));
         }
+        for (_, z, key) in &inherited {
+            out.push_str(&format!("\nunset {key}; (( ${{+{z}}} )) && typeset -ga {key}=(\"${{(@){z}[@]}}\")"));
+        }
         out.push_str(&format!(
-            "\n__fish_fnsrc[{q}]={}; __fish_fnline[{q}]={line}; __fish_fnfile[{q}]=\"${{__fish_srcfile:-$__fish_file}}\"",
+            "\n__fish_fnsrc[{q}]={}; __fish_fnlines[{q}]={}; __fish_fnline[{q}]={line}; __fish_fnfile[{q}]=\"${{__fish_srcfile:-$__fish_file}}\"",
             squote(&shown),
+            squote(lines),
             q = quote_lit(&name)
         ));
         out.push_str(&format!("\n__fish_fndesc[{}]={}", quote_lit(&name), squote(desc.as_deref().unwrap_or(""))));
@@ -1145,7 +1193,7 @@ impl Emitter {
                 // (only for a name that can be a function or an unknown command: a builtin
                 // is neither, and zsh's `continue` and the like take no such word; `source`
                 // is the preamble's function, whose block records where it was called)
-                let builtin = name.as_deref().is_some_and(|n| n != "source" && {
+                let builtin = name.as_deref().is_some_and(|n| !matches!(n, "source" | "set_color") && {
                     super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n)
                         || crate::ported::builtin::BUILTINS.iter().any(|b| b.node.nam == n)
                 });
@@ -1445,7 +1493,10 @@ impl Emitter {
     /// `expand_cmdsubst`, `break_expand`).
     fn capture(&mut self, s: &Script, src: &str, at: Option<&Loc>) -> String {
         let line = self.cur_line;
+        // (inside the substitution `$status` is its own)
+        let status_as = self.status_as.take();
         let inner = self.body(s);
+        self.status_as = status_as;
         self.hoist_id += 1;
         let v = format!("__fc{}", self.hoist_id);
         if leaves_shell(&inner) {
@@ -1570,7 +1621,7 @@ impl Emitter {
     fn var_list(&mut self, v: &VarRef) -> String {
         let n = &v.name;
         if let Some(special) = special_scalar(n) {
-            return special.into();
+            return self.status_ref(special);
         }
         if !valid_param(n) {
             return "\"\"".into();
@@ -1593,7 +1644,7 @@ impl Emitter {
     fn var_rc(&mut self, v: &VarRef) -> String {
         let n = &v.name;
         if let Some(special) = special_scalar(n) {
-            return special.into();
+            return self.status_ref(special);
         }
         if !valid_param(n) {
             return "\"\"".into();
@@ -1612,7 +1663,7 @@ impl Emitter {
     fn var_join(&mut self, v: &VarRef) -> String {
         let n = &v.name;
         if let Some(special) = special_scalar(n) {
-            return special.into();
+            return self.status_ref(special);
         }
         if !valid_param(n) {
             return String::new();
@@ -1645,6 +1696,16 @@ impl Emitter {
                 self.hoists.push(format!("{sep}=\"${{__fish_pathvars[{name}]-{auto}}}\""));
                 format!("pj:${sep}:")
             }
+        }
+    }
+}
+
+impl Emitter {
+    /// `$status` as [`special_scalar`] spells it, or the saved status inside a `set`.
+    fn status_ref(&self, special: &str) -> String {
+        match (special, self.status_as) {
+            ("$?", Some(saved)) => saved.to_string(),
+            _ => special.to_string(),
         }
     }
 }
@@ -2010,4 +2071,36 @@ fn without_markers(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The translation's temporaries named in `text` (`__fcN`, `__faN`, `__fiN_M`), each
+/// once, as ` NAME…` for a `local` statement.
+fn temporaries(text: &str) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(off) = text[i..].find("__f") {
+        let start = i + off;
+        let mut j = start + 3;
+        let kind = b.get(j).copied();
+        if matches!(kind, Some(b'c' | b'a' | b'i')) && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+            while b.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            if kind == Some(b'i') && b.get(j) == Some(&b'_') && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+                while b.get(j).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                }
+            }
+            let ends = !b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+            let name = &text[start..j];
+            if ends && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        i = start + 3;
+    }
+    names.iter().map(|n| format!(" {n}")).collect()
 }

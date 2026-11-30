@@ -21,6 +21,7 @@ pub mod emit;
 pub mod pager;
 pub mod parse;
 pub mod report;
+pub mod set_color;
 pub mod setcmd;
 pub mod term;
 
@@ -240,8 +241,8 @@ mod tests {
         assert_eq!(t("set -g y a"), kept("y=(a)"));
         // (a function's first lines open the block fish's error messages list and keep
         // the caller's `$status`; fish/report.rs)
-        let entry = "__fish_frame function f \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn=f __fish_xerr=0; __fish_ret $__fish_fs\n";
-        assert_eq!(t("function f\nset -l z 1\nset -g w 2\nend"), format!("function f {{\n{entry}{{ __fish_ss=$?; local -a _fl1_z=(1) && __fish_ret $__fish_ss; }}\n{{ __fish_ss=$?; typeset -ga w=(2) && __fish_ret $__fish_ss; }}\n}}\n__fish_gset[f]=1\n__fish_fnsrc[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnline[f]=1; __fish_fnfile[f]=\"${{__fish_srcfile:-$__fish_file}}\"\n__fish_fndesc[f]=''\n__fish_fnshadow[f]=''"));
+        let entry = "__fish_frame function f \"${(j: :)pipestatus}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn=f __fish_xerr=0\n__fish_ret $__fish_fs\n";
+        assert_eq!(t("function f\nset -l z 1\nset -g w 2\nend"), format!("function f {{\n{entry}{{ __fish_ss=$?; local -a _fl1_z=(1) && __fish_ret $__fish_ss; }}\n{{ __fish_ss=$?; typeset -ga w=(2) && __fish_ret $__fish_ss; }}\n}}\n__fish_gset[f]=1\n__fish_fnsrc[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnlines[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnline[f]=1; __fish_fnfile[f]=\"${{__fish_srcfile:-$__fish_file}}\"\n__fish_fndesc[f]=''\n__fish_fnshadow[f]=''"));
         // an exported list stays a list: the exported scalar is tied to the array __fx_NAME
         assert_eq!(t("set -gx E vim"), kept(&format!("{{ {}; }}", "{ _fish_x=(vim); if (( ! ${+__fx_E} )); then unset E 2>/dev/null; typeset -gxT E __fx_E ' '; fi; __fx_E=(\"${_fish_x[@]}\"); }")));
         assert_eq!(t("set -x GOPATH a b"), kept(&format!("{{ {}; }}", "{ _fish_x=(a b); if (( ! ${+__fx_GOPATH} )); then unset GOPATH 2>/dev/null; typeset -gxT GOPATH __fx_GOPATH ':'; fi; __fx_GOPATH=(\"${_fish_x[@]}\"); }")));
@@ -261,7 +262,7 @@ mod tests {
         // (`__fish_at`, a word that expands to nothing; fish/report.rs)
         let at = |l: usize, c: usize, n: usize| format!("${{${{__fish_at::={l} {c} {n}}}:+}}");
         assert_eq!(t("a; and b; or c"), format!("a {} && b {} || c {}", at(1, 0, 1), at(1, 7, 1), at(1, 13, 1)));
-        assert_eq!(t("not a"), format!("{{ a {}; __fish_nrc=$?; if (( __fish_nrc == 127 )); then __fish_ret 127; else (( __fish_nrc != 0 )); fi; }}", at(1, 4, 1)));
+        assert_eq!(t("not a"), format!("{{ {{ __fish_ss=$?; __fish_xerr=0; __fish_ret $__fish_ss; }}; a {}; __fish_nrc=$?; if (( __fish_nrc == 127 && __fish_xerr == 127 )); then __fish_ret 127; else (( __fish_nrc != 0 )); fi; }}", at(1, 4, 1)));
         assert_eq!(t("while true\nbreak\nend"), "while true\ndo\nbreak\ndone");
     }
 

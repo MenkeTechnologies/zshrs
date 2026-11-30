@@ -166,10 +166,14 @@ impl Emitter {
         if let Some(msg) = set_conflict(&f) {
             return format!("{{ print -r -u2 -- {}; __fish_ret 2; }}", squote(&format!("set: {msg}")));
         }
-        let text = self.set_stored(args, &f, at);
         // an assignment that works leaves `$status` as it was; one that fails has its own
-        // (`preserve_failure_exit_status`, builtins/set.rs:1046)
-        if f.erase || f.query || f.list || f.show || args.len() == at {
+        // (`preserve_failure_exit_status`, builtins/set.rs:1046). The wrapper keeps the
+        // status in `__fish_ss`, which is what `$status` in the values reads.
+        let keeps = !(f.erase || f.query || f.list || f.show || args.len() == at);
+        let saved = if keeps { self.status_as.replace("$__fish_ss") } else { self.status_as };
+        let text = self.set_stored(args, &f, at);
+        self.status_as = saved;
+        if !keeps {
             return text;
         }
         let one = !text.contains([';', '\n']) && !text.contains("&&") && !text.contains("||");
@@ -727,6 +731,7 @@ impl Emitter {
         let mut prompt = None;
         let mut as_list = false;
         let mut by_line = false;
+        let mut tokenize = false;
         let mut delim: Option<String> = None;
         let mut zero = false;
         let mut names: Vec<String> = Vec::new();
@@ -745,6 +750,7 @@ impl Emitter {
                 "-s" | "--silent" => flags.push('s'),
                 "-a" | "--list" => as_list = true,
                 "-L" | "--line" => by_line = true,
+                "-t" | "--tokenize" => tokenize = true,
                 "-z" | "--null" => {
                     flags.push_str(" -d ''");
                     zero = true;
@@ -762,10 +768,11 @@ impl Emitter {
                     let _ = arg(self);
                 }
                 // short flags that take no value may be written together: `-la`
-                s if s.len() > 2 && s.starts_with('-') && !s.starts_with("--") && s[1..].chars().all(|c| "lgxUsaLz".contains(c)) => {
+                s if s.len() > 2 && s.starts_with('-') && !s.starts_with("--") && s[1..].chars().all(|c| "lgxUsaLzt".contains(c)) => {
                     for c in s[1..].chars() {
                         match c {
                             'l' => local = true,
+                            't' => tokenize = true,
                             's' => flags.push('s'),
                             'a' => as_list = true,
                             'L' => by_line = true,
@@ -813,6 +820,34 @@ impl Emitter {
         // its terminator (zsh says 1 there)
         let seen = format!("{{ {{}}; __fish_rrc=$?; (( __fish_rrc == 1 && ${{#{}}} )) && __fish_rrc=0; (exit $__fish_rrc); }}", names[0]);
         let ok = |text: String| seen.replacen("{}", &text, 1);
+        // `-t`: the line split as the shell splits words; in a list each token unquoted,
+        // otherwise one token for each variable and the rest of the line, as written, for
+        // the last
+        if tokenize {
+            let words = "${(z)__fish_rt}";
+            let assign = if as_list {
+                format!("{}=(\"${{(@Q){words}}}\")", names[0])
+            } else {
+                let last = names.len();
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(k, n)| {
+                        if k + 1 == last {
+                            format!("{n}=\"${{(j: :)${{(z)__fish_rt}}[{},-1]}}\"", k + 1)
+                        } else {
+                            format!("{n}=\"${{(Q)${{(z)__fish_rt}}[{}]}}\"", k + 1)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let read = match &prompt {
+                Some(p) => format!("IFS= builtin read {flags} {}", squote(&format!("__fish_rt?{}", p.trim_matches('\'')))),
+                None => format!("IFS= builtin read {flags} __fish_rt"),
+            };
+            return format!("{pre}{{ {read}; __fish_rrc=$?; {assign}; __fish_ret $__fish_rrc; }}");
+        }
         if zero && (as_list || names.len() > 1) && delim.is_none() {
             return ok(group(format!("{pre}__fish_readz {} {}", if as_list { 'a' } else { 's' }, targets.join(" "))));
         }

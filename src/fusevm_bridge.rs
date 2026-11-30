@@ -14701,6 +14701,9 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
                         .store(status, std::sync::atomic::Ordering::Relaxed);
                     return Value::Status(status);
                 }
+                // a fish function file: loaded here, then run by execcmd_exec as
+                // any function is
+                fish_autoload_in_shell(head);
             }
         }
         // c:Src/exec.c:2900 execcmd_exec — canonical simple-command
@@ -20048,6 +20051,25 @@ pub const BUILTIN_REDIRECT_FAILED_CHECK: u16 = 605;
 /// "permission denied" when `argv[0]` is empty, otherwise routes
 /// through executor.host_exec_external like Op::Exec did.
 pub const BUILTIN_EXEC_DYNAMIC: u16 = 606;
+
+/// !!! RUST-ONLY !!! !!! FISH-MODE GATE !!! fish autoloads a function from NAME.fish in
+/// the shell itself, whatever spelled the command's name (`set f fish_prompt; $f`).
+/// The not-found handler that does that autoload (fish/preamble.zsh) runs, as zsh
+/// runs it, in the child forked for the external command, so the function and the
+/// globals it sets would be lost; it is loaded here, in the shell, before the
+/// command is dispatched. True when `head` is now a function that was not one.
+fn fish_autoload_in_shell(head: &str) -> bool {
+    if !crate::extensions::emulation_startup::fish_mode()
+        || head.is_empty()
+        || head.contains('/')
+        || with_executor(|e| e.function_exists(head))
+        || crate::ported::exec::findcmd(head, 0, 0).is_some()
+    {
+        return false;
+    }
+    with_executor(|e| e.dispatch_function_call("__fish_autoload_ok", &[head.to_string()])) == Some(0)
+        && with_executor(|e| e.function_exists(head))
+}
 /// Reset `use_cmdoutval` to 0 at the START of a dynamic command (before
 /// its words expand), so a command substitution from a PREVIOUS command
 /// can't leak into this command's null-command status decision
@@ -24552,6 +24574,13 @@ impl ShellExecutor {
                 self.host_exec_external(&full)
             }) {
                 return rc;
+            }
+        }
+        if let Some(head) = args.first() {
+            if fish_autoload_in_shell(head) {
+                let status = self.dispatch_function_call(head, &args[1..]).unwrap_or(127);
+                self.set_last_status(status);
+                return status;
             }
         }
         // c:Src/exec.c:772-776 — BINF_DASH reaches `execute()` only; every

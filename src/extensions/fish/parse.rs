@@ -141,6 +141,9 @@ pub enum Cmd {
         body: Script,
         /// The definition as written, `function` through `end`.
         src: String,
+        /// The whole lines the definition is on, as written: what an error inside the
+        /// function shows its line from.
+        lines: String,
         /// Line the definition starts on.
         line: usize,
     },
@@ -582,10 +585,14 @@ impl Parser {
                 let body = self.script(&["end"])?;
                 self.expect_end()?;
                 let src: String = self.s[start..self.i].iter().collect();
+                let first = self.s[..start].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1);
+                let last = self.s[self.i..].iter().position(|&c| c == '\n').map_or(self.s.len(), |n| self.i + n);
+                let lines: String = self.s[first..last].iter().collect();
                 Ok(Cmd::Function {
                     header,
                     body,
                     src,
+                    lines,
                     line,
                 })
             }
