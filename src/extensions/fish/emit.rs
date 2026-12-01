@@ -493,7 +493,8 @@ impl Emitter {
             self.guarded = false;
             match (n, st.conn) {
                 (0, Conn::And) => out.push_str("(( ! $? )) && "),
-                (0, Conn::Or) => out.push_str("(( $? )) && "),
+                // skipped, `or` leaves the status it found (a `&&` would turn 0 into 1)
+                (0, Conn::Or) => out.push_str("if (( $? )); then "),
                 (0, _) => {}
                 (_, Conn::Seq) => {
                     out.push('\n');
@@ -503,6 +504,9 @@ impl Emitter {
                 (_, Conn::Or) => out.push_str(" || "),
             }
             out.push_str(&job);
+            if n == 0 && st.conn == Conn::Or {
+                out.push_str("\nfi");
+            }
             if !self.pre_chain.is_empty() {
                 let pre = std::mem::take(&mut self.pre_chain).join("\n") + "\n";
                 out.insert_str(chain_start, &pre);

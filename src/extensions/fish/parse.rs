@@ -610,6 +610,9 @@ impl Parser {
                 let line = self.line_at(start);
                 self.eat_kw("function");
                 let header = self.words_to_eol()?;
+                if header.is_empty() {
+                    return Err("fish: function: Expected exactly one function name".to_string());
+                }
                 // a function body is its own place: a loop around the definition does not count
                 let outer_loops = std::mem::take(&mut self.loops);
                 let body = self.script(&["end"]);
