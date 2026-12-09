@@ -447,7 +447,13 @@ pub fn evalcond(state: &mut estate, fromtest: Option<&str>) -> i32 {
                 // compile path: substitute the raw pattern, then compile it.
                 let opat = ecrawstr(&state.prog, state.pc, Some(&mut htok));
                 right = dupstring(&opat);
-                right = singsub(&right);
+                // c:306 — `singsub(&right);`. C's singsub leaves a
+                // token-free string unchanged; the Rust stringsubst also
+                // expands a literal `$`, so a token-free operand (every
+                // `test`/`[` argument, `htok == 0`) skips it.
+                if htok != 0 {
+                    right = singsub(&right);
+                }
                 let pprog = patcompile(&right, PAT_STATIC, None);
                 let ret = match pprog {
                     None => {

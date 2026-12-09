@@ -3322,3 +3322,79 @@ fn piped_interactive_shell_runs_past_bindkey_without_a_tty() {
     assert!(stdout.contains("before") && stdout.contains("after"), "stdout: {stdout:?}");
     assert_eq!(out.status.code(), Some(0));
 }
+
+// ════════════════════════════════════════════════════════════════════
+// A heredoc delimiter containing `-` is stored as lexed, with the `-` as
+// the Dash token (Src/parse.c:2296), and gethere untokenizes it before
+// comparing body lines (Src/exec.c:4586). Matching against the tokenized
+// form missed `END-BODY` and failed with "here document too large".
+// Covers quoted, backslashed, partly quoted and `<<-` delimiters.
+// ════════════════════════════════════════════════════════════════════
+
+#[test]
+fn heredoc_delimiter_with_dash_terminates_in_every_quoting_form() {
+    let (ec, stdout, stderr) = run_zshrs(
+        "x=X
+cat <<END-BODY
+1 $x
+END-BODY
+cat <<'END-BODY'
+2 $x
+END-BODY
+cat <<\"END-BODY\"
+3 $x
+END-BODY
+cat <<\\END-BODY
+4 $x
+END-BODY
+cat <<-END-BODY
+\t5 $x
+\tEND-BODY
+cat <<E\"ND-B\"ODY
+6 $x
+END-BODY
+cat <<a-b-c
+7 $x
+a-b-c
+cat <<END_BODY-
+8 $x
+END_BODY-
+cat <<-'END-BODY'
+\t9 $x
+\tEND-BODY
+print after",
+    );
+    if zshrs_bin().is_none() {
+        return;
+    }
+    assert_eq!(stderr, "");
+    assert_eq!(stdout, "1 X\n2 $x\n3 $x\n4 $x\n5 X\n6 $x\n7 X\n8 X\n9 $x\nafter\n");
+    assert_eq!(ec, 0);
+}
+
+// ════════════════════════════════════════════════════════════════════
+// `test` / `[` operands are plain untokenized words. evalcond's string
+// comparison runs singsub on the right side (Src/cond.c:306), which in C
+// leaves a token-free string unchanged; the port's stringsubst also
+// expands a literal `$`, so `[ 'a$b' = 'a$b' ]` compared `a$b` against
+// `a` and came out false.
+// ════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_builtin_string_compare_keeps_a_literal_dollar() {
+    let (_ec, stdout, _stderr) = run_zshrs(
+        r#"b=X v='a$b'
+[ 'a$b' = 'a$b' ] && print 1 || print 1 no
+[ "$v" = "$v" ] && print 2 || print 2 no
+[ "$v" != "$v" ] && print 3 no || print 3
+test "$v" = 'a$b' && print 4 || print 4 no
+[ 'a$(print x)' = 'a$(print x)' ] && print 5 || print 5 no
+[ '$((1+1))' = 2 ] && print 6 no || print 6
+[ X = $b ] && print 7 || print 7 no
+[[ X == $b && '$b' == '$b' ]] && print 8 || print 8 no"#,
+    );
+    if zshrs_bin().is_none() {
+        return;
+    }
+    assert_eq!(stdout, "1\n2\n3\n4\n5\n6\n7\n8\n");
+}
