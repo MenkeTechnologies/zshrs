@@ -3398,3 +3398,34 @@ test "$v" = 'a$b' && print 4 || print 4 no
     }
     assert_eq!(stdout, "1\n2\n3\n4\n5\n6\n7\n8\n");
 }
+
+// ════════════════════════════════════════════════════════════════════
+// A pipeline's input seeds the input multio only for its last stage's
+// own redirections (Src/exec.c:3775-3777). When that stage had none
+// (`a | true`), the marker outlived the pipeline and the next command in
+// the same sublist (`a | true && cat < f`) read the shell's stdin before
+// `f`; with stdin an open pipe that blocked forever.
+// ════════════════════════════════════════════════════════════════════
+
+#[test]
+fn input_redirect_after_pipeline_in_and_list_ignores_shell_stdin() {
+    use std::io::Write;
+    let Some(bin) = zshrs_bin() else { return };
+    let run = |script: &str| {
+        let mut child = Command::new(&bin)
+            .args(["-f", "-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn zshrs");
+        child.stdin.take().unwrap().write_all(b"LEAK\n").unwrap();
+        let out = child.wait_with_output().expect("wait zshrs");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!(run("true | true && /bin/cat < /dev/null; print end"), "end\n");
+    assert_eq!(run("true | true && read -r v < /dev/null; print v=$v"), "v=\n");
+    assert_eq!(run("true | true && /bin/cat <<< x"), "x\n");
+    // The last stage's own input redirection still joins the pipe.
+    assert_eq!(run("print o1 | /bin/cat <<< o2"), "o1\no2\n");
+}

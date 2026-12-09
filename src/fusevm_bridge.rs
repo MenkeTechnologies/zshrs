@@ -5336,6 +5336,12 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
             unsafe { libc::close(leftover_in) };
         }
         stage_fds_park(outer_stage_fds.0, outer_stage_fds.1);
+        // c:Src/exec.c:3775-3777 — the pipe seeds mfds[0] only inside the
+        // last stage's own execcmd_exec. A last stage without a redirect
+        // scope (`a | true`) never consumes the marker; left set, the next
+        // command in the same sublist (`a | true && cat < f`) would take
+        // the shell's restored stdin as an input-multio member.
+        PIPE_INPUT_INSTALLED.with(|c| c.set(None));
 
         // Restore stdin
         if saved_stdin >= 0 {
