@@ -195,7 +195,7 @@ libloading = "0.8"
 num-bigint = "0.4"
 num-traits = "0.2"
 znative = { workspace = true }
-fusevm = { version = "0.26.7", features = ["jit", "jit-disk-cache", "aot", "ffi", "rkyv-archive"] }
+fusevm = { version = "0.26.13", features = ["jit", "jit-disk-cache", "aot", "ffi", "rkyv-archive"] }
 regex = "1.11"
 # zsh/pcre needs PCRE features the `regex` crate cannot express — zero-width
 # lookahead/lookbehind and backreferences (Src/Modules/pcre.c wraps libpcre2,

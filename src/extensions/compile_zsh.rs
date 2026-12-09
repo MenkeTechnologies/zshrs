@@ -423,6 +423,10 @@ pub struct ZshCompiler {
     /// BUILTIN_EXPAND_TEXT mode 10 and so reaches BUILTIN_GLOBLIST as
     /// tokenized text.
     pub argv_word_text_globs: bool,
+    /// Set when the constant or name pool could not take another entry: a
+    /// `u16` operand addresses at most `ChunkBuilder::MAX_POOL` of them.
+    /// [`Self::take_chunk`] reports it instead of building the chunk.
+    pool_overflow: bool,
 }
 
 /// Top-level lists per segment once a program is split (see
@@ -490,7 +494,49 @@ impl ZshCompiler {
             argv_word_globs: false,
             argv_text_defer_ok: false,
             argv_word_text_globs: false,
+            pool_overflow: false,
         }
+    }
+
+    /// Add `val` to the chunk's constant pool and return its index. Equal
+    /// strings share one slot (nothing writes a constant after adding it), so
+    /// a generated function that repeats its literals stays under the limit.
+    /// When the pool is full the chunk is marked unbuildable (see
+    /// [`Self::take_chunk`]) and index 0 stands in, since the chunk will
+    /// never run.
+    fn add_const(&mut self, val: Value) -> u16 {
+        self.builder.try_intern_constant(val).unwrap_or_else(|| {
+            self.pool_overflow = true;
+            0
+        })
+    }
+
+    /// Intern `name` in the chunk's name pool; overflow is handled as in
+    /// [`Self::add_const`].
+    fn add_name_idx(&mut self, name: &str) -> u16 {
+        self.builder.try_add_name(name).unwrap_or_else(|| {
+            self.pool_overflow = true;
+            0
+        })
+    }
+
+    /// Build this compiler's chunk. A chunk whose constant or name pool
+    /// overflowed is reported and replaced by one that only sets status 1, so
+    /// an oversized function or sourced file fails with an error instead of
+    /// aborting the shell.
+    fn take_chunk(&mut self) -> fusevm::Chunk {
+        let builder = std::mem::take(&mut self.builder);
+        if !self.pool_overflow {
+            return builder.build();
+        }
+        crate::ported::utils::zerr(&format!(
+            "too many distinct strings to compile: the limit is {}",
+            ChunkBuilder::MAX_POOL
+        ));
+        let mut failed = ChunkBuilder::new();
+        failed.emit(Op::LoadInt(1), 0);
+        failed.emit(Op::SetStatus, 0);
+        failed.build()
     }
 
     /// Pick the glob-expansion builtin for the current word context.
@@ -570,7 +616,7 @@ impl ZshCompiler {
     fn emit_unbraced_length(&mut self, name: &str, word: &str) {
         let name = name.to_string();
         self.emit_unbraced_length_with(word, move |s: &mut Self| {
-            let idx = s.builder.add_constant(Value::str(name.as_str()));
+            let idx = s.add_const(Value::str(name.as_str()));
             s.builder.emit(Op::LoadConst(idx), 0);
             s.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_PARAM_LENGTH, 1), 0);
@@ -581,12 +627,12 @@ impl ZshCompiler {
     /// length read supplied by the caller (`$#NAME[idx]` reads through the
     /// braced form).
     fn emit_unbraced_length_with(&mut self, word: &str, emit_length: impl FnOnce(&mut Self)) {
-        let opt = self.builder.add_constant(Value::str("posixidentifiers"));
+        let opt = self.add_const(Value::str("posixidentifiers"));
         self.builder.emit(Op::LoadConst(opt), 0);
         self.builder
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_OPTION_SET, 1), 0);
         let to_length = self.builder.emit(Op::JumpIfFalse(0), 0);
-        let text = self.builder.add_constant(Value::str(word));
+        let text = self.add_const(Value::str(word));
         self.builder.emit(Op::LoadConst(text), 0);
         let mode = self.text_mode_for_context(self.text_base_mode(word));
         self.builder.emit(Op::LoadInt(mode as i64), 0);
@@ -744,10 +790,10 @@ impl ZshCompiler {
         let Some((alias, body_words)) = &simple.via_alias else {
             return;
         };
-        let alias_const = self.builder.add_constant(Value::str(alias.clone()));
+        let alias_const = self.add_const(Value::str(alias.clone()));
         self.builder.emit(Op::LoadConst(alias_const), 0);
         self.builder.emit(Op::LoadInt(*body_words as i64), 0);
-        let command_const = self.builder.add_constant(Value::str(command.to_string()));
+        let command_const = self.add_const(Value::str(command.to_string()));
         self.builder.emit(Op::LoadConst(command_const), 0);
         self.builder
             .emit(Op::CallBuiltin(crate::fusevm_bridge::BUILTIN_ALIAS_ORIGIN, 3), 0);
@@ -992,7 +1038,7 @@ impl ZshCompiler {
             self.builder.emit(Op::Pop, 0);
         }
 
-        self.builder.build()
+        self.take_chunk()
     }
 
     fn compile_program(&mut self, program: &ZshProgram) {
@@ -1188,7 +1234,7 @@ impl ZshCompiler {
         // `Dash` and `Equals` are tokens inside `[[ ]]` and printed as the
         // invisible C1 bytes 0x9c / 0x83.
         let cmd_text = tstr(&render_list_for_debug(list, false));
-        let txt_const = self.builder.add_constant(Value::str(&cmd_text));
+        let txt_const = self.add_const(Value::str(&cmd_text));
         self.builder.emit(Op::LoadConst(txt_const), 0);
         // mode 0 = c:1476's pre-sublist DEBUG_BEFORE_CMD arm.
         self.builder.emit(Op::LoadInt(0), 0);
@@ -1273,7 +1319,7 @@ impl ZshCompiler {
         self.builder
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_STMT_TAIL_FAST, 0), 0);
         let tail_clear = self.builder.emit(Op::JumpIfTrue(0), 0);
-        let after_txt = self.builder.add_constant(Value::str(""));
+        let after_txt = self.add_const(Value::str(""));
         self.builder.emit(Op::LoadConst(after_txt), 0);
         self.builder.emit(Op::LoadInt(1), 0);
         self.builder
@@ -1419,7 +1465,7 @@ impl ZshCompiler {
         } else {
             crate::ported::zsh_h::Marker.to_string()
         };
-        let mc = self.builder.add_constant(Value::str(marker.as_str()));
+        let mc = self.add_const(Value::str(marker.as_str()));
         self.builder.emit(Op::LoadConst(mc), 0);
         for part in [&key_raw, &val_raw] {
             // dq_context_depth > 0 routes every emit site to the no-glob /
@@ -1726,7 +1772,7 @@ impl ZshCompiler {
             let stages = self.compile_pipe_stages(pipe, true);
             let n = stages.len();
             for (idx, text) in &stages {
-                let c = self.builder.add_constant(Value::str(text));
+                let c = self.add_const(Value::str(text));
                 self.builder.emit(Op::LoadConst(c), 0);
                 self.builder.emit(Op::LoadInt(*idx as i64), 0);
             }
@@ -1768,11 +1814,11 @@ impl ZshCompiler {
         for patch in std::mem::take(&mut sub.return_patches) {
             sub.builder.patch_jump(patch, sub_end);
         }
-        let sub_chunk = sub.builder.build();
+        let sub_chunk = sub.take_chunk();
         let sub_idx = self.builder.add_sub_chunk(sub_chunk);
         // c:Src/text.c:342 — `untokenize(jbuf)` over the finished buffer.
         let job_text = tstr(&render_pipe_for_debug(pipe, true));
-        let text_const = self.builder.add_constant(Value::str(&job_text));
+        let text_const = self.add_const(Value::str(&job_text));
         self.builder.emit(Op::LoadConst(text_const), 0);
         self.builder.emit(Op::LoadInt(sub_idx as i64), 0);
         self.builder.emit(Op::LoadInt(1), 0); // one proc for the whole command
@@ -1801,10 +1847,10 @@ impl ZshCompiler {
         for patch in std::mem::take(&mut sub.return_patches) {
             sub.builder.patch_jump(patch, sub_end);
         }
-        let chunk = sub.builder.build();
+        let chunk = sub.take_chunk();
         let sub_idx = self.builder.add_sub_chunk(chunk);
 
-        let name_const = self.builder.add_constant(Value::str(name.unwrap_or("")));
+        let name_const = self.add_const(Value::str(name.unwrap_or("")));
         self.builder.emit(Op::LoadConst(name_const), 0);
         // c:Src/exec.c::execpline — the coproc takes the same Z_ASYNC
         // job-table path as `cmd &` (how = Z_ASYNC at c:1709, spawnjob
@@ -1812,7 +1858,7 @@ impl ZshCompiler {
         // (Src/text.c:235) exactly like a background job. Reconstruct
         // the pipe text at compile time, mirroring the RUN_BG site.
         let job_text = tstr(&render_pipe_for_debug(pipe, true)); // c:342
-        let text_const = self.builder.add_constant(Value::str(&job_text));
+        let text_const = self.add_const(Value::str(&job_text));
         self.builder.emit(Op::LoadConst(text_const), 0);
         self.builder.emit(Op::LoadInt(sub_idx as i64), 0);
         self.builder
@@ -1821,7 +1867,7 @@ impl ZshCompiler {
     }
 
     fn emit_param_modifier(&mut self, m: &ParamModifier) {
-        let name_const = self.builder.add_constant(Value::str(m.name.as_str()));
+        let name_const = self.add_const(Value::str(m.name.as_str()));
         // c:Src/subst.c:1761 `ssub = (pf_flags & PREFORK_SINGLE)` — every
         // modifier builtin below rebuilds the `${…}` body and hands it to
         // paramsubst, so it needs the word's PREFORK_SINGLE bit the same way
@@ -1833,7 +1879,7 @@ impl ZshCompiler {
             ParamModifierKind::DefaultFamily { op, rhs } => {
                 self.builder.emit(Op::LoadConst(name_const), 0);
                 self.builder.emit(Op::LoadInt(*op as i64), 0);
-                let rhs_const = self.builder.add_constant(Value::str(rhs));
+                let rhs_const = self.add_const(Value::str(rhs));
                 self.builder.emit(Op::LoadConst(rhs_const), 0);
                 self.builder.emit(Op::LoadInt(ssub), 0);
                 self.builder.emit(
@@ -1860,17 +1906,15 @@ impl ZshCompiler {
                 length_expr,
             } => {
                 self.builder.emit(Op::LoadConst(name_const), 0);
-                let off_const = self.builder.add_constant(Value::str(offset_expr));
+                let off_const = self.add_const(Value::str(offset_expr));
                 self.builder.emit(Op::LoadConst(off_const), 0);
                 let len_const = self
-                    .builder
-                    .add_constant(Value::str(length_expr.as_deref().unwrap_or("")));
+                    .add_const(Value::str(length_expr.as_deref().unwrap_or("")));
                 self.builder.emit(Op::LoadConst(len_const), 0);
                 // Sentinel so the runtime can tell `length=""` (no
                 // length given, take rest) from `length="0"` (zero).
                 let has_len_const = self
-                    .builder
-                    .add_constant(Value::Bool(length_expr.is_some()));
+                    .add_const(Value::Bool(length_expr.is_some()));
                 self.builder.emit(Op::LoadConst(has_len_const), 0);
                 self.builder.emit(Op::LoadInt(ssub), 0);
                 self.builder.emit(
@@ -1892,7 +1936,7 @@ impl ZshCompiler {
                 // `[@]` arrays as splice-expanded; the strip
                 // applies to each element individually).
                 self.builder.emit(Op::LoadConst(name_const), 0);
-                let pat_const = self.builder.add_constant(Value::str(pattern));
+                let pat_const = self.add_const(Value::str(pattern));
                 self.builder.emit(Op::LoadConst(pat_const), 0);
                 self.builder.emit(Op::LoadInt(*op as i64), 0);
                 let dq_for_runtime = if *had_at {
@@ -1917,9 +1961,9 @@ impl ZshCompiler {
                 // `had_at` overrides — explicit `[@]` subscript
                 // forces per-element even inside DQ (matches Strip).
                 self.builder.emit(Op::LoadConst(name_const), 0);
-                let pat_const = self.builder.add_constant(Value::str(pattern));
+                let pat_const = self.add_const(Value::str(pattern));
                 self.builder.emit(Op::LoadConst(pat_const), 0);
-                let repl_const = self.builder.add_constant(Value::str(repl));
+                let repl_const = self.add_const(Value::str(repl));
                 self.builder.emit(Op::LoadConst(repl_const), 0);
                 self.builder.emit(Op::LoadInt(*op as i64), 0);
                 let dq_for_runtime = if *had_at {
@@ -1943,7 +1987,7 @@ impl ZshCompiler {
             }
             ParamModifierKind::FilterRemoveMatching { pattern } => {
                 self.builder.emit(Op::LoadConst(name_const), 0);
-                let pat_const = self.builder.add_constant(Value::str(pattern));
+                let pat_const = self.add_const(Value::str(pattern));
                 self.builder.emit(Op::LoadConst(pat_const), 0);
                 self.builder.emit(Op::LoadInt(ssub), 0);
                 self.builder.emit(
@@ -2283,7 +2327,7 @@ impl ZshCompiler {
                 for patch in std::mem::take(&mut sub.return_patches) {
                     sub.builder.patch_jump(patch, sub_end);
                 }
-                break sub.builder.build();
+                break sub.take_chunk();
             };
             let idx = self.builder.add_sub_chunk(chunk);
             built.push((idx as u16, pipe_stage_job_text(stage_cmd, *merge)));
@@ -2316,7 +2360,7 @@ impl ZshCompiler {
                 // c:Src/exec.c:2999-3008 — under job control the subshell is
                 // forked as a job (BUILTIN_SUBSH_FORK); the parent skips the body.
                 let subsh_text = tstr(&render_cmd_for_debug(&ZshCommand::Subsh(prog.clone()), true));
-                let subsh_text_const = self.builder.add_constant(Value::str(subsh_text));
+                let subsh_text_const = self.add_const(Value::str(subsh_text));
                 self.builder.emit(Op::LoadConst(subsh_text_const), 0);
                 self.builder
                     .emit(Op::CallBuiltin(crate::fusevm_bridge::BUILTIN_SUBSH_FORK, 1), 0);
@@ -2530,7 +2574,7 @@ impl ZshCompiler {
                     for patch in std::mem::take(&mut sub.return_patches) {
                         sub.builder.patch_jump(patch, sub_end);
                     }
-                    let chunk = sub.builder.build();
+                    let chunk = sub.take_chunk();
                     let sub_idx = self.builder.add_sub_chunk(chunk);
                     // c:Src/jobs.c:1028-1029 — `printtime(..., pn->text)`
                     // emits `%J` as the per-process command text. For
@@ -2575,23 +2619,22 @@ impl ZshCompiler {
                         }
                         for (stage_cmd, merge) in &stages {
                             let c = self
-                                .builder
-                                .add_constant(Value::str(pipe_stage_job_text(stage_cmd, *merge)));
+                                .add_const(Value::str(pipe_stage_job_text(stage_cmd, *merge)));
                             self.builder.emit(Op::LoadConst(c), 0);
                         }
                         if let Some((last_cmd, _)) = stages.last() {
                             let (last_hint, last_name) = command_cursh_hint(last_cmd);
                             self.builder.emit(Op::LoadInt(last_hint), 0);
-                            let c = self.builder.add_constant(Value::str(&last_name));
+                            let c = self.add_const(Value::str(&last_name));
                             self.builder.emit(Op::LoadConst(c), 0);
                             self.builder.emit(Op::LoadInt(stages.len() as i64), 0);
                             extra = (stages.len() + 3) as u8;
                         }
                     }
-                    let name_const = self.builder.add_constant(Value::str(&cursh_name));
+                    let name_const = self.add_const(Value::str(&cursh_name));
                     self.builder.emit(Op::LoadConst(name_const), 0);
                     self.builder.emit(Op::LoadInt(cursh_hint), 0);
-                    let desc_const = self.builder.add_constant(Value::str(&desc));
+                    let desc_const = self.add_const(Value::str(&desc));
                     self.builder.emit(Op::LoadConst(desc_const), 0);
                     self.builder.emit(Op::LoadInt(sub_idx as i64), 0);
                     self.builder.emit(
@@ -2616,10 +2659,10 @@ impl ZshCompiler {
                     // argc==4 decode). The previous arm just set $?=0 and
                     // printed nothing, so `time` alone was silent where zsh
                     // reports the shell's accumulated times.
-                    let name_const = self.builder.add_constant(Value::str(""));
+                    let name_const = self.add_const(Value::str(""));
                     self.builder.emit(Op::LoadConst(name_const), 0);
                     self.builder.emit(Op::LoadInt(0), 0);
-                    let desc_const = self.builder.add_constant(Value::str(""));
+                    let desc_const = self.add_const(Value::str(""));
                     self.builder.emit(Op::LoadConst(desc_const), 0);
                     self.builder.emit(Op::LoadInt(-1), 0); // c:5332 WC_TIMED_EMPTY
                     self.builder.emit(
@@ -3072,10 +3115,10 @@ impl ZshCompiler {
                 head += 1;
             }
             let cmd_name = crate::lex::untokenize(&simple.words[head]);
-            let name_const = self.builder.add_constant(Value::str(cmd_name));
+            let name_const = self.add_const(Value::str(cmd_name));
             self.builder.emit(Op::LoadConst(name_const), 0);
             if head > 0 {
-                let marker = self.builder.add_constant(Value::str("builtin"));
+                let marker = self.add_const(Value::str("builtin"));
                 self.builder.emit(Op::LoadConst(marker), 0);
             }
             self.builder.emit(
@@ -3300,7 +3343,7 @@ impl ZshCompiler {
             // Wrap in setopt noglob ... unsetopt noglob via a runtime
             // option toggle. Push "noglob"+true via SET_OPT, recurse to
             // compile inner, then push "noglob"+false to restore.
-            let opt_const = self.builder.add_constant(Value::str("noglob"));
+            let opt_const = self.add_const(Value::str("noglob"));
             self.builder.emit(Op::LoadConst(opt_const), 0);
             self.builder.emit(Op::LoadInt(1), 0);
             self.builder
@@ -3519,7 +3562,7 @@ impl ZshCompiler {
             // names the job a forked external becomes (`zsh: suspended  $c 8`).
             // Emitted after the words expanded, so no nested command takes it.
             let job_text = tstr(&render_cmd_for_debug(&ZshCommand::Simple(simple.clone()), true));
-            let text_const = self.builder.add_constant(Value::str(job_text));
+            let text_const = self.add_const(Value::str(job_text));
             self.builder.emit(Op::LoadConst(text_const), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::fusevm_bridge::BUILTIN_JOB_TEXT, 1), 0);
@@ -3580,7 +3623,7 @@ impl ZshCompiler {
                 trace_text.push(' ');
                 trace_text.push_str(&crate::lex::untokenize(w));
             }
-            let tc = self.builder.add_constant(Value::str(trace_text.as_str()));
+            let tc = self.add_const(Value::str(trace_text.as_str()));
             self.builder.emit(Op::LoadConst(tc), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_LINE, 1), 0);
@@ -3588,7 +3631,7 @@ impl ZshCompiler {
             // c:Src/exec.c:3785-3796 — a failed redirection skips the builtin:
             // no loop exit, status 1 (fatal under POSIX_BUILTINS; dash 2).
             let redir_failed_skip = if has_redirects {
-                let nc = self.builder.add_constant(Value::str("break"));
+                let nc = self.add_const(Value::str("break"));
                 self.builder.emit(Op::LoadConst(nc), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_LOOPCTL_REDIR_GATE, 1),
@@ -3741,7 +3784,7 @@ impl ZshCompiler {
                 trace_text.push(' ');
                 trace_text.push_str(&crate::lex::untokenize(w));
             }
-            let tc = self.builder.add_constant(Value::str(trace_text.as_str()));
+            let tc = self.add_const(Value::str(trace_text.as_str()));
             self.builder.emit(Op::LoadConst(tc), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_LINE, 1), 0);
@@ -3749,7 +3792,7 @@ impl ZshCompiler {
             // c:Src/exec.c:3785-3796 — a failed redirection skips the builtin:
             // no loop exit, status 1 (fatal under POSIX_BUILTINS; dash 2).
             let redir_failed_skip = if has_redirects {
-                let nc = self.builder.add_constant(Value::str("continue"));
+                let nc = self.add_const(Value::str("continue"));
                 self.builder.emit(Op::LoadConst(nc), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_LOOPCTL_REDIR_GATE, 1),
@@ -3912,7 +3955,7 @@ impl ZshCompiler {
                 // BUILTIN_PRECMD_CHECK on the expanded words; the prefix
                 // word rides along on the stack in front of them.
                 if has_redirects {
-                    let pfx = self.builder.add_constant(Value::str(first.as_str()));
+                    let pfx = self.add_const(Value::str(first.as_str()));
                     self.builder.emit(Op::LoadConst(pfx), 0);
                 }
                 // c:Src/exec.c:3257-3280 — `exec`'s own options are consumed
@@ -4296,7 +4339,7 @@ impl ZshCompiler {
             // flattening into separate argv slots.
             if head_is_typeset_family {
                 if let Some((prefix, elems)) = split_typeset_paren_init(word) {
-                    let pidx = self.builder.add_constant(Value::str(prefix.as_str()));
+                    let pidx = self.add_const(Value::str(prefix.as_str()));
                     self.builder.emit(Op::LoadConst(pidx), 0);
                     // CallBuiltin argc is u8 — chunk the EXTEND calls.
                     // p10k's __p9k_colors has 408 elements; a single
@@ -4440,7 +4483,7 @@ impl ZshCompiler {
                 // word there and gets the GLOB_SUBST file pass: `local p=${~1}`
                 // expands a leading `~`. Compiled as `NAME=` + that value.
                 let (name_eq, value) = word.split_at(split);
-                let c = self.builder.add_constant(Value::str(crate::lex::untokenize(name_eq)));
+                let c = self.add_const(Value::str(crate::lex::untokenize(name_eq)));
                 self.builder.emit(Op::LoadConst(c), 0);
                 self.scalar_assign_depth += 1;
                 self.compile_word_str(value);
@@ -4610,7 +4653,7 @@ impl ZshCompiler {
                 for later in &argv_words[cut_index + 1..=stop] {
                     // c:Src/exec.c:2134 untokenize, as in the masked pads below.
                     let pushed = crate::ported::lex::untokenize_ztokens(later);
-                    let idx = self.builder.add_constant(Value::str(pushed.as_str()));
+                    let idx = self.add_const(Value::str(pushed.as_str()));
                     self.builder.emit(Op::LoadConst(idx), 0);
                 }
             }
@@ -4631,7 +4674,7 @@ impl ZshCompiler {
                         // `"`/`'`/`\` (`x ${(e)a} "*" y` → `"*"`).
                         crate::ported::lex::untokenize_ztokens(later)
                     };
-                    let idx = self.builder.add_constant(Value::str(pushed.as_str()));
+                    let idx = self.add_const(Value::str(pushed.as_str()));
                     self.builder.emit(Op::LoadConst(idx), 0);
                 }
                 if value_mask | text_mask != 0 {
@@ -4743,7 +4786,7 @@ impl ZshCompiler {
         // prefix (cmd-name) we push next, builds + prints the line.
         // Stack on entry: [arg1, …, argN, prefix].
         let cmd_prefix = crate::lex::untokenize(&simple.words[precmd_skip]);
-        let prefix_const = self.builder.add_constant(Value::str(cmd_prefix.as_str()));
+        let prefix_const = self.add_const(Value::str(cmd_prefix.as_str()));
         self.builder.emit(Op::LoadConst(prefix_const), 0);
         // trace_argc = (1 cmd-name) + (args after stripped modifiers).
         // Stack has all words[1..] pushed; XTRACE_ARGS peeks the last
@@ -5027,7 +5070,7 @@ impl ZshCompiler {
                 }
                 crate::lex::untokenize(&tmp)
             };
-            let name_idx = self.builder.add_name(&cleaned_first);
+            let name_idx = self.add_name_idx(&cleaned_first);
             // c:Src/exec.c:772-776 — "if the pre-command `-' was given, we add
             // `-' to the front of argv[0] for this command." BINF_DASH comes
             // from the precommand walk (c:3246); the marker hands it to the
@@ -5055,7 +5098,7 @@ impl ZshCompiler {
             // eparams->beg)` for the proc a forked external becomes; printjob
             // shows it when the job dies of a signal (c:Src/jobs.c:1326).
             let job_text = tstr(&render_cmd_for_debug(&ZshCommand::Simple(simple.clone()), true));
-            let text_const = self.builder.add_constant(Value::str(job_text));
+            let text_const = self.add_const(Value::str(job_text));
             self.builder.emit(Op::LoadConst(text_const), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::fusevm_bridge::BUILTIN_JOB_TEXT, 1), 0);
@@ -5098,7 +5141,7 @@ impl ZshCompiler {
     /// expand, naming the command word they belong to ("" when only the
     /// runtime expansion knows it). See BUILTIN_PREFIX_ASSIGNS_START.
     fn emit_prefix_assigns_start(&mut self, cmd_name: &str) {
-        let name_const = self.builder.add_constant(Value::str(cmd_name));
+        let name_const = self.add_const(Value::str(cmd_name));
         self.builder.emit(Op::LoadConst(name_const), 0);
         self.builder.emit(
             Op::CallBuiltin(crate::fusevm_bridge::BUILTIN_PREFIX_ASSIGNS_START, 1),
@@ -5367,11 +5410,11 @@ impl ZshCompiler {
                                 match &member.heredoc {
                                     Some(hd) if hd.quoted => {
                                         let text = crate::lex::untokenize(&hd.content);
-                                        let idx = self.builder.add_constant(Value::str(text.as_str()));
+                                        let idx = self.add_const(Value::str(text.as_str()));
                                         self.builder.emit(Op::LoadConst(idx), 0);
                                     }
                                     Some(hd) => {
-                                        let idx = self.builder.add_constant(Value::str(hd.content.as_str()));
+                                        let idx = self.add_const(Value::str(hd.content.as_str()));
                                         self.builder.emit(Op::LoadConst(idx), 0);
                                         self.builder.emit(Op::LoadInt(4), 0); // mode = HeredocBody
                                         self.builder.emit(
@@ -5380,7 +5423,7 @@ impl ZshCompiler {
                                         );
                                     }
                                     None => {
-                                        let idx = self.builder.add_constant(Value::str(""));
+                                        let idx = self.add_const(Value::str(""));
                                         self.builder.emit(Op::LoadConst(idx), 0);
                                     }
                                 }
@@ -5508,8 +5551,7 @@ impl ZshCompiler {
                 if let Some(ref vid) = redir.varid {
                     if hd.quoted {
                         let idx = self
-                            .builder
-                            .add_constant(Value::str(content_clean.as_str()));
+                            .add_const(Value::str(content_clean.as_str()));
                         self.builder.emit(Op::LoadConst(idx), 0);
                     } else {
                         // c:Src/exec.c:4671-4672 — same non-append
@@ -5520,13 +5562,13 @@ impl ZshCompiler {
                         // spelling (REDIRF_FROM_HEREDOC), so it must
                         // not append; the trim here plus that append
                         // collapsed N trailing blank lines to one.
-                        let text_const = self.builder.add_constant(Value::str(hd.content.as_str()));
+                        let text_const = self.add_const(Value::str(hd.content.as_str()));
                         self.builder.emit(Op::LoadConst(text_const), 0);
                         self.builder.emit(Op::LoadInt(4), 0); // mode = HeredocBody
                         self.builder
                             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_EXPAND_TEXT, 2), 0);
                     }
-                    let vid_const = self.builder.add_constant(Value::str(vid.as_str()));
+                    let vid_const = self.add_const(Value::str(vid.as_str()));
                     self.builder.emit(Op::LoadConst(vid_const), 0);
                     self.builder.emit(Op::LoadInt(255), 0);
                     self.builder.emit(
@@ -5561,11 +5603,10 @@ impl ZshCompiler {
                 if fd > 0 {
                     if hd.quoted {
                         let idx = self
-                            .builder
-                            .add_constant(Value::str(content_clean.as_str()));
+                            .add_const(Value::str(content_clean.as_str()));
                         self.builder.emit(Op::LoadConst(idx), 0);
                     } else {
-                        let text_const = self.builder.add_constant(Value::str(hd.content.as_str()));
+                        let text_const = self.add_const(Value::str(hd.content.as_str()));
                         self.builder.emit(Op::LoadConst(text_const), 0);
                         self.builder.emit(Op::LoadInt(4), 0); // mode = HeredocBody
                         self.builder
@@ -5584,15 +5625,14 @@ impl ZshCompiler {
                 // trailing-newline append) regardless of quoting, so
                 // the consumer sees zero bytes (matches zsh).
                 if content_clean.is_empty() {
-                    let idx = self.builder.add_constant(Value::str(""));
+                    let idx = self.add_const(Value::str(""));
                     self.builder.emit(Op::HereDoc(idx), 0);
                     return;
                 }
                 if hd.quoted {
                     // Quoted-terminator form: pass body verbatim.
                     let idx = self
-                        .builder
-                        .add_constant(Value::str(content_clean.as_str()));
+                        .add_const(Value::str(content_clean.as_str()));
                     self.builder.emit(Op::HereDoc(idx), 0);
                 } else {
                     // Unquoted: expand `$var`/`$(cmd)`/`$((expr))` in the
@@ -5626,7 +5666,7 @@ impl ZshCompiler {
                     // arm above never had the bug because `Op::HereDoc`
                     // appends nothing; this is the same sink for the
                     // post-expansion form.
-                    let text_const = self.builder.add_constant(Value::str(hd.content.as_str()));
+                    let text_const = self.add_const(Value::str(hd.content.as_str()));
                     self.builder.emit(Op::LoadConst(text_const), 0);
                     self.builder.emit(Op::LoadInt(4), 0); // mode = HeredocBody
                     self.builder
@@ -5678,7 +5718,7 @@ impl ZshCompiler {
             // BUILTIN_OPEN_NAMED_FD appends the newline of c:4671-4672.
             if let Some(ref vid) = redir.varid {
                 self.compile_singsub_word_noglob(&redir.name);
-                let vid_const = self.builder.add_constant(Value::str(vid.as_str()));
+                let vid_const = self.add_const(Value::str(vid.as_str()));
                 self.builder.emit(Op::LoadConst(vid_const), 0);
                 self.builder.emit(Op::LoadInt(254), 0);
                 self.builder.emit(
@@ -5787,7 +5827,7 @@ impl ZshCompiler {
         // a fixed fd, BUILTIN_OPEN_NAMED_FD opens the file fresh, dup's
         // to fd >= 10, and stores the fd number in $varid.
         if let Some(ref vid) = redir.varid {
-            let vid_const = self.builder.add_constant(Value::str(vid.as_str()));
+            let vid_const = self.add_const(Value::str(vid.as_str()));
             self.builder.emit(Op::LoadConst(vid_const), 0);
             self.builder.emit(Op::LoadInt(op_byte as i64), 0);
             self.builder.emit(
@@ -5873,7 +5913,7 @@ impl ZshCompiler {
                         // via the assoc-guarded SET_ARRAY_AT (`=`) /
                         // APPEND_ARRAY_AT (`+=`).
                         self.compile_scalar_assign_value(s);
-                        let nc = self.builder.add_constant(Value::str(base));
+                        let nc = self.add_const(Value::str(base));
                         self.builder.emit(Op::LoadConst(nc), 0);
                         let bid = if assign.append {
                             crate::vm_helper::BUILTIN_APPEND_ARRAY_AT
@@ -5987,9 +6027,9 @@ impl ZshCompiler {
                     // auto-vivified the scalar into PM_HASHED with key
                     // "2,3"="elX". Sibling of #589.
                     if assign.append {
-                        let name_const = self.builder.add_constant(Value::str(base));
+                        let name_const = self.add_const(Value::str(base));
                         self.builder.emit(Op::LoadConst(name_const), 0);
-                        let key_const = self.builder.add_constant(Value::str(key));
+                        let key_const = self.add_const(Value::str(key));
                         self.builder.emit(Op::LoadConst(key_const), 0);
                         self.builder
                             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARRAY_INDEX, 2), 0);
@@ -6000,9 +6040,9 @@ impl ZshCompiler {
                         // 1879+: [elem0, name, key], argc = 1 + 2 = 3.
                         self.compile_scalar_assign_value(s);
                     }
-                    let name_const = self.builder.add_constant(Value::str(base));
+                    let name_const = self.add_const(Value::str(base));
                     self.builder.emit(Op::LoadConst(name_const), 0);
-                    let key_const = self.builder.add_constant(Value::str(key));
+                    let key_const = self.add_const(Value::str(key));
                     self.builder.emit(Op::LoadConst(key_const), 0);
                     // c:Src/params.c:1515 — a comma only separates
                     // subscripts when the parameter is NOT a hash, and
@@ -6010,7 +6050,7 @@ impl ZshCompiler {
                     // and a marker of 2 ("scalar RHS") so the handler can
                     // fall back to the element path for a PM_HASHED
                     // target (`h[1,2]=Z` keys on `1,2`).
-                    let src_const = self.builder.add_constant(Value::str(trace_key.as_str()));
+                    let src_const = self.add_const(Value::str(trace_key.as_str()));
                     self.builder.emit(Op::LoadConst(src_const), 0);
                     // Scalar splice pre-concats the old slice above (when
                     // appending), so the handler keeps plain-replace
@@ -6041,7 +6081,7 @@ impl ZshCompiler {
                     };
                     return;
                 }
-                let name_const = self.builder.add_constant(Value::str(base));
+                let name_const = self.add_const(Value::str(base));
                 self.builder.emit(Op::LoadConst(name_const), 0);
                 // Subscript may contain $-refs (`_loaded[$plugin]=1`)
                 // — emit through compile_word_str so the runtime
@@ -6094,7 +6134,7 @@ impl ZshCompiler {
                 if key_has_expansion {
                     self.compile_word_str(key_word);
                 } else {
-                    let key_const = self.builder.add_constant(Value::str(key));
+                    let key_const = self.add_const(Value::str(key));
                     self.builder.emit(Op::LoadConst(key_const), 0);
                 }
                 if assign.append {
@@ -6103,7 +6143,7 @@ impl ZshCompiler {
                     if key_has_expansion {
                         self.compile_word_str(key_word);
                     } else {
-                        let key_const = self.builder.add_constant(Value::str(key));
+                        let key_const = self.add_const(Value::str(key));
                         self.builder.emit(Op::LoadConst(key_const), 0);
                     }
                     self.builder
@@ -6143,7 +6183,7 @@ impl ZshCompiler {
                 // backslashes of an escaped subscript (`A[\[k\]]=v`), not the
                 // resolved storage key. Use the pre-unescape text.
                 let trace_name = format!("{}[{}]", base, trace_key);
-                let tname_const = self.builder.add_constant(Value::str(trace_name.as_str()));
+                let tname_const = self.add_const(Value::str(trace_name.as_str()));
                 // Stack now: [name, key, value]
                 self.builder.emit(Op::Dup, 0);
                 // Stack: [name, key, value, value]
@@ -6182,7 +6222,7 @@ impl ZshCompiler {
                                                // literal key `(r)v`) — and it must never be recovered by
                                                // re-splitting a flattened `name[key]`, which breaks on a
                                                // key containing `]`.
-                let src_const = self.builder.add_constant(Value::str(trace_key.as_str()));
+                let src_const = self.add_const(Value::str(trace_key.as_str()));
                 self.builder.emit(Op::LoadConst(src_const), 0);
                 if assign.append {
                     // c:Src/params.c:3250-3266 — assignsparam with
@@ -6253,7 +6293,7 @@ impl ZshCompiler {
                 } else {
                     assign.name.as_str()
                 };
-                let name_const = self.builder.add_constant(Value::str(store_name));
+                let name_const = self.add_const(Value::str(store_name));
                 self.builder.emit(Op::LoadConst(name_const), 0);
                 // The glob-meta DQ-wrap that used to live here (bug #603) moved
                 // into `compile_scalar_assign_value`, which the subscripted-LHS
@@ -6435,7 +6475,7 @@ impl ZshCompiler {
                         }
                     }
                     let nvals = self.emit_pack_argv(elements.len(), 3);
-                    let name_const = self.builder.add_constant(Value::str(base));
+                    let name_const = self.add_const(Value::str(base));
                     self.builder.emit(Op::LoadConst(name_const), 0);
                     // Key may contain `$var` / `$#name` — emit through
                     // compile_word_str so the runtime expands. Without
@@ -6444,7 +6484,7 @@ impl ZshCompiler {
                     if key.contains('$') || key.contains('`') {
                         self.compile_word_str(key);
                     } else {
-                        let key_const = self.builder.add_constant(Value::str(key));
+                        let key_const = self.add_const(Value::str(key));
                         self.builder.emit(Op::LoadConst(key_const), 0);
                     }
                     // c:Src/params.c:3518-3520 — `a[N]+=(v)` / `a[lo,hi]+=(v)`
@@ -6506,7 +6546,7 @@ impl ZshCompiler {
                 };
                 let batched = literal_vals.is_some();
                 if let Some(vals) = literal_vals {
-                    let ac = self.builder.add_constant(Value::array(vals));
+                    let ac = self.add_const(Value::array(vals));
                     self.builder.emit(Op::LoadConst(ac), 0);
                 }
                 let mut stack_values = 0usize;
@@ -6636,14 +6676,14 @@ impl ZshCompiler {
                     format!("{}=( ", assign.name)
                 };
                 self.builder.emit(Op::Dup, 0);
-                let pc = self.builder.add_constant(Value::str(prefix_str.as_str()));
+                let pc = self.add_const(Value::str(prefix_str.as_str()));
                 self.builder.emit(Op::LoadConst(pc), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_ARRAY_LINE, 2),
                     0,
                 );
                 self.builder.emit(Op::Pop, 0);
-                let name_const = self.builder.add_constant(Value::str(assign.name.as_str()));
+                let name_const = self.add_const(Value::str(assign.name.as_str()));
                 self.builder.emit(Op::LoadConst(name_const), 0);
                 let argc = 2u8;
                 // `name[@]=(...)` / `name[*]=(...)` (array_whole_assign set
@@ -6716,7 +6756,7 @@ impl ZshCompiler {
                 || c == crate::ported::zsh_h::Bnull
         });
         self.builder.emit(Op::LoadInt(i64::from(quoted)), 0);
-        let nc = self.builder.add_constant(Value::str(name));
+        let nc = self.add_const(Value::str(name));
         self.builder.emit(Op::LoadConst(nc), 0);
         self.builder.emit(
             Op::CallBuiltin(crate::vm_helper::BUILTIN_BREAK_COUNT_VALIDATE, 3),
@@ -6801,9 +6841,9 @@ impl ZshCompiler {
         // c:Src/params.c:2029 — `parse_subscript(s, scanflags & SCANPM_DQUOTED, ']')`:
         // a double-quoted reference re-lexes its subscript with `sub` set.
         let key = subscript_literal_key(key, quoted);
-        let name_const = self.builder.add_constant(Value::str(name));
-        let key_const = self.builder.add_constant(Value::str(key.as_ref()));
-        let suffix_const = self.builder.add_constant(Value::str(suffix));
+        let name_const = self.add_const(Value::str(name));
+        let key_const = self.add_const(Value::str(key.as_ref()));
+        let suffix_const = self.add_const(Value::str(suffix));
         self.builder.emit(Op::LoadConst(name_const), 0);
         self.builder.emit(Op::LoadConst(key_const), 0);
         self.builder.emit(Op::LoadConst(suffix_const), 0);
@@ -6836,7 +6876,7 @@ impl ZshCompiler {
                 && ch.windows(2).any(|w| (w[0] == Dash || w[0] == '-' || w[0] == '+') && w[1] == Equals)
                 && !ch.iter().any(|&c| c == Snull || c == Dnull);
             if default_equals {
-                let text = self.builder.add_constant(Value::str(s));
+                let text = self.add_const(Value::str(s));
                 self.builder.emit(Op::LoadConst(text), 0);
                 let mode = self.text_mode_for_context(self.text_base_mode(s));
                 self.builder.emit(Op::LoadInt(mode as i64), 0);
@@ -6868,7 +6908,7 @@ impl ZshCompiler {
             && s.contains(crate::ported::zsh_h::Snull)
             && (has_unicode_escape(s) || untokenize_quiet(s).map_or(true, |u| u.contains('\0')))
         {
-            let text = self.builder.add_constant(Value::str(s));
+            let text = self.add_const(Value::str(s));
             self.builder.emit(Op::LoadConst(text), 0);
             let mode = self.text_mode_for_context(self.text_base_mode(s));
             self.builder.emit(Op::LoadInt(mode as i64), 0);
@@ -7179,7 +7219,7 @@ impl ZshCompiler {
                         .map(|c| if c == '\u{e19f}' { '\\' } else { c })
                         .collect();
                     if let Some(decoded) = decode_ansi_c(&body) {
-                        let idx = self.builder.add_constant(Value::str(decoded.as_str()));
+                        let idx = self.add_const(Value::str(decoded.as_str()));
                         self.builder.emit(Op::LoadConst(idx), 0);
                     } else {
                         // The body does not decode (`\u00e4` under LC_ALL=C,
@@ -7188,7 +7228,7 @@ impl ZshCompiler {
                         // 301-304), so defer the whole word to the run-time
                         // text expansion: a word that never runs never
                         // diagnoses, and one that does fails on its own line.
-                        let text = self.builder.add_constant(Value::str(s));
+                        let text = self.add_const(Value::str(s));
                         self.builder.emit(Op::LoadConst(text), 0);
                         let mode = self.text_mode_for_context(self.text_base_mode(s));
                         self.builder.emit(Op::LoadInt(mode as i64), 0);
@@ -7228,7 +7268,7 @@ impl ZshCompiler {
                 && trimmed.matches('\u{e19d}').count() == 2;
             if whole_sq {
                 let cleaned = crate::lex::untokenize(s);
-                let idx = self.builder.add_constant(Value::str(cleaned.as_str()));
+                let idx = self.add_const(Value::str(cleaned.as_str()));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 return;
             }
@@ -7277,7 +7317,7 @@ impl ZshCompiler {
                     }
                     out.push('=');
                     out.push_str(&inner);
-                    let idx = self.builder.add_constant(Value::str(out.as_str()));
+                    let idx = self.add_const(Value::str(out.as_str()));
                     self.builder.emit(Op::LoadConst(idx), 0);
                     return;
                 }
@@ -7359,7 +7399,7 @@ impl ZshCompiler {
                     }
                     out.push('=');
                     out.push_str(&decoded);
-                    let idx = self.builder.add_constant(Value::str(out.as_str()));
+                    let idx = self.add_const(Value::str(out.as_str()));
                     self.builder.emit(Op::LoadConst(idx), 0);
                     return;
                 }
@@ -7440,7 +7480,7 @@ impl ZshCompiler {
                     }
                     out.push('=');
                     out.push_str(&inner);
-                    let idx = self.builder.add_constant(Value::str(out.as_str()));
+                    let idx = self.add_const(Value::str(out.as_str()));
                     self.builder.emit(Op::LoadConst(idx), 0);
                     return;
                 }
@@ -7455,7 +7495,7 @@ impl ZshCompiler {
         let untoked = crate::lex::untokenize(s);
 
         if untoked.is_empty() {
-            let idx = self.builder.add_constant(Value::str(""));
+            let idx = self.add_const(Value::str(""));
             self.builder.emit(Op::LoadConst(idx), 0);
             return;
         }
@@ -7810,7 +7850,7 @@ impl ZshCompiler {
             // builtin instead of ProcessSubIn/Out. (`cat =(…)` / `diff <(…)`
             // argument uses stay unaffected — in_cond_operand is false there.)
             if self.in_cond_operand {
-                let idx = self.builder.add_constant(Value::str(untoked.as_str()));
+                let idx = self.add_const(Value::str(untoked.as_str()));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_PROCSUB_COND_ERROR, 1),
@@ -7847,7 +7887,7 @@ impl ZshCompiler {
                 for patch in std::mem::take(&mut sub.return_patches) {
                     sub.builder.patch_jump(patch, sub_end);
                 }
-                let mut chunk = sub.builder.build();
+                let mut chunk = sub.take_chunk();
                 // c:Src/exec.c:4988 `execode(prog, 0, 1, "equalsubst")` — mark
                 // the `=(...)` flavor so the runtime writes a REAL temp file
                 // (getoutputfile) rather than the `<(...)` /dev/fd pipe. The
@@ -7887,7 +7927,7 @@ impl ZshCompiler {
             // `$'\0'` (c:Src/utils.c getkeystring → raw NUL, written
             // by fwrite at c:Src/builtin.c bin_print). Stripping them
             // dropped the NUL from `"a"$'\0'"b"`. Bug #560.
-            let idx = self.builder.add_constant(Value::str(untoked.as_str()));
+            let idx = self.add_const(Value::str(untoked.as_str()));
             self.builder.emit(Op::LoadConst(idx), 0);
             return;
         }
@@ -7978,9 +8018,9 @@ impl ZshCompiler {
                     .unwrap_or(t)
             };
             if let Some((body, rplyvar, kind)) = ksh_funsub_body(body_src) {
-                let body_idx = self.builder.add_constant(Value::str(body));
+                let body_idx = self.add_const(Value::str(body));
                 self.builder.emit(Op::LoadConst(body_idx), 0);
-                let var_idx = self.builder.add_constant(Value::str(rplyvar));
+                let var_idx = self.add_const(Value::str(rplyvar));
                 self.builder.emit(Op::LoadConst(var_idx), 0);
                 self.builder.emit(Op::LoadInt(kind), 0);
                 // `qt` — c:Src/subst.c:1908 `int trim = (!EMULATION(
@@ -8064,7 +8104,7 @@ impl ZshCompiler {
             None
         };
         if let Some(name) = bare_target {
-            let idx = self.builder.add_constant(Value::str(name));
+            let idx = self.add_const(Value::str(name));
             // Detect DQ context two ways: (a) the raw input `s` is
             // DQ-wrapped (`\u{e19e}$*\u{e19e}`), or (b) we're inside a
             // recursive compile_word_str whose parent set
@@ -8156,7 +8196,7 @@ impl ZshCompiler {
                 // handler couldn't tell quoted from unquoted, so the
                 // post-join word-split fired even for `"$*"`. Bug #428.
                 self.builder.emit(Op::Pop, 0);
-                let body_const = self.builder.add_constant(Value::str("$*"));
+                let body_const = self.add_const(Value::str("$*"));
                 self.builder.emit(Op::LoadConst(body_const), 0);
                 self.builder.emit(Op::LoadInt(1), 0);
                 self.builder
@@ -8279,7 +8319,7 @@ impl ZshCompiler {
                     base
                 }
             };
-            let idx = self.builder.add_constant(Value::str(preserved.as_str()));
+            let idx = self.add_const(Value::str(preserved.as_str()));
             self.builder.emit(Op::LoadConst(idx), 0);
             self.builder.emit(Op::LoadInt(mode as i64), 0);
             self.builder
@@ -8299,7 +8339,7 @@ impl ZshCompiler {
                     self.emit_unbraced_length(inner, s);
                     return;
                 }
-                let idx = self.builder.add_constant(Value::str(name));
+                let idx = self.add_const(Value::str(name));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 // Special positional names (`argv` / `@` / `*`) in
                 // unquoted position must expand as an ARRAY of words,
@@ -8421,7 +8461,7 @@ impl ZshCompiler {
                         // don't have to re-implement it inline.
                         let braced = format!("${{#{}}}", rest);
                         self.emit_unbraced_length_with(s, move |c: &mut Self| {
-                            let idx = c.builder.add_constant(Value::str(braced.as_str()));
+                            let idx = c.add_const(Value::str(braced.as_str()));
                             c.builder.emit(Op::LoadConst(idx), 0);
                             c.builder.emit(Op::LoadInt(4), 0);
                             c.builder
@@ -8500,7 +8540,7 @@ impl ZshCompiler {
                 .unwrap_or(false);
             if valid {
                 let braced = format!("${{+{}}}", rest);
-                let idx = self.builder.add_constant(Value::str(braced));
+                let idx = self.add_const(Value::str(braced));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder.emit(Op::LoadInt(4), 0);
                 self.builder
@@ -8547,7 +8587,7 @@ impl ZshCompiler {
                             '*' | '@' | '#' | '?' | '$' | '!' | '-'
                         )));
             if ident_valid || special_valid {
-                let idx = self.builder.add_constant(Value::str(name_part));
+                let idx = self.add_const(Value::str(name_part));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder
                     .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR, 1), 0);
@@ -8585,7 +8625,7 @@ impl ZshCompiler {
                 // parameter name; the result of the expansion is
                 // empty (the literal `$~` does NOT survive). Bug #547.
                 let _ = do_glob; // globsubst toggle was applied
-                let idx = self.builder.add_constant(Value::str(""));
+                let idx = self.add_const(Value::str(""));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 return;
             }
@@ -8611,7 +8651,7 @@ impl ZshCompiler {
                     .chars()
                     .all(|c| c == '_' || c.is_ascii_alphanumeric());
             if valid {
-                let idx = self.builder.add_constant(Value::str(name_part));
+                let idx = self.add_const(Value::str(name_part));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder
                     .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR, 1), 0);
@@ -8714,7 +8754,7 @@ impl ZshCompiler {
         // The segment path keeps each part's quoting.
         if !has_bnull && !flag_operand_quoted && !(has_quote_markers && !word_is_single_dq_span(s)) {
             if let Some(name) = braced_var_ref(&untoked) {
-                let idx = self.builder.add_constant(Value::str(name));
+                let idx = self.add_const(Value::str(name));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 // QUOTED `"${name}"` forces DQ semantics so an array's
                 // empty elements survive (compiler-direct read, runtime
@@ -8785,7 +8825,7 @@ impl ZshCompiler {
                         .unwrap_or(false)
                     && rest.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
                 if valid {
-                    let idx = self.builder.add_constant(Value::str(rest));
+                    let idx = self.add_const(Value::str(rest));
                     self.builder.emit(Op::LoadConst(idx), 0);
                     self.builder
                         .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR, 1), 0);
@@ -8800,7 +8840,7 @@ impl ZshCompiler {
                         .unwrap_or(false)
                     && inner.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
                 if valid {
-                    let idx = self.builder.add_constant(Value::str(inner));
+                    let idx = self.add_const(Value::str(inner));
                     self.builder.emit(Op::LoadConst(idx), 0);
                     self.builder
                         .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR, 1), 0);
@@ -8881,7 +8921,7 @@ impl ZshCompiler {
                     .unwrap_or(false)
                 && bare.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
             if valid {
-                let idx = self.builder.add_constant(Value::str(bare));
+                let idx = self.add_const(Value::str(bare));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 // c:Src/params.c:2286-2288 — a BARE name (no `[@]`/`[*]`) goes
                 // through fetchvalue's KSHARRAYS clamp to element 0 before
@@ -8938,7 +8978,7 @@ impl ZshCompiler {
         let quoted_affix = has_quote_markers && !word_is_single_dq_span(s);
         if !has_bnull && !quoted_affix {
             if let Some((force_split, name, splice)) = parse_forced_split_brace(&untoked) {
-                let name_const = self.builder.add_constant(Value::str(name));
+                let name_const = self.add_const(Value::str(name));
                 self.builder.emit(Op::LoadConst(name_const), 0);
                 // c:Src/subst.c:3901-3920 — `ssub` (scalar-substitution)
                 // suppresses the forced split for BOTH bare `v=…` and the
@@ -9144,12 +9184,12 @@ impl ZshCompiler {
                     // is literal text after `$name`. The option is a run-time
                     // fact, so that reading is a branch to the text expansion.
                     let ksharrays_branch = (!untoked.starts_with("${")).then(|| {
-                        let opt = self.builder.add_constant(Value::str("ksharrays"));
+                        let opt = self.add_const(Value::str("ksharrays"));
                         self.builder.emit(Op::LoadConst(opt), 0);
                         self.builder
                             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_OPTION_SET, 1), 0);
                         let to_fast = self.builder.emit(Op::JumpIfFalse(0), 0);
-                        let text = self.builder.add_constant(Value::str(s));
+                        let text = self.add_const(Value::str(s));
                         self.builder.emit(Op::LoadConst(text), 0);
                         let mode = self.text_mode_for_context(self.text_base_mode(s));
                         self.builder.emit(Op::LoadInt(mode as i64), 0);
@@ -9160,7 +9200,7 @@ impl ZshCompiler {
                         self.builder.patch_jump(to_fast, fast);
                         to_end
                     });
-                    let idx = self.builder.add_constant(Value::str(name));
+                    let idx = self.add_const(Value::str(name));
                     self.builder.emit(Op::LoadConst(idx), 0);
                     // c:Src/subst.c:4226 — `if (isarr && ssub) { val =
                     // sepjoin(aval, NULL, 1); isarr = 0; }`, "prefork() wants
@@ -9285,8 +9325,8 @@ impl ZshCompiler {
         });
         if let Some((base, key)) = static_subscript {
             let key = subscript_literal_key(key, false);
-            let name_const = self.builder.add_constant(Value::str(base));
-            let key_const = self.builder.add_constant(Value::str(key.as_ref()));
+            let name_const = self.add_const(Value::str(base));
+            let key_const = self.add_const(Value::str(key.as_ref()));
             self.builder.emit(Op::LoadConst(name_const), 0);
             self.builder.emit(Op::LoadConst(key_const), 0);
             // c:Src/subst.c:4226 — `if (isarr && ssub) { val = sepjoin(aval,
@@ -9319,8 +9359,8 @@ impl ZshCompiler {
         // to a bridge path that doesn't perform the assoc lookup.
         if !has_bnull && !sq_literal_opener {
             if let Some((base, key)) = braced_subscript_dynamic_ref(&untoked) {
-                let name_const = self.builder.add_constant(Value::str(base));
-                let key_const = self.builder.add_constant(Value::str(key));
+                let name_const = self.add_const(Value::str(base));
+                let key_const = self.add_const(Value::str(key));
                 self.builder.emit(Op::LoadConst(name_const), 0);
                 self.builder.emit(Op::LoadConst(key_const), 0);
                 // mode 1 → DoubleQuoted-style: expand $-refs only, no
@@ -9423,9 +9463,9 @@ impl ZshCompiler {
                     let flags_lit = parse_zsh_flag(&crate::vm_helper::untokenize_ztokens(s))
                         .map(|(f, _)| f.to_string())
                         .unwrap_or_else(|| flags.to_string());
-                    let name_const = self.builder.add_constant(Value::str(name));
+                    let name_const = self.add_const(Value::str(name));
                     self.builder.emit(Op::LoadConst(name_const), 0);
-                    let flags_const = self.builder.add_constant(Value::str(flags_lit));
+                    let flags_const = self.add_const(Value::str(flags_lit));
                     self.builder.emit(Op::LoadConst(flags_const), 0);
                     // c:Src/exec.c:2603 + :4239-4241 — the VALUE of a scalar
                     // assignment is preforked with `PREFORK_SINGLE|
@@ -9509,8 +9549,7 @@ impl ZshCompiler {
                     if let Some(inner) = untoked.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
                     {
                         let body_const = self
-                            .builder
-                            .add_constant(Value::str(self.brace_array_body(s, inner)));
+                            .add_const(Value::str(self.brace_array_body(s, inner)));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -9590,8 +9629,7 @@ impl ZshCompiler {
                         // saw one name instead of two, so `git checkout <TAB>`
                         // offered 88 matches where zsh offers 107.
                         let body_const = self
-                            .builder
-                            .add_constant(Value::str(self.brace_array_body(s, inner)));
+                            .add_const(Value::str(self.brace_array_body(s, inner)));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -9625,8 +9663,7 @@ impl ZshCompiler {
                         untoked.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
                     {
                         let body_const = self
-                            .builder
-                            .add_constant(Value::str(self.brace_array_body(s, inner)));
+                            .add_const(Value::str(self.brace_array_body(s, inner)));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -9657,8 +9694,7 @@ impl ZshCompiler {
                         untoked.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
                     {
                         let body_const = self
-                            .builder
-                            .add_constant(Value::str(self.brace_array_body(s, inner)));
+                            .add_const(Value::str(self.brace_array_body(s, inner)));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -9757,8 +9793,8 @@ impl ZshCompiler {
                 // Use BUILTIN_ASSOC_HAS_KEY to test at runtime and
                 // emit the key text on hit, empty on miss.
                 if only_k_flag && key_is_simple {
-                    let name_const = self.builder.add_constant(Value::str(base));
-                    let key_const = self.builder.add_constant(Value::str(key));
+                    let name_const = self.add_const(Value::str(base));
+                    let key_const = self.add_const(Value::str(key));
                     self.builder.emit(Op::LoadConst(name_const), 0);
                     self.builder.emit(Op::LoadConst(key_const), 0);
                     self.builder.emit(
@@ -9768,8 +9804,8 @@ impl ZshCompiler {
                     return;
                 }
                 if redundant {
-                    let name_const = self.builder.add_constant(Value::str(base));
-                    let key_const = self.builder.add_constant(Value::str(key));
+                    let name_const = self.add_const(Value::str(base));
+                    let key_const = self.add_const(Value::str(key));
                     self.builder.emit(Op::LoadConst(name_const), 0);
                     self.builder.emit(Op::LoadConst(key_const), 0);
                     self.builder
@@ -9799,8 +9835,7 @@ impl ZshCompiler {
                         untoked.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
                     {
                         let body_const = self
-                            .builder
-                            .add_constant(Value::str(self.brace_array_body(s, inner)));
+                            .add_const(Value::str(self.brace_array_body(s, inner)));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -9830,8 +9865,7 @@ impl ZshCompiler {
                         untoked.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
                     {
                         let body_const = self
-                            .builder
-                            .add_constant(Value::str(self.brace_array_body(s, inner)));
+                            .add_const(Value::str(self.brace_array_body(s, inner)));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -9859,8 +9893,7 @@ impl ZshCompiler {
                 // directly instead of refetching the source array.
                 if let Some(inner) = untoked.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
                     let body_const = self
-                        .builder
-                        .add_constant(Value::str(self.brace_array_body(s, inner)));
+                        .add_const(Value::str(self.brace_array_body(s, inner)));
                     self.builder.emit(Op::LoadConst(body_const), 0);
                     // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                     // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -10025,7 +10058,7 @@ impl ZshCompiler {
                         } else {
                             inner_safe
                         };
-                        let body_const = self.builder.add_constant(Value::str(&body_text));
+                        let body_const = self.add_const(Value::str(&body_text));
                         self.builder.emit(Op::LoadConst(body_const), 0);
                         // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                         // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -10133,7 +10166,7 @@ impl ZshCompiler {
                     } else {
                         inner.to_string()
                     };
-                    let body_const = self.builder.add_constant(Value::str(body_text));
+                    let body_const = self.add_const(Value::str(body_text));
                     self.builder.emit(Op::LoadConst(body_const), 0);
                     // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                     // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -10251,7 +10284,7 @@ impl ZshCompiler {
                             } else {
                                 inner.to_string()
                             };
-                            let body_const = self.builder.add_constant(Value::str(&body_text));
+                            let body_const = self.add_const(Value::str(&body_text));
                             self.builder.emit(Op::LoadConst(body_const), 0);
                             // c:Src/exec.c:2546 — `prefork(vl, isstr ? (PREFORK_SINGLE|PREFORK_ASSIGN)
                             // : PREFORK_ASSIGN, …)`. PREFORK_SINGLE is paramsubst's `ssub`
@@ -10484,7 +10517,7 @@ impl ZshCompiler {
             if let Some(expr) = strip_arith_subst(&preserved_for_arith)
                 .filter(|_| is_lexer_math_subst(s))
             {
-                let idx = self.builder.add_constant(Value::str(expr.as_str()));
+                let idx = self.add_const(Value::str(expr.as_str()));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder
                     .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARITH_EVAL, 1), 0);
@@ -10512,7 +10545,7 @@ impl ZshCompiler {
             let cmdsub_inner = strip_cmd_subst(&preserved_for_cmdsub, is_lexer_math_subst(s))
                 .or_else(|| strip_backtick_subst(&preserved_for_cmdsub));
             if let Some(inner) = cmdsub_inner {
-                let idx = self.builder.add_constant(Value::str(inner));
+                let idx = self.add_const(Value::str(inner));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_CMD_SUBST_TEXT, 1),
@@ -10860,7 +10893,7 @@ impl ZshCompiler {
                             _ => '0',
                         })
                         .collect();
-                    let idx = self.builder.add_constant(Value::str(desc.as_str()));
+                    let idx = self.add_const(Value::str(desc.as_str()));
                     self.builder.emit(Op::LoadConst(idx), 0);
                 }
                 for (i, seg) in segs.iter().enumerate() {
@@ -10888,7 +10921,7 @@ impl ZshCompiler {
                             // literal segment are real `$'\0'` data
                             // bytes (see compile_word_str pure-literal
                             // arm). Bug #560.
-                            let idx = self.builder.add_constant(Value::str(cleaned.as_str()));
+                            let idx = self.add_const(Value::str(cleaned.as_str()));
                             self.builder.emit(Op::LoadConst(idx), 0);
                         }
                         WordSegment::Expansion(exp) => {
@@ -11278,7 +11311,7 @@ impl ZshCompiler {
         {
             self.word_emitted_glob = true;
         }
-        let idx = self.builder.add_constant(Value::str(preserved.as_str()));
+        let idx = self.add_const(Value::str(preserved.as_str()));
         self.builder.emit(Op::LoadConst(idx), 0);
         self.builder.emit(Op::LoadInt(mode as i64), 0);
         self.builder
@@ -11547,7 +11580,7 @@ impl ZshCompiler {
         for patch in std::mem::take(&mut sub.return_patches) {
             sub.builder.patch_jump(patch, sub_end);
         }
-        let body_chunk = sub.builder.build();
+        let body_chunk = sub.take_chunk();
         let body_idx = self.builder.add_sub_chunk(body_chunk);
 
         // Push word_1, ..., word_N (in source order), then name, then sub_idx.
@@ -11576,7 +11609,7 @@ impl ZshCompiler {
             // mechanism compile_for_positional (see below) already uses for
             // the identical `for x; do … done` pparam form.
             ForList::Positional => {
-                let at_const = self.builder.add_constant(Value::str("@"));
+                let at_const = self.add_const(Value::str("@"));
                 self.builder.emit(Op::LoadConst(at_const), 0);
                 self.builder
                     .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR, 1), 0);
@@ -11588,7 +11621,7 @@ impl ZshCompiler {
             }
         };
 
-        let name_const = self.builder.add_constant(Value::str(f.var.as_str()));
+        let name_const = self.add_const(Value::str(f.var.as_str()));
         self.builder.emit(Op::LoadConst(name_const), 0);
         self.builder.emit(Op::LoadInt(body_idx as i64), 0);
 
@@ -11607,7 +11640,7 @@ impl ZshCompiler {
         // emptied. The quoted read returns them verbatim; the unquoted
         // GET_VAR re-splits them under SH_WORD_SPLIT (`setopt shwordsplit;
         // set -- "a b" c; for i; do …` is `a b`, `c` in zsh).
-        let at_const = self.builder.add_constant(Value::str("@"));
+        let at_const = self.add_const(Value::str("@"));
         self.builder.emit(Op::LoadConst(at_const), 0);
         self.builder
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR_DQ, 1), 0);
@@ -11706,7 +11739,7 @@ impl ZshCompiler {
         let names: Vec<&str> = var.split_whitespace().collect();
         let mut loop_var_abort_jumps: Vec<usize> = Vec::new();
         for (k, name) in names.iter().enumerate() {
-            let var_const = self.builder.add_constant(Value::str(*name));
+            let var_const = self.add_const(Value::str(*name));
             self.builder.emit(Op::LoadConst(var_const), 0);
             self.builder.emit(Op::GetSlot(i_slot), 0);
             if k > 0 {
@@ -11748,10 +11781,9 @@ impl ZshCompiler {
             // XTRACE_LINE no-ops when -x is off, so cheap unconditionally.
             let assign_prefix = format!("{}=", name);
             let prefix_const = self
-                .builder
-                .add_constant(Value::str(assign_prefix.as_str()));
+                .add_const(Value::str(assign_prefix.as_str()));
             self.builder.emit(Op::LoadConst(prefix_const), 0);
-            let name_const2 = self.builder.add_constant(Value::str(*name));
+            let name_const2 = self.add_const(Value::str(*name));
             self.builder.emit(Op::LoadConst(name_const2), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_GET_VAR, 1), 0);
@@ -12022,7 +12054,7 @@ impl ZshCompiler {
         let emit_arith = |this: &mut Self, s: &str| {
             if needs_eval_global {
                 let untoked = crate::lex::untokenize(s);
-                let idx = this.builder.add_constant(Value::str(untoked.as_str()));
+                let idx = this.add_const(Value::str(untoked.as_str()));
                 this.builder.emit(Op::LoadConst(idx), 0);
                 this.builder
                     .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARITH_EVAL, 1), 0);
@@ -12045,7 +12077,7 @@ impl ZshCompiler {
         // the for-header's line.
         let for_header_line = self.current_sublist_line;
         if !init.is_empty() {
-            let txt = self.builder.add_constant(Value::str(untoked_init.as_str()));
+            let txt = self.add_const(Value::str(untoked_init.as_str()));
             self.builder.emit(Op::LoadConst(txt), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_LINE, 1), 0);
@@ -12072,7 +12104,7 @@ impl ZshCompiler {
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_SET_LINENO, 1), 0);
         self.builder.emit(Op::Pop, 0);
         if !cond.is_empty() {
-            let txt = self.builder.add_constant(Value::str(untoked_cond.as_str()));
+            let txt = self.add_const(Value::str(untoked_cond.as_str()));
             self.builder.emit(Op::LoadConst(txt), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_LINE, 1), 0);
@@ -12125,7 +12157,7 @@ impl ZshCompiler {
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_SET_LINENO, 1), 0);
             self.builder.emit(Op::Pop, 0);
-            let txt = self.builder.add_constant(Value::str(untoked_step.as_str()));
+            let txt = self.add_const(Value::str(untoked_step.as_str()));
             self.builder.emit(Op::LoadConst(txt), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_LINE, 1), 0);
@@ -12326,7 +12358,7 @@ impl ZshCompiler {
                 // re-tokenize promoted the quoted `(` to Inpar and
                 // patcompile died "bad pattern" on the unbalanced group.
                 let lit = untokenize_preserve_quoted_pat_literals(text);
-                let c = self.builder.add_constant(Value::str(lit.as_str()));
+                let c = self.add_const(Value::str(lit.as_str()));
                 self.builder.emit(Op::LoadConst(c), 0);
                 return;
             }
@@ -12367,7 +12399,7 @@ impl ZshCompiler {
                     // Same quoted-meta escape as the single-segment fast
                     // path above — see the comment there.
                     let lit = untokenize_preserve_quoted_pat_literals(text);
-                    let c = self.builder.add_constant(Value::str(lit.as_str()));
+                    let c = self.add_const(Value::str(lit.as_str()));
                     self.builder.emit(Op::LoadConst(c), 0);
                 }
             }
@@ -12452,19 +12484,19 @@ impl ZshCompiler {
             let trace_skip = self.builder.emit(Op::JumpIfFalse(0), 0);
             // Stack starts empty for this trace block.
             // Push "case "
-            let prefix_const = self.builder.add_constant(Value::str("case "));
+            let prefix_const = self.add_const(Value::str("case "));
             self.builder.emit(Op::LoadConst(prefix_const), 0);
             // Push word
             self.builder.emit(Op::GetSlot(word_slot), 0);
             self.builder.emit(Op::Concat, 0);
             // Push " ("
-            let open_const = self.builder.add_constant(Value::str(" ("));
+            let open_const = self.add_const(Value::str(" ("));
             self.builder.emit(Op::LoadConst(open_const), 0);
             self.builder.emit(Op::Concat, 0);
             // For each pattern, emit the segments + concat.
             for (pi, pattern) in arm.patterns.iter().enumerate() {
                 if pi > 0 {
-                    let sep_const = self.builder.add_constant(Value::str(" | "));
+                    let sep_const = self.add_const(Value::str(" | "));
                     self.builder.emit(Op::LoadConst(sep_const), 0);
                     self.builder.emit(Op::Concat, 0);
                 }
@@ -12479,7 +12511,7 @@ impl ZshCompiler {
                     for (sidx, seg) in segments.iter().enumerate() {
                         match seg {
                             PatSeg::Subst(text) => {
-                                let pc = self.builder.add_constant(Value::str(text.as_str()));
+                                let pc = self.add_const(Value::str(text.as_str()));
                                 self.builder.emit(Op::LoadConst(pc), 0);
                                 self.builder.emit(Op::LoadInt(4), 0);
                                 self.builder.emit(
@@ -12503,7 +12535,7 @@ impl ZshCompiler {
                                 // untokenize first because untokenize
                                 // turns Star into literal `*` which
                                 // then gets backslash-escaped.
-                                let pc = self.builder.add_constant(Value::str(text.as_str()));
+                                let pc = self.add_const(Value::str(text.as_str()));
                                 self.builder.emit(Op::LoadConst(pc), 0);
                                 self.builder.emit(
                                     Op::CallBuiltin(
@@ -12522,7 +12554,7 @@ impl ZshCompiler {
                 } else {
                     // No expansion needed — pass raw pattern through
                     // QUOTE_TOKENIZED_OUTPUT to render source form.
-                    let pc = self.builder.add_constant(Value::str(raw));
+                    let pc = self.add_const(Value::str(raw));
                     self.builder.emit(Op::LoadConst(pc), 0);
                     self.builder.emit(
                         Op::CallBuiltin(crate::vm_helper::BUILTIN_QUOTE_TOKENIZED_OUTPUT, 1),
@@ -12532,7 +12564,7 @@ impl ZshCompiler {
                 }
             }
             // Push ")"
-            let close_const = self.builder.add_constant(Value::str(")"));
+            let close_const = self.add_const(Value::str(")"));
             self.builder.emit(Op::LoadConst(close_const), 0);
             self.builder.emit(Op::Concat, 0);
             // Emit trace line.
@@ -12588,7 +12620,7 @@ impl ZshCompiler {
                     // For the matcher we want the original glob char
                     // back — un-tokenize before pushing.
                     let pat_clean = case_pattern_for_match(pattern);
-                    let pat_const = self.builder.add_constant(Value::str(pat_clean.as_str()));
+                    let pat_const = self.add_const(Value::str(pat_clean.as_str()));
                     self.builder.emit(Op::LoadConst(pat_const), 0);
                 }
                 self.builder.emit(Op::StrMatch, 0);
@@ -12717,7 +12749,7 @@ impl ZshCompiler {
         // command's `$?`. (BUILTIN_CMD_PUSH returns Status(0) and would
         // clobber $?.) Emit the count eval first, THEN cmdpush.
         let count_clean = crate::lex::untokenize(&count_str);
-        let cnt_idx = self.builder.add_constant(Value::str(count_clean.as_str()));
+        let cnt_idx = self.add_const(Value::str(count_clean.as_str()));
         self.builder.emit(Op::LoadConst(cnt_idx), 0);
         self.builder
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARITH_EVAL, 1), 0);
@@ -12906,16 +12938,15 @@ impl ZshCompiler {
                 // route to CallFunction (user fn) instead of the extension
                 // builtin fast-path.
                 self.defined_functions.insert(cleaned.clone());
-                let name_const = self.builder.add_constant(Value::str(cleaned.as_str()));
+                let name_const = self.add_const(Value::str(cleaned.as_str()));
                 self.builder.emit(Op::LoadConst(name_const), 0);
             }
-            let body_const = self.builder.add_constant(Value::str(body_str.as_str()));
+            let body_const = self.add_const(Value::str(body_str.as_str()));
             self.builder.emit(Op::LoadConst(body_const), 0);
-            let source_const = self.builder.add_constant(Value::str(source_text.as_str()));
+            let source_const = self.add_const(Value::str(source_text.as_str()));
             self.builder.emit(Op::LoadConst(source_const), 0);
             let anchor_const = self
-                .builder
-                .add_constant(Value::str(line_base_str.as_str()));
+                .add_const(Value::str(line_base_str.as_str()));
             self.builder.emit(Op::LoadConst(anchor_const), 0);
             // c:Src/exec.c:5382 — `do_tracing = *state->pc++;` and
             // c:5387 `tracing_flags = do_tracing ? PM_TAGGED_LOCAL : 0;`
@@ -12930,14 +12961,14 @@ impl ZshCompiler {
                 if f.tracing { "1" } else { "0" },
                 if f.keyword_form { "k" } else { "" }
             );
-            let tracing_const = self.builder.add_constant(Value::str(tracing_text.as_str()));
+            let tracing_const = self.add_const(Value::str(tracing_text.as_str()));
             self.builder.emit(Op::LoadConst(tracing_const), 0);
             // c:Src/exec.c:5451-5456 — `shf->redir = <redir_prog>`. Empty
             // when the definition carried no trailing redirection, which is
             // C's `redir_prog == NULL` (`shf->redir` stays NULL and nothing
             // is printed after the closing brace).
             let redir_text = self.redir_prog_text.clone().unwrap_or_default();
-            let redir_const = self.builder.add_constant(Value::str(redir_text.as_str()));
+            let redir_const = self.add_const(Value::str(redir_text.as_str()));
             self.builder.emit(Op::LoadConst(redir_const), 0);
             self.builder.emit(
                 Op::CallBuiltin(crate::vm_helper::BUILTIN_REGISTER_COMPILED_FN, 6),
@@ -12995,7 +13026,7 @@ impl ZshCompiler {
                 // runs argv[0] through quotedzputs too.
                 let anon_prefix =
                     crate::ported::utils::quotedzputs(crate::ported::exec::ANONYMOUS_FUNCTION_NAME);
-                let anon_prefix_const = self.builder.add_constant(Value::str(anon_prefix.as_str()));
+                let anon_prefix_const = self.add_const(Value::str(anon_prefix.as_str()));
                 self.builder.emit(Op::LoadConst(anon_prefix_const), 0);
                 let trace_argc = (args.len() + 1).min(u8::MAX as usize) as u8;
                 self.builder.emit(
@@ -13004,7 +13035,7 @@ impl ZshCompiler {
                 );
                 self.builder.emit(Op::Pop, 0);
                 let argc = self.emit_pack_argv(args.len(), 0);
-                let name_idx = self.builder.add_name(&cleaned);
+                let name_idx = self.add_name_idx(&cleaned);
                 self.builder.emit(Op::CallFunction(name_idx, argc), 0);
                 self.builder.emit(Op::SetStatus, 0);
                 // c:Src/exec.c:5495-5506 — right after `execshfunc(shf,
@@ -13018,7 +13049,7 @@ impl ZshCompiler {
                 // it, so `zsh -f <<<'setopt printexitvalue; () { false; }'`
                 // printed nothing (E01options.ztst:60). The `1` argument
                 // selects the c:5498 variant, which has no `!subsh` term.
-                let anon_flag = self.builder.add_constant(Value::Int(1));
+                let anon_flag = self.add_const(Value::Int(1));
                 self.builder.emit(Op::LoadConst(anon_flag), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_PRINT_EXIT_VALUE, 1),
@@ -13059,10 +13090,10 @@ impl ZshCompiler {
             0,
         );
         let trace_skip = self.builder.emit(Op::JumpIfFalse(0), 0);
-        let lit_const = self.builder.add_constant(Value::str("[[ "));
+        let lit_const = self.add_const(Value::str("[[ "));
         self.builder.emit(Op::LoadConst(lit_const), 0);
         self.emit_cond_trace_runtime(c);
-        let close_const = self.builder.add_constant(Value::str(" ]]"));
+        let close_const = self.add_const(Value::str(" ]]"));
         self.builder.emit(Op::LoadConst(close_const), 0);
         self.builder.emit(Op::Concat, 0);
         self.builder
@@ -13177,7 +13208,7 @@ impl ZshCompiler {
 
     fn emit_cond_trace_runtime_inner(&mut self, c: &crate::parse::ZshCond) {
         let push_lit = |s: &mut Self, text: &str| {
-            let idx = s.builder.add_constant(Value::str(text));
+            let idx = s.add_const(Value::str(text));
             s.builder.emit(Op::LoadConst(idx), 0);
             s.builder.emit(Op::Concat, 0);
         };
@@ -13229,7 +13260,7 @@ impl ZshCompiler {
                 for seg in segments.iter() {
                     match seg {
                         PatSeg::Subst(text) => {
-                            let pc = s.builder.add_constant(Value::str(text.as_str()));
+                            let pc = s.add_const(Value::str(text.as_str()));
                             s.builder.emit(Op::LoadConst(pc), 0);
                             s.builder.emit(Op::LoadInt(4), 0);
                             s.builder
@@ -13247,7 +13278,7 @@ impl ZshCompiler {
                             // traced as `'f\ x'*` instead of zsh's `f\ x*`.
                             let mut lit = text.to_string();
                             crate::ported::glob::remnulargs(&mut lit);
-                            let pc = s.builder.add_constant(Value::str(lit.as_str()));
+                            let pc = s.add_const(Value::str(lit.as_str()));
                             s.builder.emit(Op::LoadConst(pc), 0);
                         }
                     }
@@ -13260,7 +13291,7 @@ impl ZshCompiler {
                 }
                 if first {
                     // Empty word — nothing emitted, keep the buffer balanced.
-                    let pc = s.builder.add_constant(Value::str(""));
+                    let pc = s.add_const(Value::str(""));
                     s.builder.emit(Op::LoadConst(pc), 0);
                     s.builder.emit(Op::Concat, 0);
                 }
@@ -13270,7 +13301,7 @@ impl ZshCompiler {
                 // `singsub`'s `remnulargs` does before rendering.
                 let mut lit = word.to_string();
                 crate::ported::glob::remnulargs(&mut lit);
-                let pc = s.builder.add_constant(Value::str(lit.as_str()));
+                let pc = s.add_const(Value::str(lit.as_str()));
                 s.builder.emit(Op::LoadConst(pc), 0);
                 s.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_QUOTE_TOKENIZED_OUTPUT, 1),
@@ -13476,7 +13507,7 @@ impl ZshCompiler {
                         self.compile_singsub_word_noglob(arg);
                     } else {
                         let arg_clean = crate::lex::untokenize(arg);
-                        let idx = self.builder.add_constant(Value::str(arg_clean.as_str()));
+                        let idx = self.add_const(Value::str(arg_clean.as_str()));
                         self.builder.emit(Op::LoadConst(idx), 0);
                     }
                 } else {
@@ -13563,7 +13594,7 @@ impl ZshCompiler {
                             self.compile_singsub_word_noglob(op);
                         } else {
                             let op_clean_arg = crate::lex::untokenize(op);
-                            let idx = self.builder.add_constant(Value::str(op_clean_arg.as_str()));
+                            let idx = self.add_const(Value::str(op_clean_arg.as_str()));
                             self.builder.emit(Op::LoadConst(idx), 0);
                         }
                     } else {
@@ -13788,7 +13819,7 @@ impl ZshCompiler {
                             }
                         }
                         let right_clean = crate::lex::untokenize(&filtered);
-                        let idx = self.builder.add_constant(Value::str(right_clean.as_str()));
+                        let idx = self.add_const(Value::str(right_clean.as_str()));
                         self.builder.emit(Op::LoadConst(idx), 0);
                     }
                 } else if Self::cond_operand_suppresses_glob(right) {
@@ -13912,7 +13943,7 @@ impl ZshCompiler {
                     if Self::modcond_arg_is_pure_literal(arg) {
                         let mut lit = arg.to_string();
                         crate::ported::glob::remnulargs(&mut lit);
-                        let c = self.builder.add_constant(Value::str(lit.as_str()));
+                        let c = self.add_const(Value::str(lit.as_str()));
                         self.builder.emit(Op::LoadConst(c), 0);
                         continue;
                     }
@@ -13935,7 +13966,7 @@ impl ZshCompiler {
                     }
                 }
                 let op_clean = crate::lex::untokenize(op);
-                let idx = self.builder.add_constant(Value::str(op_clean.as_str()));
+                let idx = self.add_const(Value::str(op_clean.as_str()));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_COND_MOD, (args.len() + 1) as u8),
@@ -14098,7 +14129,7 @@ impl ZshCompiler {
                 // prior compile-time eprintln printed the message but never set
                 // errflag, so the line ran on.
                 self.builder.emit(Op::Pop, 0);
-                let idx = self.builder.add_constant(Value::str(op));
+                let idx = self.add_const(Value::str(op));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::vm_helper::BUILTIN_COND_UNKNOWN, 1),
@@ -14383,7 +14414,7 @@ impl ZshCompiler {
                 // the module that defines it (e.g. zsh/example's `-ex`) is
                 // autoloaded on use, and only a name no module provides is
                 // `unknown condition` (status 2). Stack: left, right, op.
-                let idx = self.builder.add_constant(Value::str(op));
+                let idx = self.add_const(Value::str(op));
                 self.builder.emit(Op::LoadConst(idx), 0);
                 self.builder.emit(
                     Op::CallBuiltin(crate::fusevm_bridge::BUILTIN_COND_MODI, 3),
@@ -14432,7 +14463,7 @@ impl ZshCompiler {
         // of Src/exec.c:5240-5245 — printprompt4 fires, THEN
         // cmdpush(CS_MATH).
         let trace_text = format!("(( {} ))", expr);
-        let trace_const = self.builder.add_constant(Value::str(trace_text.as_str()));
+        let trace_const = self.add_const(Value::str(trace_text.as_str()));
         self.builder.emit(Op::LoadConst(trace_const), 0);
         self.builder
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_XTRACE_LINE, 1), 0);
@@ -14494,7 +14525,7 @@ impl ZshCompiler {
             // arith eval which handles read-modify-write through
             // BUILTIN_ARITH_EVAL → evaluate_arithmetic. ArithCompiler
             // can't write back through arr[idx] for compound forms.
-            let idx_const = self.builder.add_constant(Value::str(raw_arith));
+            let idx_const = self.add_const(Value::str(raw_arith));
             self.builder.emit(Op::LoadConst(idx_const), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARITH_EVAL, 1), 0);
@@ -14532,7 +14563,7 @@ impl ZshCompiler {
         // `arith_uncompilable_reason`.
         let needs_eval = crate::arith_compiler::arith_uncompilable_reason(inner_arith).is_some();
         if needs_eval {
-            let idx_const = self.builder.add_constant(Value::str(raw_arith));
+            let idx_const = self.add_const(Value::str(raw_arith));
             self.builder.emit(Op::LoadConst(idx_const), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARITH_EVAL, 1), 0);
@@ -14570,7 +14601,7 @@ impl ZshCompiler {
                 !crate::ported::zsh_h::ERRFLAG_ERROR,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            let idx_const = self.builder.add_constant(Value::str(raw_arith));
+            let idx_const = self.add_const(Value::str(raw_arith));
             self.builder.emit(Op::LoadConst(idx_const), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_ARITH_EVAL, 1), 0);
@@ -14725,7 +14756,7 @@ impl ZshCompiler {
                             .get(*idx as usize)
                             .cloned()
                             .unwrap_or(fusevm::Value::str(""));
-                        self.builder.add_constant(v)
+                        self.add_const(v)
                     });
                     Op::LoadConst(dst)
                 }
@@ -16564,7 +16595,7 @@ impl ZshCompiler {
         self.assign_context_depth += 1;
         self.compile_word_str(word);
         self.assign_context_depth -= 1;
-        let opt = self.builder.add_constant(Value::str("kshtypeset"));
+        let opt = self.add_const(Value::str("kshtypeset"));
         self.builder.emit(Op::LoadConst(opt), 0);
         self.builder
             .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_OPTION_SET, 1), 0);
@@ -16586,13 +16617,13 @@ impl ZshCompiler {
     fn emit_magic_equals_asssub_word(&mut self, word: &str) {
         let mut to_normal = Vec::with_capacity(2);
         for opt in ["magicequalsubst", "kshtypeset"] {
-            let idx = self.builder.add_constant(Value::str(opt));
+            let idx = self.add_const(Value::str(opt));
             self.builder.emit(Op::LoadConst(idx), 0);
             self.builder
                 .emit(Op::CallBuiltin(crate::vm_helper::BUILTIN_OPTION_SET, 1), 0);
             to_normal.push(self.builder.emit(Op::JumpIfFalse(0), 0));
         }
-        let text = self.builder.add_constant(Value::str(word));
+        let text = self.add_const(Value::str(word));
         self.builder.emit(Op::LoadConst(text), 0);
         self.builder.emit(Op::LoadInt(13), 0);
         self.builder

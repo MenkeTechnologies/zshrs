@@ -3429,3 +3429,56 @@ fn input_redirect_after_pipeline_in_and_list_ignores_shell_stdin() {
     // The last stage's own input redirection still joins the pipe.
     assert_eq!(run("print o1 | /bin/cat <<< o2"), "o1\no2\n");
 }
+
+// ════════════════════════════════════════════════════════════════════
+// A long list is split into segment chunks, but one compound command
+// compiles into a single chunk, whose constant pool a u16 operand
+// addresses: 65,536 entries. Generated completion functions
+// (clap_complete; pixi's `_pixi` is one ~10k-line `case`) repeat the same
+// option specs per subcommand and used to take one slot per occurrence,
+// so sourcing one panicked fusevm and killed the shell at startup. Equal
+// strings now share a slot; a command with more distinct strings than
+// the pool holds is a reported error, not an abort.
+// ════════════════════════════════════════════════════════════════════
+
+/// `source FILE` holding `body`, then print `after $?`; the file travels
+/// on disk because these scripts are far past an argv string's size.
+fn source_generated(body: &str) -> (i32, String, String) {
+    let file = tempfile::NamedTempFile::new().expect("script tempfile");
+    std::fs::write(file.path(), body).expect("write script");
+    run_zshrs(&format!("source {}; print after $?", file.path().display()))
+}
+
+/// `f() { case $1 in … esac }` with one `(aN) arm(N) ;;` per `n`, then a
+/// `(*)` arm that prints `ran`.
+fn case_function(n: usize, arm: impl Fn(usize) -> String) -> String {
+    let arms: String = (0..n).map(|i| format!("(a{i}) {} ;;\n", arm(i))).collect();
+    format!("f() {{\ncase $1 in\n{arms}(*) print ran ;;\nesac\n}}\n")
+}
+
+#[test]
+fn case_repeating_its_literals_past_the_pool_size_compiles() {
+    let f = case_function(20_000, |_| {
+        ": '--manifest-path=[The path to pixi.toml]' '*::args:_default'".to_string()
+    });
+    let (ec, stdout, stderr) = source_generated(&format!("{f}f zz\n"));
+    if zshrs_bin().is_none() {
+        return;
+    }
+    assert_eq!((ec, stdout.as_str(), stderr.as_str()), (0, "ran\nafter 0\n", ""));
+}
+
+#[test]
+fn case_with_more_distinct_strings_than_the_pool_is_an_error() {
+    let f = case_function(70_000, |i| format!(": s{i}"));
+    let body = format!("{f}print unreached\n");
+    let (ec, stdout, stderr) = source_generated(&body);
+    if zshrs_bin().is_none() {
+        return;
+    }
+    assert!(
+        stderr.contains("too many distinct strings to compile: the limit is 65536"),
+        "stderr: {stderr}"
+    );
+    assert_eq!((ec, stdout.as_str()), (0, "after 126\n"));
+}
