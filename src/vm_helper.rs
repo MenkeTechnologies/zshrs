@@ -185,7 +185,7 @@ pub fn exact_assoc_sub_key(sub: &str) -> Option<&str> {
         Some(rest) => {
             let close = rest.find(')')?;
             let grp = &rest[..close];
-            if !grp.is_empty() && grp.chars().all(|c| c == 'e' || c == 'E') {
+            if !grp.is_empty() && grp.chars().all(|c| c == 'e') {
                 Some(&rest[close + 1..])
             } else {
                 None
@@ -9125,6 +9125,27 @@ pub(crate) fn funcdef_note_resolved_body(body: Option<&str>) {
 /// The option store is process-wide, so the pin is visible to a worker
 /// thread that lexes concurrently; the window is one synchronous deparse,
 /// as it is for [`ZwcRelexGuard`].
+/// Re-parse a stored shell-function body (`shf.body`) back into an `eprog`.
+///
+/// C zsh compiles function bodies once at definition time while the enclosing
+/// `{ ... }` separator (`;` or `\n`) is still present. `zshrs` strips that
+/// trailing separator when storing `shf.body` as text, so a trailing brace-form
+/// `if`/`elif` (`if (( ... )) { ... }`) hits `ENDINPUT` instead of `NEWLIN`
+/// when re-parsed with `parse_string` and fails with `parse error near '}'`.
+pub(crate) fn parse_shfunc_body(
+    body: &str,
+    reset_lineno: i32,
+) -> Option<crate::ported::zsh_h::eprog> {
+    if body.is_empty() || body.ends_with('\n') {
+        crate::ported::exec::parse_string(body, reset_lineno)
+    } else {
+        let mut terminated = String::with_capacity(body.len() + 1);
+        terminated.push_str(body);
+        terminated.push('\n');
+        crate::ported::exec::parse_string(&terminated, reset_lineno)
+    }
+}
+
 pub(crate) fn funcdef_lex_pin(name: &str, body: &str) -> FuncdefLexPin {
     // c:Src/hashtable.c:954 renders the STORED wordcode, where every alias the
     // body's parse expanded is already baked in and nothing else can expand.

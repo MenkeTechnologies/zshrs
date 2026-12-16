@@ -327,3 +327,35 @@ mod empty_function_listing {
         assert_parity("f() {}; g() { f }; functions");
     }
 }
+
+/// Stored function bodies that end in a brace-form `if`/`elif` (such as
+/// zsh-syntax-highlighting's `_zsh_highlight_highlighter_root_paint`) lost
+/// their trailing separator when `shf.body` was trimmed, so re-parsing via
+/// `parse_string` hit `ENDINPUT` in `par_if` and emitted `parse error near '}'`.
+mod brace_if_function_deparse {
+    use super::*;
+
+    #[test]
+    fn typeset_and_functions_param_deparse_brace_if() {
+        assert_parity("f() {\n  if (( EUID == 0 )) { echo hi }\n}\ntypeset -f f");
+        assert_parity("f() { if (( 1 )) { echo a }; }; typeset -f f");
+        assert_parity("f() {\n  if (( 1 )) { echo a } elif (( 2 )) { echo b }\n}\ntypeset -f f");
+        assert_parity(
+            "f() {\n  if (( EUID == 0 )) { echo hi }\n}\nzmodload zsh/parameter\nprint -r -- \"[${functions[f]}]\"\nprint -r -- \"missing=$+functions[(e)no_such_fn] present=$+functions[(e)f]\"",
+        );
+    }
+
+    #[test]
+    fn zcompile_c_handles_brace_if_function() {
+        assert_parity(
+            "tmp=$(mktemp -u /tmp/zshrs_brace_if_XXXXXX.zwc)\nf() {\n  if (( EUID == 0 )) { echo hi }\n}\nzcompile -c \"$tmp\" f\nprint -r -- \"rc=$?\"\nrm -f \"$tmp\"",
+        );
+    }
+
+    #[test]
+    fn functions_assignment_without_trailing_separator_still_errors() {
+        assert_parity(
+            "zmodload zsh/parameter\nfunctions[bad]='if (( 1 )) { echo hi }'\nprint -r -- \"set=$+functions[bad]\"",
+        );
+    }
+}

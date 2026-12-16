@@ -12673,7 +12673,7 @@ pub fn bin_whence(
                                 .body
                                 .as_deref()
                                 .filter(|b| !b.is_empty())
-                                .and_then(|b| crate::ported::exec::parse_string(b, 1))
+                                .and_then(|b| crate::vm_helper::parse_shfunc_body(b, 1))
                                 .map(|prog| {
                                     crate::ported::text::getpermtext(Box::new(prog), None, 0)
                                 })

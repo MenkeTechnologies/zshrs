@@ -17285,7 +17285,7 @@ fn array_index_lookup(name: &str, idx: &str, ssub: bool) -> Value {
     if let Some(rest) = idx.strip_prefix('(') {
         if let Some(close) = rest.find(')') {
             let grp = &rest[..close];
-            if !grp.is_empty() && grp.chars().all(|ch| ch == 'e' || ch == 'E') {
+            if !grp.is_empty() && grp.chars().all(|ch| ch == 'e') {
                 let key = &rest[close + 1..];
                 if let Some(hit) = direct_assoc_key_get(name, key) {
                     return if is_alias_view(name) { assoc_key_value(hit) } else { hash_key_value(name, idx, hit) };
