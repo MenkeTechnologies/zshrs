@@ -1190,7 +1190,7 @@ pub fn getfunction(_ht: *mut HashTable, name: &str, dis: i32) -> Option<Param> {
                         let out = match key.and_then(|k| crate::deparse_cache::lookup(&k)) {
                             Some(hit) => hit,
                             None => {
-                                let out = match crate::ported::exec::parse_string(text, 0) {
+                                let out = match crate::vm_helper::parse_shfunc_body(text, 0) {
                                     Some(prog) => crate::ported::text::getpermtext(Box::new(prog), None, 1),
                                     None => text.to_string(),
                                 };
@@ -1403,7 +1403,7 @@ pub fn scanfunctions(
                         let o = match key.and_then(|k| crate::deparse_cache::lookup(&k)) {
                             Some(hit) => hit,
                             None => {
-                                let o = match crate::ported::exec::parse_string(text, 0) {
+                                let o = match crate::vm_helper::parse_shfunc_body(text, 0) {
                                     Some(prog) => crate::ported::text::getpermtext(Box::new(prog), None, 1),
                                     None => text.to_string(),
                                 };

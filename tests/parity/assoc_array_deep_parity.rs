@@ -798,3 +798,24 @@ mod typeset_argument_key_escapes {
         );
     }
 }
+
+/// c:Src/params.c:1419 / 1577-1615 — `(e)` on an associative array is a
+/// single-key exact lookup (`ht->getnode`), not a table scan.
+mod exact_e_flag_assoc_lookup {
+    use super::*;
+
+    #[test]
+    fn exact_e_flag_values_and_existence_match_zsh() {
+        assert_parity(
+            r#"typeset -A m=("a" "1" "e" "" "*" "star" "@" "at" "(E)a" "lit_Ea" " (e)a" "sp"); print -r -- "e_a=${m[(e)a]} E_a=${m[(E)a]} star=${m[(e)*]} at=${m[(e)@]} sp=${m[ (e)a]} pe=$+m[(e)e] pm=$+m[(e)missing] ka=${(k)m[(e)a]} km=${(k)m[(e)missing]} kva=${(kv)m[(e)a]}""#,
+        );
+        assert_parity(r#"typeset -A m=("(e)a" "lit"); print -r -- "$+m[(e)a]""#);
+    }
+
+    #[test]
+    fn exact_e_flag_on_magic_parameter_hashes() {
+        assert_parity(
+            r#"zmodload zsh/parameter; alias emp=""; print -r -- "alias=$+aliases[(e)emp] opt=${options[(e)nounset]} optp=$+options[(e)nounset] fn=$+functions[(e)no_such_fn]""#,
+        );
+    }
+}

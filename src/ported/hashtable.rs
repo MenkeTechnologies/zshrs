@@ -2710,7 +2710,7 @@ pub fn printshfuncnode(hn: &shfunc, printflags: i32) {
             // record.
             let deparse_body = |source: &str| -> String {
                 let _pin = crate::vm_helper::funcdef_lex_pin(&hn.node.nam, source);
-                match crate::ported::exec::parse_string(source.trim(), 1) {
+                match crate::vm_helper::parse_shfunc_body(source.trim(), 1) {
                     Some(p) => crate::ported::text::getpermtext(Box::new(p), None, 1), // c:954
                     None => canonicalize_body(source),
                 }

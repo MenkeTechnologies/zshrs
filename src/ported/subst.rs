@@ -10402,14 +10402,19 @@ pub fn paramsubst(
             // PM_SCALAR|PM_UNSET)` node (c:Src/params.c:1606-1610), so vunset
             // is 1 and c:Src/subst.c:3614-3616 replaces the key with "".
             // `(kv)` sets both flags, leaves scanflags 0, and yields the value.
+            let exact_key: Option<std::borrow::Cow<'_, str>> = if is_splat_txt!(sub) {
+                None
+            } else {
+                crate::vm_helper::exact_assoc_sub_key(sub).map(|k| {
+                    if sub.starts_with('(') {
+                        std::borrow::Cow::Owned(crate::lex::untokenize(k))
+                    } else {
+                        std::borrow::Cow::Borrowed(k)
+                    }
+                })
+            };
             let want_index = (hkeys & SCANPM_WANTKEYS) != 0 && (hvals & SCANPM_WANTVALS) == 0;
-            let partab_plain_key: Option<String> = if !sub.starts_with('(')
-                    && !is_splat_txt!(sub)
-                    // `(v)` (and `(kv)`) want the enumerated VALUE shape the
-                    // map machinery below produces; only a flagless key or a
-                    // `(k)`-only key takes the getnode fast path.
-                    && (hvals & SCANPM_WANTVALS) == 0
-            {
+            let partab_plain_key: Option<String> = if (hvals & SCANPM_WANTVALS) == 0 {
                 // c:Src/params.c:1090-1115 createparam — a `local NAME`
                 // replaces the special's paramtab node, so the getnode fast
                 // path must not fire while the plain node is the visible
@@ -10417,26 +10422,28 @@ pub fn paramsubst(
                 // module gate) before touching the getfn. The result is
                 // memoized so the `is_set` consumer below reuses this ONE
                 // dispatch instead of re-running a side-effecting getter.
-                partab_key_dispatch(&var_name, sub).map(|(val_, unset_)| {
-                    partab_key_probe = Some((sub.to_string(), val_.clone(), unset_));
-                    if want_index {
-                        // c:Src/subst.c:2924 / c:3615 — key when set, else "".
-                        if unset_ {
-                            String::new()
+                exact_key.as_deref().and_then(|key| {
+                    partab_key_dispatch(&var_name, key).map(|(val_, unset_)| {
+                        partab_key_probe = Some((sub.to_string(), val_.clone(), unset_));
+                        if want_index {
+                            // c:Src/subst.c:2924 / c:3615 — key when set, else "".
+                            if unset_ {
+                                String::new()
+                            } else {
+                                key.to_string()
+                            }
                         } else {
-                            sub.to_string()
+                            val_.unwrap_or_default()
                         }
-                    } else {
-                        val_.unwrap_or_default()
-                    }
+                    })
                 })
             } else {
                 None
             };
             if let Some(v) = partab_plain_key {
                 v
-            } else if !sub.trim_start().starts_with('(')
-                && !is_splat_txt!(sub)
+            } else if let Some(key) = exact_key
+                .as_deref()
                 // The gate must be "is this name in the HASHED STORE", not
                 // `assoc_contains` — that answers yes for the `zsh/parameter`
                 // magic assocs too (parameters/functions/aliases/options/…),
@@ -10447,15 +10454,16 @@ pub fn paramsubst(
                 // the getfn arm above by design and need the map machinery
                 // below). `assoc_key_hit` answers Some only for a real hashed
                 // param, so magic assocs fall through as they did before.
-                && crate::vm_helper::assoc_key_hit(&var_name, sub).is_some()
+                .filter(|key| crate::vm_helper::assoc_key_hit(&var_name, key).is_some())
             {
-                // Fast single-key assoc read. A plain `${assoc[key]}`
-                // (no subscript flags, not `@`/`*`) needs exactly one
-                // value — NOT the whole-map clone + hash-bucket reorder
-                // that assoc_get performs. Those O(n) rebuilds per
-                // lookup made compinit O(n²) across its 1836 growing-map
-                // compdef registrations and hung startup. Flagged /
-                // enumeration subscripts still fall to assoc_get below.
+                // Fast single-key assoc read. A plain `${assoc[key]}` or
+                // exact `${assoc[(e)key]}` (no search flags, not `@`/`*`)
+                // needs exactly one value — NOT the whole-map clone +
+                // hash-bucket reorder that assoc_get performs. Those O(n)
+                // rebuilds per lookup made compinit O(n²) across its 1836
+                // growing-map compdef registrations and hung startup.
+                // Flagged search / enumeration subscripts still fall to
+                // assoc_get below.
                 // c:Src/params.c:1492-1494 — `(k)` (WANTKEYS without
                 // WANTVALS) returns the KEY when present, else empty;
                 // otherwise the VALUE (c:1591 + subst.c:2922/2926).
@@ -10471,11 +10479,11 @@ pub fn paramsubst(
                 // gsu getfn when the table owns its element Params
                 // (`compstate`, complete.c:1360); `assoc_key_hit` dispatches
                 // that, and reads the hashed store otherwise.
-                let v = crate::vm_helper::assoc_key_hit(&resolved, sub).and_then(|(_, val)| val);
+                let v = crate::vm_helper::assoc_key_hit(&resolved, key).and_then(|(_, val)| val);
                 match v {
                     Some(val) => {
                         if want_key {
-                            sub.to_string()
+                            key.to_string()
                         } else {
                             val
                         }
@@ -11000,11 +11008,7 @@ pub fn paramsubst(
                     // match list as a plain array (SCANPM_ARRONLY, workers/54093).
                     assoc_scan_chain = Some(out.clone());
                     out.join(" ")
-                } else if let Some(key) = sub
-                    .trim_start()
-                    .strip_prefix("(e)")
-                    .or_else(|| sub.trim_start().strip_prefix("(E)"))
-                {
+                } else if let Some(key) = sub.strip_prefix("(e)") {
                     // c:Src/params.c:1419 — bare `(e)KEY` exact-key
                     // lookup on assoc (no pattern interpretation).
                     // Bug #407.
@@ -14090,6 +14094,17 @@ pub fn paramsubst(
                     .split(')')
                     .next()
                     .is_some_and(|flags| flags.contains('r') && !flags.contains('R'));
+            let exact_key: Option<std::borrow::Cow<'_, str>> = if is_at_or_star {
+                None
+            } else {
+                crate::vm_helper::exact_assoc_sub_key(sub).map(|k| {
+                    if sub.starts_with('(') {
+                        std::borrow::Cow::Owned(crate::lex::untokenize(k))
+                    } else {
+                        std::borrow::Cow::Borrowed(k)
+                    }
+                })
+            };
             used_subexp
                 || (is_flag_form && !raw_value.is_empty())
                 || is_assoc_search
@@ -14121,7 +14136,9 @@ pub fn paramsubst(
                 || (crate::ported::modules::parameter::PARTAB
                     .iter()
                     .all(|e_| e_.name != var_name.as_str())
-                    && crate::vm_helper::assoc_key_hit(&var_name, sub)
+                    && exact_key
+                        .as_deref()
+                        .and_then(|k_| crate::vm_helper::assoc_key_hit(&var_name, k_))
                         .map(|(contains, _)| contains)
                         .unwrap_or(false))
                 || arrays_get(&var_name)
@@ -14242,7 +14259,9 @@ pub fn paramsubst(
                     // unflagged node with a NULL string for an unknown
                     // function, so `${+functions_source[nosuch]}` is 1.
                     Some((ref k_, _, unset_)) if k_ == sub => !unset_,
-                    _ => partab_key_dispatch(&var_name, sub)
+                    _ => exact_key
+                        .as_deref()
+                        .and_then(|k_| partab_key_dispatch(&var_name, k_))
                         .is_some_and(|(_, unset_)| !unset_),
                 }
         } else {
