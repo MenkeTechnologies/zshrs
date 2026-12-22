@@ -5928,7 +5928,7 @@ impl ZshCompiler {
             }
         }
         if let Some((base, key)) = split_subscript(&untoked_name) {
-            // c:Src/params.c:1449-1450,1708-1709 — a leading `(e)`/`(E)` flag
+            // c:Src/params.c:1449-1450,1708-1709 — a leading `(e)` flag
             // group (quote_arg) on an assignment subscript makes the key
             // LITERAL: getindex consumes the group and runs `untokenize(s)`,
             // so `aa[(e)*]=v` stores key "*", not "(e)*". Search-and-assign
@@ -5936,7 +5936,7 @@ impl ZshCompiler {
             let key_norm: Option<String> = key.strip_prefix('(').and_then(|r| {
                 r.find(')').and_then(|c| {
                     let grp = &r[..c];
-                    if !grp.is_empty() && grp.chars().all(|ch| ch == 'e' || ch == 'E') {
+                    if !grp.is_empty() && grp.chars().all(|ch| ch == 'e') {
                         Some(crate::lex::untokenize(&r[c + 1..]))
                     } else {
                         None

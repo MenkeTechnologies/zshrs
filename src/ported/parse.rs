@@ -5412,7 +5412,7 @@ pub fn cur_add_func(
                     // it under the same lexer pins `functions` uses so an
                     // alias is not expanded a second time.
                     let _pin = crate::vm_helper::funcdef_lex_pin(&fname, b);
-                    crate::ported::exec::parse_string(b, 1)
+                    crate::vm_helper::parse_shfunc_body(b, 1)
                 } {
                     Some(p) => p,
                     None => {
