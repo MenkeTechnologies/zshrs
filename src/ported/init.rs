@@ -2599,6 +2599,10 @@ pub fn r#loop(toplevel: i32, justonce: i32) -> i32 {
             if toplevel != 0 {
                 // c:180-215 — the preexec hook, shared with the script-file
                 // event loop (vm_helper::run_events_per_command).
+                // The line as the terminal title first (RUST-ONLY,
+                // src/extensions/term_title.rs): a preexec hook that sets
+                // its own title is the last writer.
+                crate::term_title::before_command(event_src.as_deref());
                 crate::vm_helper::run_preexec_hook(event_src.as_deref());
             }
             if toplevel != 0                                                 // c:216

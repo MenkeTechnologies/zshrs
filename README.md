@@ -901,7 +901,7 @@ the engines back inside a drop-in, `=0` turns them off natively. The OSC 133
 shell-integration markers follow the shell zshrs stands in for instead (see
 below), and `ZSHRS_NATIVE_ZLE_FX` does not change them.
 
-#### Terminal shell integration (OSC 133 / OSC 7)
+#### Terminal shell integration (OSC 133 / OSC 7 / OSC 2)
 
 zshrs marks the prompt, the command line and each command's output itself, so
 terminals and multiplexers that read FinalTerm marks (zellij, kitty) can jump
@@ -919,7 +919,8 @@ status, as fish sends it.
 | before the command runs | `\e]133;C\e\\` | `\e]133;C;cmdline_url=<URL-escaped line>\e\\` |
 | after the command (also for a line that exits the shell, under `--fish`) | `\e]133;D;<status>\e\\` | `\e]133;D;<status>\e\\` |
 | at startup and on each directory change | `\e]7;file://<host><pwd>\e\\` | — |
-| before each prompt, and after `C` with the line | — | title: `\e]0;<fish_title>\e\\` (and `\e]1;<fish_tab_title>\e\\` when defined), then `\e[m`, then `\r` after `C` |
+| before each prompt | title: `\e]2;<directory>\e\\` | title: see the next row |
+| before each prompt, and after `C` with the line | before a command: title `\e]2;<command line>\e\\` | title: `\e]0;<fish_title>\e\\` (and `\e]1;<fish_tab_title>\e\\` when defined), then `\e[m`, then `\r` after `C` |
 
 Under `--fish` the line in `cmdline_url=` and the title is the text as typed,
 not its zsh translation. As in fish, the title comes from `fish_title` (loaded
@@ -950,10 +951,17 @@ line is accepted is read before the command runs. In place of zsh's
 whose output did not end in a newline, a dim `⏎` marks it and the prompt
 starts on the next line.
 
+The native title is zshrs's own (zsh writes none). At a prompt it is the
+directory as `%~` shows it, cut to `…/` and the last three components when it
+has more; while a command runs it is the command line, control characters
+replaced by spaces, at most 256 characters. It is written before `precmd` and
+`preexec` run, so a hook or theme that sets its own title still decides it.
+
 Every other drop-in, `--zsh` included, writes none of them, because zsh 5.9,
 bash, ksh, dash and tcsh do not. Natively, `.term.extensions` switches them off
 as in zsh: `.term.extensions=(-integration)` for all of them, or one at a time
-with `-integration-prompt`, `-integration-output` or `-integration-pwd`. The
+with `-integration-prompt`, `-integration-output`, `-integration-pwd` or
+`-integration-title`. The
 first OSC 7 is written before `.zshrc` runs, so a `-integration` set there
 stops every later mark but not that one; zsh behaves the same.
 

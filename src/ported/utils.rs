@@ -2122,6 +2122,11 @@ pub fn preprompt() {
         return;
     }
 
+    // !!! WARNING: RUST-ONLY — NO C COUNTERPART !!!
+    // The directory as the terminal title, ahead of precmd so that a hook
+    // setting its own title is the last writer (src/extensions/term_title.rs).
+    crate::term_title::at_prompt();
+
     // c:1576-1580 — `callhookfunc("precmd", NULL, 1, NULL);` + errflag bail.
     callhookfunc("precmd", None, 1, std::ptr::null_mut());
     if (errflag.load(Ordering::Relaxed) & ERRFLAG_ERROR) != 0 {

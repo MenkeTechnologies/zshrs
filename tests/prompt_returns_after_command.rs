@@ -500,6 +500,64 @@ fn osc_133_marks_frame_the_prompt_and_each_command() {
     let _ = std::fs::remove_dir_all(&h);
 }
 
+/// The OSC 2 titles in `seen`, in order.
+fn titles(seen: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(seen)
+        .split("\x1b]2;")
+        .skip(1)
+        .filter_map(|t| t.split_once("\x1b\\").map(|(t, _)| t.to_string()))
+        .collect()
+}
+
+/// Issue 11: the terminal title (OSC 2, read by kitty, zellij and tmux) is the
+/// directory at a prompt and the command line while a command runs. A hook that
+/// writes its own title comes after it, and `-integration-title` turns it off.
+#[test]
+fn osc_2_titles_follow_the_directory_and_the_command() {
+    if !zshrs_bin().exists() {
+        eprintln!("skip: zshrs binary not built");
+        return;
+    }
+    let h = home("osc2", 0);
+    let _ = std::fs::remove_dir_all(&h);
+    std::fs::create_dir_all(h.join("one/two/three/four")).unwrap();
+    let h = h.canonicalize().unwrap(); // $PWD is physical; `~` needs $HOME to be
+    let mut s = Session::start(&h, false);
+    assert!(s.wait_for_first_prompt(Duration::from_secs(30)), "no prompt: {:?}", s.tail());
+    let mut prompts = 1; // editing starts (`B`) once per prompt
+    let mut run = |line: &str| {
+        prompts += 1;
+        s.master.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
+        let next = |b: &[u8]| String::from_utf8_lossy(b).matches("\x1b]133;B").count() >= prompts;
+        assert!(s.pump(Duration::from_secs(30), next), "no prompt after {line:?}: {:?}", s.tail());
+        titles(&s.seen)
+    };
+    let first = run("cd one\r");
+    assert_eq!(first, ["~", "cd one", "~/one"]);
+    // a quoted newline (^V^J) may not break the sequence
+    let seen = run("cd two/three; : 'a\x16\nb'\r");
+    assert_eq!(seen[3..], ["cd two/three; : 'a b'", "…/one/two/three"].map(String::from)[..], "{seen:?}");
+    let seen = run("cd four\r");
+    assert_eq!(seen[5..], ["cd four", "…/two/three/four"], "{seen:?}");
+    // the user's hook is the last writer
+    let seen = run("precmd() { print -n '\\e]2;mine\\e\\\\' }\r");
+    assert_eq!(seen[seen.len() - 2..], ["…/two/three/four", "mine"], "{seen:?}");
+    let seen = run("unfunction precmd; .term.extensions=(-integration-title)\r");
+    let count = seen.len();
+    assert_eq!(run("true\r").len(), count, "a title with -integration-title set");
+    drop(s);
+
+    // zsh and bash write no title of their own
+    for drop_in in ["--zsh", "--bash"] {
+        let mut s = Session::start_with(&h, false, &[drop_in]);
+        s.master.as_mut().unwrap().write_all(b"echo do''ne\r").unwrap();
+        assert!(s.pump(Duration::from_secs(30), |b| has(b, b"done")), "{drop_in}: {:?}", s.tail());
+        s.pump(Duration::from_millis(500), |_| false);
+        assert_eq!(titles(&s.seen), [""; 0], "{drop_in}");
+    }
+    let _ = std::fs::remove_dir_all(&h);
+}
+
 /// `--fish` writes fish 4.9.3's marks and titles (terminal.rs:197-226,
 /// reader.rs:868-884, 5060-5137, 6398-6407): `A;click_events=1` and `B`
 /// around the prompt; for a line, `C;cmdline_url=` with the line AS TYPED (the

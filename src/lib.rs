@@ -541,6 +541,9 @@ pub mod rust_ffi;
 /// don't block prompt rendering (writes into the shared param table).
 #[path = "extensions/async_precmd.rs"]
 pub mod async_precmd;
+/// `term_title` submodule — the OSC 2 terminal title of a native interactive shell.
+#[path = "extensions/term_title.rs"]
+pub mod term_title;
 /// `autopair` submodule — native bracket/quote auto-pairing
 /// (port of hlissner/zsh-autopair).
 #[path = "extensions/autopair.rs"]
