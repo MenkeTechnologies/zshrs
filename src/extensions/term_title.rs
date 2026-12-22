@@ -46,10 +46,12 @@ pub fn before_command(event_src: Option<&str>) {
 }
 
 /// Native mode with the line editor on a terminal — where the OSC 133 marks
-/// are written — unless `.term.extensions` holds `-integration[-title]`.
+/// are written — unless `.term.extensions` holds `-integration[-title]` or the
+/// terminal is `dumb`, which would show the title as text.
 fn enabled() -> bool {
     !crate::extensions::emulation_startup::emulating()
         && crate::ported::zsh_h::interact()
+        && crate::ported::params::getsparam("TERM").is_some_and(|t| !t.is_empty() && t != "dumb")
         && crate::ported::init::zle_load_state.load(Ordering::SeqCst) == 1
         && crate::ported::zle::termquery::extension_enabled("integration", "title", true)
 }

@@ -956,6 +956,7 @@ directory as `%~` shows it, cut to `…/` and the last three components when it
 has more; while a command runs it is the command line, control characters
 replaced by spaces, at most 256 characters. It is written before `precmd` and
 `preexec` run, so a hook or theme that sets its own title still decides it.
+None is written when `$TERM` is unset or `dumb`.
 
 Every other drop-in, `--zsh` included, writes none of them, because zsh 5.9,
 bash, ksh, dash and tcsh do not. Natively, `.term.extensions` switches them off
