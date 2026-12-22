@@ -2221,7 +2221,24 @@ fn find_script(kind: &str, file: &str) -> Option<(String, String)> {
 // and friends call it).
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    /// How many `complete -C` are running inside one another.
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn complete_dash_c(text: &str) -> Vec<Comp> {
+    // fish `perform_for_commandline`: a completion that completes itself ends here
+    if DEPTH.get() >= 24 {
+        eprintln!("error: completion reached maximum recursion depth, possible cycle?");
+        return Vec::new();
+    }
+    DEPTH.set(DEPTH.get() + 1);
+    let comps = complete_command_line(text);
+    DEPTH.set(DEPTH.get() - 1);
+    comps
+}
+
+fn complete_command_line(text: &str) -> Vec<Comp> {
     let position = locate(text);
     let is_variable = matches!(position, Position::Variable { .. });
     // `typed`: what a match is ranked against; `lead`: what a match that keeps
@@ -2342,6 +2359,24 @@ fn fuzzy_rank(typed: &str, cand: &str) -> Option<u32> {
 /// sorts after `Z` and `/` before everything; case and leading zeros only
 /// break ties.
 fn wcsfilecmp(a: &str, b: &str) -> std::cmp::Ordering {
+    filecmp(a, b, |c| {
+        let c = match c {
+            '-' => '[',
+            '/' => '\0',
+            c => c,
+        };
+        c.to_uppercase().next().unwrap_or(c)
+    })
+}
+
+/// fish `wcsfilecmp_glob`, the order of wildcard matches and `path sort`: the same
+/// without the special places of `-` and `/`, in lower case.
+pub(super) fn wcsfilecmp_glob(a: &str, b: &str) -> std::cmp::Ordering {
+    filecmp(a, b, |c| c.to_lowercase().next().unwrap_or(c))
+}
+
+/// Compare with numbers by value and other characters by their `key`.
+fn filecmp(a: &str, b: &str, key: impl Fn(char) -> char) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -2390,14 +2425,6 @@ fn wcsfilecmp(a: &str, b: &str) -> std::cmp::Ordering {
             bi += 1;
             continue;
         }
-        let key = |c: char| -> char {
-            let c = match c {
-                '-' => '[',
-                '/' => '\0',
-                c => c,
-            };
-            c.to_uppercase().next().unwrap_or(c)
-        };
         match key(a[ai]).cmp(&key(b[bi])) {
             Ordering::Equal => {
                 ai += 1;

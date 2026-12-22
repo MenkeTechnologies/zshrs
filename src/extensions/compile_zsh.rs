@@ -2050,6 +2050,11 @@ impl ZshCompiler {
         if pipe.next.is_some() {
             return;
         }
+        // !!! RUST-ONLY !!! !!! FISH-MODE GATE !!! — in fish a block is no job of its own:
+        // `$pipestatus` stays what the last job in it left (`begin; false | true; end`). The
+        // argument count tells the builtin: 2 records the status alone.
+        let status_only = crate::extensions::emulation_startup::fish_mode()
+            && !matches!(pipe.cmd, ZshCommand::Simple(_) | ZshCommand::Subsh(_));
         // Hand the live `$?` over as the argument. C's `waitonejob`
         // reads the single `lastval` global; zshrs keeps the VM status
         // cell and `builtin::LASTVAL` separately and only the former is
@@ -2057,7 +2062,7 @@ impl ZshCompiler {
         // has to carry the authoritative one across.
         self.builder.emit(Op::GetStatus, 0);
         self.builder.emit(
-            Op::CallBuiltin(crate::vm_helper::BUILTIN_SUBLIST_FINISH, 1),
+            Op::CallBuiltin(crate::vm_helper::BUILTIN_SUBLIST_FINISH, 1 + u8::from(status_only)),
             0,
         );
         self.builder.emit(Op::Pop, 0);

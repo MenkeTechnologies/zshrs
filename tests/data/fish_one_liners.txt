@@ -1,0 +1,189 @@
+begin; echo out; echo err >&2; end 2>| cat -n
+begin; echo out; echo err >&2; end 2>| cat -n >/dev/null
+for $x in a; echo hi; end; echo $status
+for a-b in c; echo hi; end; echo $status
+for status in c; echo hi; end; echo $status
+set -g i g; for i in 1; end; set -ql i; echo $status $i
+set -g i g; for i in 1; end; for i in; end; echo $i
+function f; for i in 1 2; end; echo $i; end; f; echo "[$i]"
+set -l foo; "$foo"; echo $status
+set -l foo; $foo; echo $status
+$nope bar; echo $status
+echo a >&b; echo s$status
+echo a >&99999999999; echo s$status
+echo a >$nope; echo s$status
+echo a >nodir/x; echo s$status
+echo a >/etc/passwd/x; echo s$status
+begin; echo in; end <nofile; echo s$status
+if true; echo in; end <nofile; echo s$status
+not echo a >nodir/x; echo s$status
+echo %self | string match -rq '^\d+$'; echo $status
+echo %selfx %self/a a%self '%self' \%self
+and and echo x; echo $status
+if and true; echo yes; end; echo $status
+command and; echo $status
+set x command; $x echo hi; echo $status
+set x if; $x echo hi; echo $status
+function f; echo f; end; command -- echo a; builtin -- echo b; exec -- echo c
+{ :; }
+cat <(echo); echo $status
+echo x 1>&2x; echo $status
+echo a > (echo q r); echo $status
+builtin nosuch a; echo $status
+set x nosuch; command $x a; echo $status
+$(echo echo) hi
+$(false) hi; echo $status
+$(nosuch) hi; echo $status
+$(printf '') hi; echo $status
+set -l x a; echo $x[0]; echo $status
+set -l x a; echo b $x[foo] c; echo $status
+set -l x a; echo "b$x[0]"; echo $status
+echo (echo a)[0]; echo $status
+echo (echo a)[b]; echo $status
+echo a >?/etc/passwd; echo $status
+cat <?nofile; echo $status
+"echo" -n hi; echo
+exec nosuch; echo $status
+exec $nope; echo $status
+for i in 1 2; function i; end; echo $i; end; functions -q i; echo $status
+set -l l a b; echo x >$l; echo $status
+false | true; set f /dev/stdout; echo $pipestatus >$f
+echo a >&-; echo $status
+begin; nosuch; end 2>/dev/null; echo $status
+*.nomatch a; echo $status
+/etc a; echo $status
+exec cat <nosuchfile; echo "failed: $status"
+not exec cat <nosuchfile; echo "failed: $status"
+set x set y 3; $x; echo $y
+set x echo -n; $x hi; echo
+true | not false; echo $status; not true | true; echo $status
+for x in *nomatchzz; echo; end; echo $status
+for x in 1 2 3; test $x -eq 2 && set -l foo bar; echo v $foo; end
+set -g k g; begin; for k in l1; echo $k; for k in l2; end; echo $k; end; echo $k; end; echo $k
+PATH= cat; echo $status
+a=a b={$a}2 echo $a $b
+a=(echo 1 2 3) echo $a
+a=failing-glob-* count $a
+a=b true | echo "'$a'"
+a=b not echo $a
+set -l PATH; nosuch; echo $status
+echo x{{a,b}}y
+set -l foo; echo (count "$$foo")(count $$foo)(count "prefix$$foo")(count prefix$$foo)
+set -l foo ''; echo (count "$$foo")(count $$foo)(count "prefix$$foo")(count prefix$$foo)
+set -l foo bar; set -l bar; echo (count "$$foo")(count $$foo)(count "prefix$$foo")(count prefix$$foo)
+! false; echo $pipestatus : $status
+! false | false | false; echo $pipestatus : $status
+not true; echo $status $pipestatus
+if ! false; echo $pipestatus $status; end
+echo "$(echo index\nrange\nexpansion)[2]"
+echo "a$(echo index\nrange\nexpansion)[1 3]b"
+echo a 2>>&1
+echo a &>>/dev/null; echo $status
+echo a 1>>&2
+echo noclobber &>>?/etc/passwd; echo $status
+set -l foo 1; set -x -l -q foo; echo $status; set -u -l -q foo; echo $status
+set -g bar 1; set -x -g -q bar; echo $status; set -gx baz 1; set -qx baz; echo $status; set -qgu baz; echo $status
+set -l foo (seq 2 200); echo $foo[$foo[$foo[$foo[1 5]]]]
+set -l foo (seq 2 200); echo $foo[1 (echo $foo[2 3]) 4]; echo $foo[1(echo $foo[2 3])4]
+set -l foo (seq 2 200); echo $foo[1 $foo[2 3] 4]; echo $foo[1$foo[2 3]4]
+set -l l a b c d e f g h i j k l m n o p q r s t u v w x y z; set -l t 1 2; set -l o 3 4; echo $l[$t$o]
+set -l test (seq 10); echo $test[ (string join \n 1 2 3)..3 ]
+set -l empty; set -l test (seq 10); echo "x$test[ $empty..]"; echo $test[.."$empty"]; echo $test["$empty"..]; echo $test[ (true)..3]
+switch green; case *zz*; echo 2; case red green; echo pass; end
+switch a; case "a" b; echo pass; end
+set c echo basic; $c; builtin $c
+set c /usr/bin; $c && echo $PWD
+eval set -l prev foo; echo $prev
+eval "echo you can\\'t see this 1>&2" 2>/dev/null; echo a$status
+eval; echo $status
+false; eval; echo $status
+eval ''; echo $status
+eval "'"; echo $status
+return 1 2; echo $status
+return abc; echo $status
+exit abc
+begin; true; end; echo $pipestatus
+begin; false | true; end; echo $pipestatus $status
+false | begin; true; end; echo $pipestatus
+set -l x 1; begin; set -l x 2; end; echo $x
+function !; echo o $argv; end; ! -h
+echo a\x00b | cat -v
+echo $test[0]; echo $foo[ 00 ]; echo $status
+set -l a 1 2; for a in $a; echo $a; end; echo $a
+for i in 1 2 3; test $i = 2; and break; end; echo $i $status
+for i in a; set i b; end; echo $i
+while false; end; echo $status
+false; while false; end; echo $status
+while true; false; break; end; echo $status
+false; for i in 1; end; echo $status
+if false; end; echo $status
+switch a; case b; end; echo $status
+false; switch a; case b; end; echo $status
+function f; return; end; false; f; echo $status
+function f; false; return; end; f; echo $status
+function f; end; false; f; echo $status
+begin; set -l y 1; end; echo "[$y]"
+echo (count (echo))(count (printf ''))(count (printf 'a\n\n'))
+set -l s (false); echo $status
+set -g PWD x; echo $status
+set status 3; echo $status
+echo {a,b}{1,2} {a}b {,a} {a,}
+echo $status$status "$status"
+echo ~nosuchuser ~/x{a,b}
+echo \u00e9 \xc3\xa9 \101 \cA | od -c | head -3
+true; or echo a; and echo b
+false && echo a || echo b && echo c
+echo 'a\'b' "a\"b\$c" a\ b
+command -v ls; command -q nosuch; echo $status
+type -q ls; echo $status
+exec true | cat; echo here
+function f; eval set -l p 5; echo $p; end; set -g p 9; f; echo $p
+function f; eval 'set -l p 5; echo $p'; echo "[$p]"; end; f
+set -l n x y; set x 1 2; set y 3; echo $$n "$$n"
+function f; set -l a 1 2; set -l b a; echo $$b $$b[1][2]; end; f
+set -l b PATH; count $$b >/dev/null; echo $status
+exit 1 2; echo $status
+return -1; echo $status
+set -l e; return $e; echo $status
+alias e 'e --option=value'; functions e
+alias foo '"a b" c d e'; functions foo
+alias x=y=z; functions x | tail -3; alias
+alias ll 'ls -d'; ll /etc; alias
+set v 5; alias p "echo $v"; p 6
+alias a b c; echo $status
+alias a; echo $status
+a=1 echo $a[1]
+a=1 b=(echo $a 2) count $b $a
+echo ~nosuchuser/x
+echo a\x00b
+function '!'; echo mine; end; ! x
+set x a; echo $x[0]
+echo $x[ab]
+begin; if true; false | true; end; end; echo $pipestatus
+for i in 1; false | false; end; echo $pipestatus
+false | true; set -l a b; echo $pipestatus $status
+false | true; true; echo $pipestatus
+function g; false | true; end; g; echo $pipestatus
+builtin $nope; echo $status
+set n nosuch; builtin $n; echo $status
+echo (echo a)[0]
+echo "$(printf 'a\nb\nc')[2..3]"
+begin; set -l PATH; switch (doesnotexist); case '*'; echo M; end; end
+set foo 1; set -u -l -q foo; echo $status
+set foo 1; set -u -g -q foo; echo $status
+set -x foo 1; set -u -q foo; echo $status; set -x -q foo; echo $status
+set -l bar \t 'a  b' \e; set --show bar
+eval '""'; echo $status
+"" a; echo $status
+echo "$abc["; echo $status
+echo "$abc[1"; echo $status
+builtin -nq string; echo $status
+builtin -q string echo banana; echo $status
+builtin -q banana; echo $status
+builtin -n | head -3
+test 1 -gt a
+string match
+begin; echo a; end | cat; echo $status
+begin; false; end; and echo x; or echo y
+while true; break; end; echo $status
+function f; begin; end; return; end; false; f; echo $status

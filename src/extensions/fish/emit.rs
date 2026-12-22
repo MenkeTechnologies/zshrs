@@ -16,7 +16,7 @@
 //! export arrays; a list is joined with `:` for names ending in `PATH` and
 //! with a space otherwise, which is also what fish puts in the environment.
 
-use super::parse::{index_has_brace_space, index_is_invalid, Cmd, Conn, DPart, Job, Loc, Part, Pipe, Redir, Script, Stmt, VarRef, Word};
+use super::parse::{Cmd, Conn, DPart, Job, Loc, Part, Pipe, Redir, Script, Slice, Stmt, VarRef, Word};
 
 /// Lowercase fish variable names that collide with zsh special parameters. A fish
 /// `for path in $list` must not rewrite `$PATH`, so these live under a prefix.
@@ -34,6 +34,29 @@ const ZSH_SPECIAL_LOWER: &[&str] = &[
 const ZSH_ONLY_RESERVED: &[&str] = &[
     "repeat", "select", "until", "foreach", "coproc", "nocorrect", "always", "[[", "((", "{", "}",
 ];
+
+/// Variables fish computes and no `for` or `set` can write (`ELECTRIC_VARIABLES`,
+/// src/env/impl/var.rs).
+pub(super) const READ_ONLY: &[&str] = &[
+    "FISH_VERSION", "PWD", "SHLVL", "_", "fish_kill_signal", "fish_killring", "fish_pid", "history", "hostname",
+    "pipestatus", "status", "status_generation", "version",
+];
+
+/// The words that are part of fish's grammar and also builtins, which only print their
+/// help (`builtin_generic`, src/builtins/shared/misc.rs): what a bare `if` runs.
+const GRAMMAR_BUILTINS: &[&str] = &["!", "and", "begin", "case", "else", "end", "for", "function", "if", "not", "or", "switch", "time", "while"];
+
+/// Marks the target of `<?` and `>?`: what to do when it is missing, or already there.
+pub(crate) const REDIR_TRY: char = '\u{F708}';
+
+/// Why fish refuses the redirection `op` to `target`, if it does.
+pub(super) fn redir_refusal(op: &str, target: &str) -> Option<String> {
+    if target.is_empty() {
+        return Some("Invalid redirection target: ".to_string());
+    }
+    let fd = !op.ends_with('&') || target == "-" || target.parse::<i32>().is_ok_and(|n| n >= 0);
+    (!fd).then(|| format!("Requested redirection to '{target}', which is not a valid file descriptor"))
+}
 
 #[derive(Default)]
 pub struct Emitter {
@@ -77,8 +100,6 @@ pub struct Emitter {
     piped_in: bool,
     /// The names `function_auto_local` gave out: they may refer to the global itself.
     pub(super) auto_locals: std::collections::HashSet<String>,
-    /// The loop variables of the `for` bodies being emitted: local to the scope they are in.
-    pub(super) for_vars: Vec<String>,
     /// Emitting the body of a function that may run no command: a body that does run one
     /// clears the function's `__fish_nr` as it starts (see [`Emitter::function`]).
     track_ran: bool,
@@ -88,6 +109,17 @@ pub struct Emitter {
     /// The locals of the code that runs `eval`, which the evaluated text sees: fish name
     /// to zsh parameter (`ZSHRS_FISH_LOCALS`, from `__fish_lm`).
     pub(super) seeded: std::collections::HashMap<String, String>,
+    /// The source reads `$pipestatus`: blocks and `not` keep it as fish does.
+    pub(super) pipes: bool,
+    /// The text is an `eval`'s (its number): a `set -l` in it is for the code that runs
+    /// the `eval`, so the caller runs the text itself (see `Emitter::eval_cmd`).
+    pub(super) eval: Option<usize>,
+    /// That text declares such a local.
+    pub(super) eval_locals: bool,
+    /// How many of the open scopes are substitutions', which are no blocks.
+    subst_frames: usize,
+    /// An `eval` was emitted: a name that is no local here may be one it made.
+    after_eval: bool,
 }
 
 /// One lexical scope. fish scopes `set -l` to the enclosing block (`if`, `while`,
@@ -273,10 +305,10 @@ impl Emitter {
                 return None;
             }
         }
-        TOP_LOCALS
-            .with(|t| t.borrow().contains(name))
-            .then(|| format!("_fl_top_{name}"))
-            .or_else(|| self.seeded.get(name).cloned())
+        if self.eval.is_some() {
+            return self.seeded.get(name).cloned();
+        }
+        TOP_LOCALS.with(|t| t.borrow().contains(name)).then(|| format!("_fl_top_{name}"))
     }
 
     /// The zsh parameter of the fish global `name`.
@@ -403,6 +435,13 @@ impl Emitter {
 
     /// A local of the script's top level.
     fn declare_top_local(&mut self, name: &str) -> String {
+        if let Some(n) = self.eval {
+            self.eval_locals = true;
+            let m = format!("_fle{n}_{name}");
+            self.seeded.insert(name.to_string(), m.clone());
+            self.register(name, &m);
+            return m;
+        }
         let m = format!("_fl_top_{name}");
         if TOP_LOCALS.with(|t| t.borrow_mut().insert(name.to_string())) {
             self.register(name, &m);
@@ -453,7 +492,7 @@ impl Emitter {
     /// Is a `local` declaration legal here? Inside a function, or in a sourced file,
     /// which `source` wraps in an anonymous function so its locals die with it.
     pub(super) fn in_local_scope(&self) -> bool {
-        self.fn_depth > 0 || super::source_mode()
+        self.fn_depth > 0 || super::source_mode() || self.eval.is_some()
     }
 
     /// The zsh names of the locals declared since the enclosing function began.
@@ -553,7 +592,8 @@ impl Emitter {
         // (populate_job_from_job_node, src/parse_execution.rs, expands every process before
         // exec_job), and a `not` in front does not invert its 121
         if let Some(err) = j.cmds.iter().find_map(|(c, _)| match c {
-            Cmd::Simple { words, .. } => Self::index_error(words),
+            Cmd::Simple { words, redirs } => Self::index_error(words).or_else(|| Self::redir_error(redirs)),
+            Cmd::If { redirs, .. } | Cmd::While { redirs, .. } | Cmd::For { redirs, .. } | Cmd::Switch { redirs, .. } | Cmd::Begin { redirs, .. } => Self::redir_error(redirs),
             _ => None,
         }) {
             return err;
@@ -566,18 +606,17 @@ impl Emitter {
         }
         for (n, (cmd, pipe)) in j.cmds.iter().enumerate() {
             self.piped_in = n > 0;
-            out.push_str(&self.cmd(cmd));
-            if n + 1 < j.cmds.len() {
-                out.push_str(match pipe {
-                    Pipe::Out => " | ",
-                    Pipe::Both => " |& ",
-                    Pipe::Err => " 2>&1 >/dev/null | ",
-                });
-            }
+            let text = self.cmd(cmd);
+            out.push_str(&if n + 1 < j.cmds.len() { stage(&text, *pipe) } else { text });
+        }
+        // (where `N>|` sends what the pipe does not take: see `stage`)
+        let split = j.cmds[..j.cmds.len() - 1].iter().any(|(_, p)| matches!(p, Pipe::Fd(_)));
+        if split {
+            out = format!("{{ {{ {out}\n}} 9>&1; }}");
         }
         // fish runs a pipeline's functions in-process: when the first command is one that
         // sets a global, its output goes through a file so the global is not lost to a subshell
-        if let (Some((Cmd::Simple { words, redirs }, Pipe::Out)), true) = (j.cmds.first(), j.cmds.len() > 1 && !j.bg) {
+        if let (Some((Cmd::Simple { words, redirs }, Pipe::Out)), true) = (j.cmds.first(), j.cmds.len() > 1 && !j.bg && !split) {
             if let (Some(name), true) = (
                 // (a builtin or a plain utility is no function of the kind, and the extra
                 // `if` would cost `$pipestatus` its list)
@@ -590,14 +629,8 @@ impl Emitter {
                 let mut rest = String::new();
                 for (n, (cmd, pipe)) in j.cmds.iter().enumerate().skip(1) {
                     self.piped_in = true;
-                    rest.push_str(&self.cmd(cmd));
-                    if n + 1 < j.cmds.len() {
-                        rest.push_str(match pipe {
-                            Pipe::Out => " | ",
-                            Pipe::Both => " |& ",
-                            Pipe::Err => " 2>&1 >/dev/null | ",
-                        });
-                    }
+                    let text = self.cmd(cmd);
+                    rest.push_str(&if n + 1 < j.cmds.len() { stage(&text, *pipe) } else { text });
                 }
                 // (an `if` leaves one status, so the list is kept in `__fish_ipp` and replayed
                 // as a pipeline of `exit`s, which is what sets `$pipestatus`)
@@ -616,7 +649,20 @@ impl Emitter {
         // (a command that was not found keeps 127: its handler sets `__fish_xerr`, while
         // one that ran and returned 127, `command -q NAME`, is inverted like any other)
         if wrap_not {
-            out = format!("{{ {{ __fish_ss=$?; __fish_xerr=0; __fish_ret $__fish_ss; }}; {out}; __fish_nrc=$?; if (( __fish_nrc == 127 && __fish_xerr == 127 )); then __fish_ret 127; else (( __fish_nrc != 0 )); fi; }}");
+            // (`$pipestatus` keeps the statuses as they were)
+            let (keep, give) = if self.pipes {
+                (" __fish_np=(\"${pipestatus[@]}\")", "; __fish_ret_pipeline -s $? \"${__fish_np[@]}\"")
+            } else {
+                ("", "")
+            };
+            out = format!("{{ {{ __fish_ss=$?; __fish_xerr=0; __fish_ret $__fish_ss; }}; {out}; __fish_nrc=$?{keep}; if (( __fish_nrc == 127 && __fish_xerr == 127 )); then __fish_ret 127; else (( __fish_nrc != 0 )); fi; }}{give}");
+            if self.pipes {
+                out = format!("{{ {out}; }}");
+            }
+        } else if self.pipes && j.cmds.len() == 1 && !j.bg && matches!(j.cmds[0].0, Cmd::Begin { .. } | Cmd::If { .. } | Cmd::While { .. } | Cmd::For { .. } | Cmd::Switch { .. }) {
+            // a block leaves the `$pipestatus` of the last job in it, where zsh's becomes
+            // the block's own status
+            out = format!("{{ {{ {out}\n__fish_np=($? \"${{pipestatus[@]}}\") }}; __fish_ret_pipeline -s \"${{__fish_np[@]}}\"; }}");
         }
         if j.timed {
             // fish's `time` report, on stderr after the job
@@ -631,9 +677,14 @@ impl Emitter {
     fn cmd(&mut self, c: &Cmd) -> String {
         // (a compound command takes the pipe itself: the commands inside it do not)
         self.piped_in = std::mem::take(&mut self.piped_in) && matches!(c, Cmd::Simple { .. });
+        self.hoisted(c, |s| s.cmd_inner(c))
+    }
+
+    /// The text `emit` gives for `c`, after what its words needed run first.
+    fn hoisted(&mut self, c: &Cmd, emit: impl FnOnce(&mut Self) -> String) -> String {
         let outer = std::mem::take(&mut self.hoists);
         let outer_gate = std::mem::take(&mut self.gate_job);
-        let text = self.cmd_inner(c);
+        let text = emit(self);
         let mut mine = std::mem::replace(&mut self.hoists, outer);
         let gate = std::mem::replace(&mut self.gate_job, outer_gate);
         if mine.is_empty() {
@@ -642,12 +693,14 @@ impl Emitter {
         // `$pipestatus[…]`: every command run to build the words (the index helper too)
         // replaces zsh's `$pipestatus`, so it is saved, with `$?`, by one assignment
         // before any of them, and the command reads the copy
-        if mine.iter().any(|h| h.contains(" pipestatus \"")) {
-            for h in &mut mine {
-                *h = h.replace(" pipestatus \"", " __fish_pss \"").replace("${pipestatus[@]}", "${__fish_pss[@]}");
+        // (a substitution's prologue, `__fish_npa=(…)`, takes the live list itself)
+        let reads = |h: &String| !h.contains("__fish_npa=(") && h.contains("${pipestatus");
+        if mine.iter().any(reads) || text.contains("${pipestatus") || text.contains(")pipestatus}") {
+            for h in mine.iter_mut().filter(|h| reads(h)) {
+                *h = h.replace("${pipestatus", "${__fish_pss");
             }
             let text = self.cmd_hoisted(c, mine, gate, text.replace("${pipestatus", "${__fish_pss").replace(")pipestatus}", ")__fish_pss}"));
-            return format!("{{ __fish_pss=(\"${{pipestatus[@]}}\") __fish_pst=$?; __fish_ret $__fish_pst; {text}; }}");
+            return format!("{{ __fish_pss=(\"${{pipestatus[@]}}\") __fish_pst=$?; __fish_ret_pipeline -s $__fish_pst \"${{__fish_pss[@]}}\"; {text}; }}");
         }
         self.cmd_hoisted(c, mine, gate, text)
     }
@@ -657,7 +710,11 @@ impl Emitter {
         // a substitution that failed (see `capture`) has reported it: the command does not
         // run and its status is the substitution's
         let text = if gate {
-            format!("{{ __fish_hs=$?; if (( __fish_xe )); then __fish_error cmdsub $__fish_xe ${{=__fish_xa}} \"$__fish_xt\"; __fish_hs=$__fish_xe; __fish_xe=0; __fish_ret $__fish_hs; else __fish_ret $__fish_hs; {text}\nfi; }}")
+            // (one that names the command: the statement is what fails, with 123)
+            let names_command = matches!(c, Cmd::Simple { words, .. }
+                if words.iter().find(|w| w.loc.is_some()).is_some_and(|w| w.parts.iter().any(|p| matches!(p, Part::Cmd(..)))));
+            let status = if names_command { "123" } else { "$__fish_xe" };
+            format!("{{ __fish_hs=$?; if (( __fish_xe )); then __fish_error cmdsub $__fish_xe ${{=__fish_xa}} \"$__fish_xt\"; __fish_hs={status}; __fish_xe=0; __fish_ret $__fish_hs; else __fish_ret $__fish_hs; {text}\nfi; }}")
         } else {
             text
         };
@@ -672,6 +729,14 @@ impl Emitter {
         // (`set`, builtins/set.rs:1046)
         // building word lists must not change the `$status` the command reads
         let keeps_status = text.contains("$?") && !mine.iter().any(|h| h.contains("$(") || h.contains("${ "));
+        // (text that reads its own `$?` further in, a loop's or a check's, needs the real one)
+        // and so does a function (any name that is no builtin may be one)
+        let live = !mine.iter().any(|h| h.contains("$(") || h.contains("${ "));
+        let may_be_function = matches!(c, Cmd::Simple { words, .. }
+            if words.iter().find(|w| w.loc.is_some()).is_some_and(|w| w.bare().is_none_or(|n| !super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n))));
+        if live && may_be_function || keeps_status && text.strip_prefix("{ __fish_ss=$?;").unwrap_or(&text).contains("=$?") {
+            return format!("{{ __fish_ps=$?; {}; __fish_ret $__fish_ps; {text}; }}", mine.join("; "));
+        }
         if sets_variable && keeps_status {
             format!(
                 "{{ __fish_ps=$?; {}; __fish_cs=$?; {{ {}; }} || __fish_cs=$?; __fish_ret $__fish_cs; }}",
@@ -703,15 +768,12 @@ impl Emitter {
                     out.push_str(&self.body(e));
                 }
                 out.push_str("\nfi");
-                out.push_str(&self.redirs(redirs));
-                out
+                self.with_redirs(&out, redirs)
             }
-            Cmd::While { cond, body, redirs } => format!(
-                "while {}\ndo\n{}\ndone{}",
-                self.cond(cond),
-                self.body(body),
-                self.redirs(redirs)
-            ),
+            Cmd::While { cond, body, redirs } => {
+                let text = format!("while {}\ndo\n{}\ndone", self.cond(cond), self.body(body));
+                self.with_redirs(&text, redirs)
+            }
             Cmd::For {
                 var,
                 list,
@@ -721,39 +783,53 @@ impl Emitter {
                 if let Some(err) = Self::index_error(list) {
                     return err;
                 }
-                let v = var.text().map(|t| self.zn(&t)).unwrap_or_else(|| "_fish_v".into());
+                let at = var.loc.as_deref().cloned().unwrap_or_default();
+                let Some(name) = var.text() else {
+                    return Self::fail(121, &at, "Unable to expand variable name ''");
+                };
+                if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    let msg = format!("for: {name}: invalid variable name. See `help language#shell-variable-and-function-names`\n");
+                    return Self::fail(2, &at, &msg);
+                }
                 // a wildcard that matches nothing leaves the list without it, not an
                 // error (fish `for`); `null_glob_loop` covers the words in the list, and
                 // `null_glob` the ones put together ahead of it (`$dir*`, hoisted)
                 let lenient = std::mem::replace(&mut self.null_glob, true);
                 let items: Vec<String> = list.iter().map(|w| self.word_list(w)).collect();
                 self.null_glob = lenient;
-                // a loop variable is local to the function, even when a global of that name
-                // exists; a list that reads the variable itself must see the outer value first
-                let local_var = self.fn_depth > 0 && !v.starts_with("_fish") && !items.iter().any(|i| reads_var(i, &v));
-                let pre = if local_var { format!("local {v}=\n") } else { String::new() };
+                if READ_ONLY.contains(&name.as_str()) {
+                    return Self::fail(2, &at, &format!("for: {name}: cannot overwrite read-only variable"));
+                }
+                // the loop variable is local to the scope the loop is in and starts with
+                // the value it had (`run_for_statement`): `set -l NAME $NAME`, which no
+                // `--on-variable` handler hears of
+                let lit = |part| Word { parts: vec![part], ..Word::default() };
+                let own = Part::Var(VarRef::plain(&name));
+                let watched = self.watched_vars.take(&name);
+                let declare = self.set_cmd(&[lit(Part::Lit("-l".into())), lit(Part::Lit(name.clone())), lit(own)]);
+                let mut event = String::new();
+                if let Some(w) = watched {
+                    event = format!("__fish_st __fish_rc; (( ${{+__fish_events[var:{name}]}} )) && __fish_var_event {name} SET; __fish_ret $__fish_rc\n");
+                    self.watched_vars.insert(w);
+                }
+                let v = self.zn(&name);
                 // `$status` is what the last command run in the body left, and the status
                 // from before the loop when nothing ran: a list of no items, or a body of
                 // no commands (parse_execution.rs `run_for_statement` sets none itself).
                 // zsh's `for` would be 0 there, so an empty list skips the loop, and the
                 // list is tested before the body can run another loop over the same name.
-                // A list of literal words alone cannot be empty and needs no test (unless a
-                // `local` ahead of the loop would reset the status first).
-                // (the variable stays local to the scope after the loop)
-                self.for_vars.push(var.text().unwrap_or_default());
                 let body = self.body(body);
                 let body = if body == ":" { "__fish_ret $?".to_string() } else { body };
-                let literal = pre.is_empty() && !list.is_empty() && list.iter().all(|w| w.text().is_some());
-                let text = if literal {
-                    format!("for {v} in {}\ndo\n{body}\ndone{}", items.join(" "), self.redirs(redirs))
-                } else {
-                    format!(
-                        "{{ __fish_fs=$?; __fish_fl=({})\n{pre}if (( $#__fish_fl )); then __fish_ret $__fish_fs\nfor {v} in \"${{__fish_fl[@]}}\"\ndo\n{body}\ndone\nelse __fish_ret $__fish_fs; fi\n}}{}",
-                        // (the list reads the status from before the loop)
-                        items.join(" ").replace("$?", "$__fish_fs"),
-                        self.redirs(redirs)
-                    )
-                };
+                // (the list reads the status and the variables from before the loop; the
+                // loop runs over a scalar of its own, since zsh's `for` would make the
+                // variable, a list, a scalar)
+                self.hoist_id += 1;
+                let it = format!("__fc{}", self.hoist_id);
+                let text = format!(
+                    "{{ __fish_fs=$?; __fish_fl=({})\n__fish_ret $__fish_fs; {declare}\nif (( $#__fish_fl )); then __fish_ret $__fish_fs\nfor {it} in \"${{__fish_fl[@]}}\"\ndo\n{{ __fish_st __fish_fs; {v}=(\"${it}\"); __fish_ret $__fish_fs; }}\n{event}{body}\ndone\nelse __fish_ret $__fish_fs; fi\n}}",
+                    items.join(" ").replace("$?", "$__fish_fs")
+                );
+                let text = self.with_redirs(&text, redirs);
                 if has_glob(list) {
                     null_glob_loop(&text)
                 } else {
@@ -773,11 +849,11 @@ impl Emitter {
                 // empty, and more than one value is an error (status 2,
                 // parse_execution.rs `run_switch_statement`)
                 let list = self.word_list(subject);
-                let words = self.word_list(&literal_wildcards(subject));
                 let at = subject.loc.as_deref().cloned().unwrap_or_default();
                 let place = format!("{} {} {} {}", at.line, at.col, at.len, squote(&at.text));
                 let mut out = String::from("{ __fish_sws=$?; ");
                 if has_glob(std::slice::from_ref(subject)) {
+                    let words = self.word_list(&literal_wildcards(subject));
                     out.push_str(&format!(
                         "() {{ setopt localoptions nullglob; __fish_swv=({list}) }} \"$@\"\n\
                          if (( ! ${{#__fish_swv}} )) && () {{ set -- {words}; (( $# )) }} \"$@\"; then \
@@ -787,9 +863,25 @@ impl Emitter {
                     out.push_str(&format!("__fish_swv=({list})\n"));
                 }
                 out.push_str(&format!(
-                    "if (( ${{#__fish_swv}} > 1 )); then __fish_error switch ${{#__fish_swv}} {place}; __fish_ret 2; else __fish_ret $__fish_sws\n\
-                     case ${{__fish_swv[1]-}} in\n"
+                    "if (( ${{#__fish_swv}} > 1 )); then __fish_error switch ${{#__fish_swv}} {place}; __fish_ret 2; else __fish_ret $__fish_sws\n"
                 ));
+                // patterns that expand (a variable, a substitution, an unquoted `*`, which
+                // matches files first) are a command's arguments, one test per `case`
+                if cases.iter().any(|(pats, _)| pats.iter().any(|p| p.text().is_none())) {
+                    let word = |part| Word { parts: vec![part], ..Word::default() };
+                    for (n, (pats, body)) in cases.iter().enumerate() {
+                        let mut words = vec![word(Part::Lit("__fish_case".into())), word(Part::Raw("\"${__fish_swv[1]-}\"".into()))];
+                        words.extend(pats.iter().cloned());
+                        let test = self.cmd(&Cmd::Simple { words, redirs: Vec::new() });
+                        out.push_str(&format!("{} {test}\nthen\n__fish_ret $__fish_sws\n", if n == 0 { "if" } else { "elif" }));
+                        let text = self.body(body);
+                        out.push_str(if text == ":" { "__fish_ret $?" } else { &text });
+                        out.push('\n');
+                    }
+                    out.push_str("else __fish_ret $__fish_sws\nfi\nfi; }");
+                    return self.with_redirs(&out, redirs);
+                }
+                out.push_str("case ${__fish_swv[1]-} in\n");
                 // with no case matched, or an empty one, `$status` stays as it was
                 // (parse_execution.rs `run_switch_statement` runs no job then)
                 for (pats, body) in cases {
@@ -798,12 +890,10 @@ impl Emitter {
                     let body = if body == ":" { "__fish_ret $?".to_string() } else { body };
                     out.push_str(&format!("({})\n{body}\n;;\n", pats.join("|")));
                 }
-                out.push_str("(*) __fish_ret $? ;;\nesac");
-                out.push_str(&self.redirs(redirs));
-                out.push_str("\nfi; }");
-                out
+                out.push_str("(*) __fish_ret $? ;;\nesac\nfi; }");
+                self.with_redirs(&out, redirs)
             }
-            Cmd::Function { header, body, src, lines, line } => self.function(header, body, src, lines, *line),
+            Cmd::Function { header, body, src, body_src, lines, line } => self.function(header, body, src, body_src, lines, *line),
             Cmd::WithEnv { assigns, inner } => {
                 // the assignments live for the duration of the compound command
                 let vars: Vec<String> = assigns.iter().filter_map(|w| self.assignment(w)).collect();
@@ -819,7 +909,7 @@ impl Emitter {
                 // runs no job)
                 let body = self.body(body);
                 let body = if body == ":" { "__fish_ret $?".to_string() } else { body };
-                format!("{{\n{body}\n}}{}", self.redirs(redirs))
+                self.with_redirs(&format!("{{\n{body}\n}}"), redirs)
             }
         }
     }
@@ -870,7 +960,7 @@ impl Emitter {
         }
     }
 
-    fn function(&mut self, header: &[Word], body: &Script, src: &str, lines: &str, line: usize) -> String {
+    fn function(&mut self, header: &[Word], body: &Script, src: &str, body_src: &str, lines: &str, line: usize) -> String {
         let mut name = None;
         let mut argnames: Vec<String> = Vec::new();
         let mut events: Vec<String> = Vec::new();
@@ -945,7 +1035,7 @@ impl Emitter {
             })
             .collect();
         self.fn_depth += 1;
-        let saved_for_vars = std::mem::take(&mut self.for_vars);
+        let outer_eval = std::mem::take(&mut self.after_eval);
         // the body is the function's own scope: its locals are `local`, under names no
         // function it calls can see
         // (`--no-scope-shadowing` keeps the locals of where it is defined in view)
@@ -1018,21 +1108,12 @@ impl Emitter {
             inner.push_str(if text.trim().is_empty() { ":" } else { &text });
         }
         self.fn_depth -= 1;
-        self.for_vars = saved_for_vars;
+        self.after_eval = outer_eval;
         let mut out = format!("function {} {{\n{inner}\n}}", quote_lit(&name));
         // what `functions NAME`, `type` and `funcsave` show: the definition as written, with
         // the header line in fish's canonical spelling
         let head = canonical_header(&header.iter().map(|w| w.text().unwrap_or_default()).collect::<Vec<_>>());
-        let shown = match src.split_once('\n') {
-            Some((_, rest)) if rest.trim() == "end" => format!("{head}\n\nend"),
-            Some((_, rest)) => format!("{head}\n{rest}"),
-            // one line, `function f; body; end`: fish shows the text between the header's
-            // `;` and `end` as the body
-            None => match src.split_once(';').and_then(|(_, r)| r.strip_suffix("end")) {
-                Some(body) => format!("{head}\n{body}\nend"),
-                None => src.to_string(),
-            },
-        };
+        let shown = format!("{head}\n{body_src}{}end", if body_src.ends_with('\n') { "" } else { "\n" });
         if sets_global(src) {
             out.push_str(&format!("\n__fish_gset[{}]=1", quote_lit(&name)));
         }
@@ -1070,35 +1151,48 @@ impl Emitter {
 
     // ---- simple commands --------------------------------------------------------
 
-    /// The expansion error fish's `expand_variables` (src/expand.rs) reports for an index
-    /// in the words, which keeps the command from running (status 121): a literal 0
-    /// (`$x[0]`, `$x[-0]`, `$x[1..0]`), or an unquoted space in an index inside a live
-    /// brace group (`{$x[1 2],z}`), which reaches `parse_slice` as a BRACE_SPACE.
+    /// The error the words' own text already decides (see `Word::error`), which keeps the
+    /// command from running (status 121).
     fn index_error(words: &[Word]) -> Option<String> {
-        let zero = |ix: &Option<Vec<String>>| {
-            ix.as_ref().is_some_and(|toks| {
-                toks.iter().any(|t| t.split("..").any(|e| matches!(e, "0" | "-0")))
-            })
-        };
-        let parts = || words.iter().flat_map(|w| w.parts.iter());
-        let msg = if parts().any(|p| match p {
-            Part::Var(v) => zero(&v.index),
-            Part::Double(ds) => ds.iter().any(|d| matches!(d, DPart::Var(v) if zero(&v.index))),
-            Part::Cmd(_, ix, _) => zero(ix),
-            _ => false,
-        }) {
-            "array indices start at 1, not 0."
-        } else if parts().any(|p| match p {
-            Part::Var(v) => index_has_brace_space(v) || index_is_invalid(v),
-            // a substituted command's index takes numbers and `..` only
-            Part::Cmd(_, Some(toks), _) => toks.iter().any(|t| !t.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '.')),
-            _ => false,
-        }) {
-            "Invalid index value"
-        } else {
-            return None;
-        };
-        Some(format!("{{ print -u2 -r -- 'fish: {msg}'; __fish_ret 121; }}"))
+        let (msg, at) = words.iter().find_map(|w| w.error.as_deref())?;
+        Some(Self::fail(121, at, msg))
+    }
+
+    /// Text that reports `msg` at `at` and leaves `status`, the way fish refuses to run a
+    /// command whose expansion failed.
+    pub(super) fn fail(status: i32, at: &Loc, msg: &str) -> String {
+        format!("{{ __fish_error at {}; __fish_xerr={status}; __fish_ret {status}; }}", Self::place(at, msg))
+    }
+
+    /// The operands of `__fish_error at`.
+    fn place(at: &Loc, msg: &str) -> String {
+        format!("{} {} {} {} {}", at.line, at.col, at.len, squote(&at.text), squote(msg))
+    }
+
+    /// A redirection fish refuses before anything runs (`determine_redirections`,
+    /// src/parse_execution.rs): its target is empty, or no descriptor where one is needed.
+    fn redir_error(rs: &[Redir]) -> Option<String> {
+        rs.iter().find_map(|r| {
+            let target = r.target.text()?;
+            let msg = redir_refusal(&r.op, &target)?;
+            Some(Self::fail(2, &r.loc, &msg))
+        })
+    }
+
+    /// `text`, a command with the redirections `rs`, run only when the targets that
+    /// expand at run time turn out usable. Each becomes one word first, in a parameter
+    /// the redirection reads.
+    fn with_redirs(&mut self, text: &str, rs: &[Redir]) -> String {
+        let mut checks = Vec::new();
+        let redirs = self.redirs(rs, &mut checks);
+        // stderr alone into the pipe: standard output goes where the job's goes
+        if checks.is_empty() {
+            return format!("{text}{redirs}");
+        }
+        format!(
+            "{{ __fish_gs=$?; if {}; then __fish_ret $__fish_gs; {text}{redirs}\nelse __fish_xerr=2; __fish_ret 2; fi; }}",
+            checks.join(" && ")
+        )
     }
 
     /// Run `text`, the command, as fish runs a command with wildcards: when one of
@@ -1133,25 +1227,6 @@ impl Emitter {
     }
 
     fn simple(&mut self, words: &[Word], redirs: &[Redir]) -> String {
-        // `builtin NAME …` is fish's builtin NAME, which is this translation's NAME (the
-        // translated `set`/`read`, the preamble's `type`/`functions`/`echo`, a native
-        // command), not zsh's builtin of that name; `history` is the builtin under the
-        // function fish wraps it in
-        if words.first().and_then(Word::bare) == Some("builtin") {
-            if let Some(n) = words.get(1).and_then(Word::bare) {
-                const KEYWORDS: &[&str] = &[
-                    "!", "and", "begin", "builtin", "case", "command", "else", "end", "for", "function", "if", "not", "or",
-                    "switch", "time", "while",
-                ];
-                if !KEYWORDS.contains(&n) && super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n) {
-                    let mut rest = words[1..].to_vec();
-                    if n == "history" {
-                        rest[0].parts = vec![Part::Lit("__fish_builtin_history".to_string())];
-                    }
-                    return self.simple(&rest, redirs);
-                }
-            }
-        }
         let piped_in = std::mem::take(&mut self.piped_in);
         if let Some(err) = Self::index_error(words) {
             return err;
@@ -1164,7 +1239,7 @@ impl Emitter {
         if n > 0 && n < words.len() {
             let lit = |s: &str| Word {
                 parts: vec![Part::Lit(s.to_string())],
-                loc: None,
+                ..Word::default()
             };
             self.fn_depth += 1;
             self.scopes.push(Frame::default());
@@ -1173,12 +1248,21 @@ impl Emitter {
                 .filter_map(Self::assignment_parts)
                 .map(|(name, value)| {
                     // `NAME= cmd` is the empty string
-                    let value = if value.parts.is_empty() { Word { parts: vec![Part::Single(String::new())], loc: None } } else { value };
-                    self.set_cmd(&[lit("-lx"), lit(&name), value])
+                    let value = if value.parts.is_empty() { Word { parts: vec![Part::Single(String::new())], ..Word::default() } } else { value };
+                    let words = vec![lit("set"), lit("-lx"), lit(&name), value];
+                    // (`a=x b=$a`: each value sees the ones before it; no match is no value)
+                    let set = Cmd::Simple { words: words.clone(), redirs: Vec::new() };
+                    self.hoisted(&set, |s| {
+                        s.null_glob = true;
+                        let text = s.set_cmd(&words[1..]);
+                        s.null_glob = false;
+                        text
+                    })
                 })
                 .collect();
             self.piped_in = piped_in;
-            let text = self.simple(&words[n..], redirs);
+            let command = Cmd::Simple { words: words[n..].to_vec(), redirs: Vec::new() };
+            let text = self.hoisted(&command, |s| s.simple(&words[n..], redirs));
             self.scopes.pop();
             self.fn_depth -= 1;
             return format!("() {{\n{}\n{text}\n}} \"$@\"", sets.join("\n"));
@@ -1190,8 +1274,62 @@ impl Emitter {
             prefix.push(a);
             k += 1;
         }
-        let rest = &words[k..];
+        // a command name in quotes is that command
+        let mut spelled = words[k..].to_vec();
+        if let Some(w) = spelled.iter_mut().find(|w| w.loc.is_some()) {
+            if let Some(t) = w.text().filter(|t| !t.is_empty()) {
+                w.parts = vec![Part::Lit(t)];
+            }
+        }
+        // `command`, `builtin` or `exec` in front of the command
+        let decorated = spelled.len() > 1 && spelled[0].loc.is_none() && spelled[1].loc.is_some();
+        let decoration = if decorated { spelled[0].bare().unwrap_or("").to_string() } else { String::new() };
+        let command = usize::from(decorated);
+        let at = spelled.get(command).and_then(|w| w.loc.as_deref()).cloned().unwrap_or_default();
+        // `builtin NAME …` is fish's builtin NAME, which is this translation's NAME (the
+        // translated `set`/`read`, the preamble's `type`/`functions`/`echo`, a native
+        // command), not zsh's builtin of that name; `history` is the builtin under the
+        // function fish wraps it in
+        if decoration == "builtin" {
+            if let Some(n) = spelled[1].bare() {
+                if super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n) {
+                    // (fish wraps these two in functions)
+                    if matches!(n, "history" | "realpath") {
+                        spelled[1].parts = vec![Part::Lit(format!("__fish_builtin_{n}"))];
+                    }
+                    spelled.remove(0);
+                    self.piped_in = piped_in;
+                    let text = self.simple(&spelled, redirs);
+                    return if prefix.is_empty() { text } else { format!("{} {text}", prefix.join(" ")) };
+                }
+                // (it points at the whole command)
+                let end = spelled.iter().rev().find_map(|w| w.loc.as_deref()).map_or(0, |l| l.col + l.len);
+                return Self::fail(1, &Loc { len: end.saturating_sub(at.col), ..at }, &format!("Unknown builtin '{n}'"));
+            }
+        }
+        let rest = &spelled[..];
         let name = rest.first().and_then(|w| w.bare()).map(str::to_string);
+        // `""`: nothing to run
+        if rest.get(command).is_some_and(|w| w.loc.is_some() && w.text().is_some_and(|t| t.is_empty())) {
+            return Self::fail(123, &at, "The expanded command was empty.");
+        }
+        // a command named by a variable or a substitution: what it is, and whether there
+        // is one, is known when it has expanded
+        if rest.get(command).is_some_and(is_dynamic_command) {
+            // (the command word goes in an array: how many words it gave is what matters)
+            self.hoist_id += 1;
+            let words = format!("__fc{}", self.hoist_id);
+            let command_word = self.word_list(&rest[command]);
+            self.hoists.push(format!("{words}=({command_word})"));
+            let mut all = vec![format!("${{#{words}}} \"${{{words}[@]}}\"")];
+            all.extend(rest[command + 1..].iter().map(|w| self.word_list(w)));
+            let flag = if piped_in || redirs.iter().any(|r| r.op.starts_with('<')) { "1" } else { "''" };
+            let mut out = format!("__fish_run {} {flag} {} {}", quote_lit(&format!("-{decoration}")), Self::place(&at, "").trim_end_matches(" ''"), all.join(" "));
+            if !prefix.is_empty() {
+                out = format!("{} {out}", prefix.join(" "));
+            }
+            return self.with_redirs(&out, redirs);
+        }
         let lenient_glob = matches!(name.as_deref(), Some("set" | "count"));
         self.null_glob = lenient_glob;
         let mut out = match name.as_deref() {
@@ -1207,8 +1345,38 @@ impl Emitter {
             {
                 format!("print -r -- {}", self.cur_line)
             }
+            Some(n) if !decorated && (GRAMMAR_BUILTINS.contains(&n) || rest.len() == 1 && matches!(n, "command" | "builtin" | "exec")) => {
+                let (help, status) = match rest.get(1).and_then(Word::text).as_deref() {
+                    Some("-h" | "--help") => (true, 0),
+                    None if rest.len() == 1 => (true, 2),
+                    _ => (n == "time", if n == "time" { 2 } else { 1 }),
+                };
+                let all: Vec<String> = rest.iter().map(|w| self.word_list(w)).collect();
+                match (n, rest.get(1)) {
+                    // (`!` is no reserved word: a function can have the name)
+                    ("!", _) => format!("if (( ${{+functions[!]}} )); then '!' {}; else {}__fish_ret {status}; fi", all[1..].join(" "), if help { "__fish_print_help !; " } else { "" }),
+                    ("time", Some(w)) if status == 2 => {
+                        let flag = w.text().unwrap_or_default();
+                        format!("{{ __fish_ret 0 ${{${{__fish_at::={} {} {}}}:+}}; __fish_error usage time {}; __fish_ret 2; }}", at.line, at.col, at.len, squote(&format!("{flag}: unknown option")))
+                    }
+                    _ => format!("{{ {}__fish_ret {status}; }}", if help { format!("__fish_print_help {n}; ") } else { String::new() }),
+                }
+            }
             Some("set") => self.set_cmd(&rest[1..]),
             Some("read") => self.read_cmd(&rest[1..]),
+            Some("eval") => self.eval_cmd(&rest[1..]),
+            // an argument that is no plain number is looked at when it is known
+            Some(t @ ("return" | "exit")) if !(rest.len() == 1 || rest.len() == 2 && rest[1].text().is_some_and(|a| a.parse::<u8>().is_ok())) => {
+                let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
+                let leave = if t == "exit" && !(super::source_mode() && self.fn_depth == 0) { "exit" } else { "return" };
+                format!(
+                    "{{ __fish_ret $? ${{${{__fish_at::={} {} {}}}:+}}; __fish_retarg {t} {}; }} && {{ if [[ $__fish_rv == help ]]; then __fish_print_help {t}; else {leave} $__fish_rv; fi; }}",
+                    at.line,
+                    at.col,
+                    at.len,
+                    all.join(" ")
+                )
+            }
             Some("alias") => self.alias_cmd(&rest[1..]),
             Some("abbr") => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
@@ -1216,13 +1384,13 @@ impl Emitter {
             }
             // inside a function or any block, `status is-block` is true
             Some("status") if rest.len() == 2 && matches!(rest[1].text().as_deref(), Some("is-block" | "-b")) => {
-                format!("__fish_ret {}", if self.fn_depth > 0 || self.block_level() > 0 { 0 } else { 1 })
+                format!("__fish_ret {}", if self.fn_depth > 0 || self.block_level() > self.subst_frames { 0 } else { 1 })
             }
             // fish's bare `test` is a usage error (status 2); zsh's is false (1)
             Some("test") if rest.len() == 1 => "__fish_ret 2".to_string(),
             Some(t @ ("test" | "[")) => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
-                format!("__fish_test{} {}", if t == "[" { " --bracket" } else { "" }, all.join(" "))
+                format!("__fish_test{} {} {}", if t == "[" { " --bracket" } else { "" }, place_marker(&at), all.join(" "))
             }
             // argparse sets the caller's `argv`, which a function cannot do: the parse
             // leaves the operands in `__fish_argv` and the caller's own `set --` takes them
@@ -1234,7 +1402,8 @@ impl Emitter {
             Some("argparse") => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
                 format!(
-                    "{{ __fish_argparse {}; __fish_cs=$?; (( __fish_cs )) || {{ set -- \"${{__fish_argv[@]}}\"; argv_opts=(\"${{__fish_argv_opts[@]}}\"); }}; {}__fish_ret $__fish_cs; }}",
+                    "{{ __fish_argparse {} {}; __fish_cs=$?; (( __fish_cs )) || {{ set -- \"${{__fish_argv[@]}}\"; argv_opts=(\"${{__fish_argv_opts[@]}}\"); }}; {}__fish_ret $__fish_cs; }}",
+                    place_marker(&at),
                     all.join(" "),
                     if self.fn_depth > 0 { "for __fn in \"${__fish_argflags[@]}\"; do __fv=(\"${(@P)__fn}\"); unset $__fn; builtin eval \"local -a $__fn=(\\\"\\${__fv[@]}\\\")\"; done; " } else { "" }
                 )
@@ -1258,16 +1427,9 @@ impl Emitter {
                 {
                     all[0] = "__fish_command_query".into();
                 }
-                // `builtin -n` lists fish's builtins, `builtin -q NAME` asks about one
-                if name.as_deref() == Some("builtin") {
-                    match rest.get(1).and_then(|w| w.bare()) {
-                        Some("-n" | "--names") => all = vec!["__fish_builtin_names".to_string()],
-                        Some("-q" | "--query") => {
-                            let tail: Vec<String> = all.iter().skip(2).cloned().collect();
-                            all = std::iter::once("__fish_builtin_q".to_string()).chain(tail).collect();
-                        }
-                        _ => {}
-                    }
+                // `builtin -n` lists fish's builtins, `builtin -q NAME…` asks about them
+                if name.as_deref() == Some("builtin") && rest.get(1).is_some_and(|w| w.text().is_some_and(|t| t.starts_with('-'))) {
+                    all[0] = "__fish_builtin_query".into();
                 }
                 // fish's printf converts numbers its own way; the native one follows it
                 if name.as_deref() == Some("printf") {
@@ -1283,14 +1445,25 @@ impl Emitter {
                 // (only for a name that can be a function or an unknown command: a builtin
                 // is neither, and zsh's `continue` and the like take no such word; `source`
                 // is the preamble's function, whose block records where it was called)
-                let builtin = name.as_deref().is_some_and(|n| !matches!(n, "source" | "set_color") && {
+                let builtin = name.as_deref().is_some_and(|n| !matches!(n, "source" | "set_color" | "string" | "math" | "path" | "random" | "count" | "contains" | "functions" | "status") && {
                     super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n)
                         || crate::ported::builtin::BUILTINS.iter().any(|b| b.node.nam == n)
                 });
-                if let (Some(at), false) = (rest.first().and_then(|w| w.loc.as_deref()), builtin) {
-                    all.insert(1, format!("${{${{__fish_at::={} {} {}}}:+}}", at.line, at.col, at.len));
+                if (!builtin || decorated) && at.line > 0 {
+                    all.insert((command + 1).min(all.len()), place_marker(&at));
                 }
-                all.join(" ")
+                let text = all.join(" ");
+                match rest.get(command).and_then(Word::bare) {
+                    // (a name starting with `-` would be an option of zsh's `command`)
+                    Some(n) if decoration == "command" && n.starts_with('-') => text.replacen("command ", "command -- ", 1),
+                    // zsh leaves the shell when `exec` finds no command
+                    Some(n) if decoration == "exec" && !n.contains('/') => format!(
+                        "{{ __fish_st __fish_es; if whence -- {q} >/dev/null; then __fish_ret $__fish_es; {text}; else __fish_ret $__fish_es; {}; fi; }}",
+                        &text["exec ".len()..],
+                        q = quote_lit(n)
+                    ),
+                    _ => text,
+                }
             }
         };
         self.null_glob = false;
@@ -1315,11 +1488,11 @@ impl Emitter {
         if !prefix.is_empty() {
             out = format!("{} {out}", prefix.join(" "));
         }
-        out.push_str(&self.redirs(redirs));
+        out = self.with_redirs(&out, redirs);
         // A wildcard with no match is an error in both shells, but zsh ends the whole
         // script on it and fish only skips the command. `eval` confines the abort.
-        if !lenient_glob && has_glob(&rest[1.min(rest.len())..]) {
-            let globs: Vec<&Word> = rest[1..].iter().filter(|w| has_glob(std::slice::from_ref(*w))).collect();
+        if !lenient_glob && has_glob(rest) {
+            let globs: Vec<&Word> = rest.iter().filter(|w| has_glob(std::slice::from_ref(*w))).collect();
             out = self.guard_globs(&out, &globs);
         }
         out
@@ -1386,7 +1559,7 @@ impl Emitter {
         }
         let mut tail = Word {
             parts: w.parts[1..].to_vec(),
-            loc: None,
+            ..Word::default()
         };
         if !value.is_empty() {
             tail.parts.insert(0, Part::Lit(value.to_string()));
@@ -1406,25 +1579,31 @@ impl Emitter {
         Some(format!("{}={v}", zname(name)))
     }
 
-    pub(super) fn redirs(&mut self, rs: &[Redir]) -> String {
+    /// The redirections as zsh text. A target only known at run time is put in a parameter
+    /// ahead of the command, and `checks` gets the test that it is usable.
+    fn redirs(&mut self, rs: &[Redir], checks: &mut Vec<String>) -> String {
         let mut out = String::new();
         for r in rs {
+            let glob = has_glob(std::slice::from_ref(&r.target));
+            let target = if r.target.text().is_some() || glob || r.target.parts.iter().all(|p| matches!(p, Part::Lit(_) | Part::Raw(_) | Part::Single(_))) {
+                self.word_scalar(&r.target)
+            } else {
+                let list = self.word_list(&r.target);
+                self.hoist_id += 1;
+                let v = format!("__fr{}", self.hoist_id);
+                self.hoists.push(format!("{v}=({list})"));
+                checks.push(format!("__fish_error redir {} {} \"${{{v}[@]}}\"", squote(&r.op), Self::place(&r.loc, "")));
+                format!("\"${{{v}[1]}}\"")
+            };
             out.push(' ');
             if let Some(fd) = r.fd {
                 out.push_str(&fd.to_string());
             }
-            let target = self.word_scalar(&r.target);
             match r.op.as_str() {
-                ">?" => out.push_str(&format!(">{target}")),
-                ">&" | "<&" => {
-                    out.push_str(&r.op);
-                    out.push_str(&target);
-                }
-                op => {
-                    out.push_str(op);
-                    out.push(' ');
-                    out.push_str(&target);
-                }
+                op if op.ends_with('?') => out.push_str(&format!("{} {REDIR_TRY}{target}", &op[..op.len() - 1])),
+                ">>&" => out.push_str(&format!(">&{target}")),
+                op @ (">&" | "<&") => out.push_str(&format!("{op}{target}")),
+                op => out.push_str(&format!("{op} {target}")),
             }
         }
         out
@@ -1455,7 +1634,7 @@ impl Emitter {
             // slowest (`{+,-}{a,b}` is `+a -a +b -b`), zsh the first.
             parts if has_brace => expand_braces(parts)
                 .into_iter()
-                .map(|parts| self.word_list_inner(&Word { parts, loc: None }))
+                .map(|parts| self.word_list_inner(&Word { parts, ..Word::default() }))
                 .collect::<Vec<_>>()
                 .join(" "),
             parts => parts.iter().map(|p| self.part(p, false)).collect(),
@@ -1516,15 +1695,17 @@ impl Emitter {
         format!("\"${{{v}[@]}}\"")
     }
 
-    /// `$name[idx…]`: the selected elements of the zsh array `z`, put by `__fish_index`
-    /// into a hoisted array whose name is returned.
-    fn index_array(&mut self, z: &str, idx: &[String]) -> String {
-        let toks = self.index_tokens(idx).join(" ");
+    /// The elements of the list `values` (zsh words) that `slice` selects, put by
+    /// `__fish_index` (fish/expand.rs) into a hoisted array whose name is returned. The
+    /// index expands like a word: `$x[$i]` selects once per element of `$i`.
+    fn index_array(&mut self, values: &str, slice: &Slice) -> String {
+        let specs = self.word_list(&slice.word);
+        // (one that is only known now can be wrong, which stops the command)
+        self.gate_job |= slice.word.text().is_none();
         self.hoist_id += 1;
         let v = format!("__fc{}", self.hoist_id);
-        // `argv` is the positional parameters, which the helper cannot reach by name
-        let src = if z == "argv" { format!("- \"{toks}\" \"$@\"") } else { format!("{z} \"{toks}\"") };
-        self.hoists.push(format!("__fish_index {v} {src}"));
+        let at = &slice.at;
+        self.hoists.push(format!("__fish_index {v} {} {} {} {specs} $'\\x1d' {values}", at.line, at.col, squote(&at.text)));
         v
     }
 
@@ -1566,6 +1747,12 @@ impl Emitter {
             match d {
                 DPart::Lit(s) => out.push_str(&dq_escape(s)),
                 DPart::Var(v) => out.push_str(&self.var_join(v)),
+                DPart::Cmd(s, sub) if sub.slice.is_some() => {
+                    // (the lines it selects stay lines)
+                    let list = self.cmd_list(s, Some(&[]), sub);
+                    let arr = list.trim_start_matches("\"${").trim_end_matches("[@]}\"").to_string();
+                    out.push_str(&format!("${{(pj:\\n:){arr}}}"));
+                }
                 DPart::Cmd(s, sub) => out.push_str(&format!("${{{}}}", self.capture_trimmed(s, &sub.src, Some(&sub.at)))),
             }
         }
@@ -1591,7 +1778,9 @@ impl Emitter {
         // (and its first command sees the `$pipestatus` of the command before it, kept
         // in `__fish_npa` by the prologue below, as a function's does)
         let entry = std::mem::replace(&mut self.entry_pending, true);
+        self.subst_frames += 1;
         let inner = self.body(s);
+        self.subst_frames -= 1;
         self.entry_pending = entry;
         self.status_as = status_as;
         self.hoist_id += 1;
@@ -1652,66 +1841,66 @@ impl Emitter {
             return format!("\"{out}\"");
         }
         let list = format!("${{{out}:+\"${{(@f)${{{out}%$'\\n'}}}}\"}}");
-        let Some(toks) = idx else { return list };
+        if idx.is_none() {
+            return list;
+        }
         // an index counts elements, so the list is made an array first
         self.hoist_id += 1;
         let arr = format!("__fa{}", self.hoist_id);
-        self.hoists.push(format!("{arr}=({list})"));
-        format!("\"${{{}[@]}}\"", self.index_array(&arr, toks))
+        // (keeping the substitution's status, which `set` gives)
+        self.hoists.push(format!("{{ __fish_cs=$?; {arr}=({list}); __fish_ret $__fish_cs; }}"));
+        let slice = sub.slice.clone().unwrap_or_else(|| Slice { word: Word::default(), at: sub.at.clone(), start: 0 });
+        format!("\"${{{}[@]}}\"", self.index_array(&format!("\"${{{arr}[@]}}\""), &slice))
     }
 
-    /// `$name[idx…]` for a variable with an index: the hoisted array of the selected
-    /// elements. A `*PATH` scalar is split on `:` first, as fish lists it.
-    fn var_index(&mut self, v: &VarRef, idx: &[String]) -> String {
+    /// Could `$name` be a local that an `eval` before it made?
+    fn maybe_evaluated(&self, name: &str) -> bool {
+        self.after_eval && name != "argv" && zname(name) == name && self.local_of(name).is_none()
+    }
+
+    /// `eval WORD…`. The text runs in a function of its own, where its errors are shown,
+    /// unless it declares a local, which has to be made here.
+    fn eval_cmd(&mut self, words: &[Word]) -> String {
+        let all: Vec<String> = words.iter().map(|w| self.word_list(w)).collect();
+        self.after_eval = true;
+        format!(
+            "{{ __fish_ret $? ${{${{__fish_evi::=}}:+}}; __fish_eval {}; __fish_evs=$?; if [[ -n $__fish_evi ]]; then __fish_ret $__fish_evs; builtin eval \"$__fish_evi\"; else __fish_ret $__fish_evs; fi; }}",
+            all.join(" ")
+        )
+    }
+
+    /// The list a variable with indices or more than one `$` stands for, in a hoisted array
+    /// whose name is returned: each index applies to the list before the next `$` takes
+    /// its elements as names (`expand_variables`, src/expand.rs).
+    fn var_array(&mut self, v: &VarRef, quoted: bool) -> String {
         let z = self.zn(&v.name);
-        if is_colon_scalar(&v.name) && !z.starts_with("__fx_") {
+        let mut values = if is_colon_scalar(&v.name) && !z.starts_with("__fx_") {
+            format!("${{{z}:+\"${{(@s.:.){z}}}\"}}")
+        } else {
+            format!("${{{z}+\"${{{z}[@]}}\"}}")
+        };
+        let mut arr = z;
+        if self.maybe_evaluated(&v.name) {
             self.hoist_id += 1;
-            let arr = format!("__fa{}", self.hoist_id);
-            self.hoists.push(format!("{arr}=(${{{z}:+\"${{(@s.:.){z}}}\"}})"));
-            return self.index_array(&arr, idx);
+            arr = format!("__fc{}", self.hoist_id);
+            self.hoists.push(format!("__fish_deref {arr} {}", v.name));
+            values = format!("\"${{{arr}[@]}}\"");
         }
-        self.index_array(&z, idx)
-    }
-
-    /// Index tokens with any `(cmd)` token, or `(cmd)` end of an `a..b` range, replaced
-    /// by the variable its output was hoisted into.
-    fn index_tokens(&mut self, toks: &[String]) -> Vec<String> {
-        toks.iter()
-            .map(|t| match range_dots(t) {
-                Some(at) => format!("{}..{}", self.index_operand(&t[..at]), self.index_operand(&t[at + 2..])),
-                None => self.index_operand(t),
-            })
-            .collect()
-    }
-
-    fn index_operand(&mut self, t: &str) -> String {
-        let inner = t.strip_prefix('(').and_then(|r| r.strip_suffix(')'));
-        match inner.and_then(|i| Some((i, super::parse::parse(i).ok()?))) {
-            Some((src, script)) => format!("${{{}}}", self.capture_trimmed(&script, src, None)),
-            None => self.map_index_vars(t),
-        }
-    }
-
-    /// `$name` inside an index token, renamed to the zsh parameter that holds it.
-    fn map_index_vars(&self, tok: &str) -> String {
-        let mut out = String::new();
-        let mut chars = tok.chars().peekable();
-        while let Some(c) = chars.next() {
-            out.push(c);
-            if c == '$' {
-                let mut name = String::new();
-                while let Some(&n) = chars.peek() {
-                    if n.is_alphanumeric() || n == '_' {
-                        name.push(n);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                out.push_str(&if name.is_empty() { name } else { self.zn(&name) });
+        for level in 0..=v.depth {
+            if let Some(slice) = v.slices.get(level) {
+                arr = self.index_array(&values, slice);
+                values = format!("\"${{{arr}[@]}}\"");
+            }
+            if level < v.depth {
+                self.hoist_id += 1;
+                let source = arr;
+                arr = format!("__fc{}", self.hoist_id);
+                // (in quotes the list is one text before its next `$`: "x y" is `$x` and " y")
+                self.hoists.push(if quoted { format!("__fish_deref -q {arr} \"${{(j: :){source}}}\"") } else { format!("__fish_deref {arr} {values}") });
+                values = format!("\"${{{arr}[@]}}\"");
             }
         }
-        out
+        arr
     }
 
     /// `$x` as a word list.
@@ -1724,12 +1913,8 @@ impl Emitter {
             return "\"\"".into();
         }
         let z = self.zn(n);
-        if v.deref {
-            // the variable named by `$name` (its first element, when it is a list)
-            return format!("\"{}\"", deref_expr(&z, "@P"));
-        }
-        if let Some(idx) = &v.index {
-            return format!("\"${{{}[@]}}\"", self.var_index(v, idx));
+        if v.deref || v.index.is_some() || self.maybe_evaluated(n) {
+            return format!("\"${{{}[@]}}\"", self.var_array(v, false));
         }
         if is_colon_scalar(n) && !z.starts_with("__fx_") {
             return format!("${{{z}:+\"${{(@s.:.){z}}}\"}}");
@@ -1766,13 +1951,11 @@ impl Emitter {
             return String::new();
         }
         let z = self.zn(n);
-        if v.deref {
-            return deref_expr(&z, "P");
-        }
-        if let Some(idx) = &v.index {
+        if v.deref || v.index.is_some() || self.maybe_evaluated(n) {
             // only the elements that exist are joined, with the list's delimiter
-            let arr = self.var_index(v, idx);
-            return format!("${{({}){arr}}}", self.join_flag(n));
+            let arr = self.var_array(v, true);
+            let flag = if v.deref { "j: :".to_string() } else { self.join_flag(n) };
+            return format!("${{({flag}){arr}}}");
         }
         if is_colon_scalar(n) && !z.starts_with("__fx_") {
             return format!("${{{z}}}");
@@ -1819,21 +2002,6 @@ fn special_scalar(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Byte offset of the `..` of an `a..b` index token, outside any `(cmd)`.
-fn range_dots(t: &str) -> Option<usize> {
-    let mut depth = 0i32;
-    let b = t.as_bytes();
-    for i in 0..b.len() {
-        match b[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'.' if depth == 0 && b.get(i + 1) == Some(&b'.') => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Variables every shell session has, so `$HOME/x` need not pay for a loop.
 fn always_set(p: &Part) -> bool {
     matches!(p, Part::Var(v) if matches!(v.name.as_str(), "HOME" | "PWD" | "OLDPWD" | "USER" | "SHELL"))
@@ -1843,14 +2011,24 @@ fn always_set(p: &Part) -> bool {
 fn is_list_part(p: &Part) -> bool {
     match p {
         Part::Var(v) => {
-            !v.deref && special_scalar(&v.name).is_none() && valid_param(&v.name)
+            special_scalar(&v.name).is_none() && valid_param(&v.name)
         }
         Part::Cmd(..) => true,
         _ => false,
     }
 }
 
-/// Does any word contain an unquoted wildcard?
+/// The text of a pipeline's stage with the pipe after it. `N>|` puts only descriptor N in
+/// the pipe; standard output keeps going where the job's goes, which `Emitter::job` keeps
+/// on descriptor 9.
+fn stage(text: &str, pipe: Pipe) -> String {
+    match pipe {
+        Pipe::Out => format!("{text} | "),
+        Pipe::Both => format!("{text} |& "),
+        Pipe::Fd(n) => format!("{{ {text}\n}} {n}>&1 1>&9 9>&- | "),
+    }
+}
+
 /// Can running `s` execute no command at all? Only when every statement is a `for`
 /// (whose list may be empty, or whose body may run nothing), a `begin`, a `switch`
 /// (whose subject may match no case, or an empty one) or a function definition, with no
@@ -2048,15 +2226,6 @@ pub(super) fn fish_escape(s: &str) -> String {
     }
 }
 
-/// `${(P)…}` of the variable named by the value of `z`, through the map of fish names to
-/// the zsh parameters that hold them (`PATH` lives in `path`, an exported list in `__fx_NAME`).
-fn deref_expr(z: &str, flags: &str) -> String {
-    let n = format!("${{(j: :){z}}}");
-    let fx = format!("${{parameters[__fx_{n}]:+__fx_{n}}}");
-    // (a local in view first: see `Emitter::dynamic_names`)
-    format!("${{({flags})${{__fish_lm[{n}]:-${{__fish_zmap[{n}]:-${{{fx}:-{n}}}}}}}}}")
-}
-
 /// The `function NAME …` line as fish prints a definition back: the name, then the options
 /// in fish's fixed order and long spelling.
 fn canonical_header(words: &[String]) -> String {
@@ -2137,14 +2306,6 @@ fn canonical_header(words: &[String]) -> String {
     head
 }
 
-/// Does the expanded text `s` read the zsh parameter `v` (`$v`, `${v…}`)?
-fn reads_var(s: &str, v: &str) -> bool {
-    [format!("${v}"), format!("${{{v}")].iter().any(|pat| {
-        s.match_indices(pat.as_str())
-            .any(|(i, _)| !s[i + pat.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
-    })
-}
-
 /// Does a function's text assign a global or universal variable (`set -g`, `-gx`, `-U`, …)?
 fn sets_global(src: &str) -> bool {
     let words: Vec<&str> = src.split(|c: char| c.is_whitespace() || c == ';').collect();
@@ -2155,6 +2316,22 @@ fn sets_global(src: &str) -> bool {
                 .take_while(|t| t.starts_with('-'))
                 .any(|t| matches!(*t, "--global" | "--universal") || (!t.starts_with("--") && t[1..].contains(['g', 'U'])))
     })
+}
+
+/// The word that records where a command is in `__fish_at` and is itself no word.
+fn place_marker(at: &Loc) -> String {
+    format!("${{${{__fish_at::={} {} {}}}:+}}", at.line, at.col, at.len)
+}
+
+/// Is the command `w` named by what a variable or substitution holds? (Not a path with
+/// one in it, `$HOME/bin/x`: that is neither empty nor a builtin's name.)
+fn is_dynamic_command(w: &Word) -> bool {
+    let expands = w.parts.iter().any(|p| match p {
+        Part::Var(_) | Part::Cmd(..) => true,
+        Part::Double(ds) => ds.iter().any(|d| !matches!(d, DPart::Lit(_))),
+        _ => false,
+    });
+    expands && !w.parts.iter().any(|p| matches!(p, Part::Lit(t) if t.contains('/')))
 }
 
 /// Commands that start pipelines and never are functions that set a global.
@@ -2195,7 +2372,7 @@ fn temporaries(text: &str) -> String {
         let start = i + off;
         let mut j = start + 3;
         let kind = b.get(j).copied();
-        if matches!(kind, Some(b'c' | b'a' | b'i')) && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
+        if matches!(kind, Some(b'c' | b'a' | b'i' | b'r')) && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
             j += 1;
             while b.get(j).is_some_and(u8::is_ascii_digit) {
                 j += 1;

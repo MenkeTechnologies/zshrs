@@ -457,3 +457,4 @@ zsh,ksh,bash	typeset -x q=1; typeset -x q=1; typeset +x q; q=abc; env | grep -c 
 ksh	typeset -x v=1; typeset -p v; typeset -x v=1; typeset -p v; typeset v=abc; typeset -p v; typeset -x w=1; typeset +x w=2; typeset -p w
 ksh	a=(p q); IFS=; for a in x; do :; done; IFS=b; v=bbc; set -- $v; echo $#; printf "[%s]" "$@"; echo
 ksh	a=(p q); IFS=; for a in x y; do :; done; IFS=:; v=::c; printf "[%s]" $v; echo
+zsh,bash	umask 0777; exec 3<<<three; cat <&3

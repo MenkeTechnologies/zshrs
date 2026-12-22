@@ -558,7 +558,7 @@ fn osc_2_titles_follow_the_directory_and_the_command() {
     let _ = std::fs::remove_dir_all(&h);
 }
 
-/// `--fish` writes fish 4.9.3's marks and titles (terminal.rs:197-226,
+/// `--fish` writes fish 4.10's marks and titles (terminal.rs:197-226,
 /// reader.rs:868-884, 5060-5137, 6398-6407): `A;click_events=1` and `B`
 /// around the prompt; for a line, `C;cmdline_url=` with the line AS TYPED (the
 /// history holds its zsh translation), then the OSC 0 title with SGR 0 and a

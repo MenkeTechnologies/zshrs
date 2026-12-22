@@ -7674,11 +7674,8 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
             // !!! KORN-FAMILY (no C counterpart) !!! C lets the body's `>|` create TMP under the
             // shell's umask, so `umask 0755` leaves a file the read-back cannot open. ksh93 and
             // mksh capture in memory; pre-create TMP as 0600 so `>|` truncates it in place.
-            if let (true, Some(t)) = (crate::dash_mode::korn_mode(), &rplytmp) {
-                use std::os::unix::fs::PermissionsExt;
-                if std::fs::OpenOptions::new().write(true).create_new(true).open(t).is_ok() {
-                    let _ = std::fs::set_permissions(t, std::fs::Permissions::from_mode(0o600));
-                }
+            if let Some(t) = &rplytmp {
+                crate::extensions::emulation_startup::precreate_capture_file(t);
             }
             let cmdarg: String = match (kind, &rplytmp) {
                 // !!! PDKSH GATE (no C counterpart) !!! mksh's grammar rejects a `;` with
@@ -11034,7 +11031,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
                 format!("{}\n", path)
             };
             let mut tmpl: Vec<u8> = b"/tmp/zshrs_hd_XXXXXX\0".to_vec();
-            let write_fd = unsafe { libc::mkstemp(tmpl.as_mut_ptr() as *mut libc::c_char) };
+            let write_fd = mkstemp_owner_only(&mut tmpl);
             if write_fd < 0 {
                 crate::ported::utils::zwarn(&format!(
                     "can't create temp file for here document: {}",
@@ -13301,7 +13298,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         Value::Bool(!debug_in_table)
     });
 
-    vm.register_builtin(BUILTIN_SUBLIST_FINISH, |vm, _argc| {
+    vm.register_builtin(BUILTIN_SUBLIST_FINISH, |vm, argc| {
         // c:Src/jobs.c:1754 — `pipestats[0] = lastval;`. C has ONE
         // `lastval` global (c:Src/exec.c:120), so `waitonejob` reads
         // exactly the status the finished sublist just produced.
@@ -13329,7 +13326,11 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         // pipeline, i.e. exactly the case where C's job carries no
         // procs, so drive the canonical port with a procs-less job the
         // same way the single-command sites do.
-        crate::ported::jobs::waitonejob(-1);
+        // !!! RUST-ONLY: 2 is fish's block, which is no job (compile_zsh.rs
+        // `emit_sublist_finish`); the one value on the stack is still the status.
+        if argc != 2 {
+            crate::ported::jobs::waitonejob(-1);
+        }
         Value::Status(0)
     });
 
@@ -13435,7 +13436,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         // mirror C exactly.
         use std::ffi::CString;
         let mut tmpl: Vec<u8> = b"/tmp/zshrs_hs_XXXXXX\0".to_vec();
-        let write_fd = unsafe { libc::mkstemp(tmpl.as_mut_ptr() as *mut libc::c_char) };
+        let write_fd = mkstemp_owner_only(&mut tmpl);
         if write_fd < 0 {
             crate::ported::utils::zwarn(&format!(
                 "can't create temp file for here document: {}",
@@ -21189,10 +21190,25 @@ fn multios_tee_thread(
     })
 }
 
+/// c:Src/utils.c:2242-2275 gettempfile — `umask(0177)` around `mkstemp`, so the file can
+/// be opened again for reading under any umask. `tmpl` is NUL-terminated.
+fn mkstemp_owner_only(tmpl: &mut [u8]) -> i32 {
+    crate::ported::signals_h::queue_signals(); // c:2241
+    // SAFETY: `tmpl` is a writable NUL-terminated template; umask cannot fail.
+    let fd = unsafe {
+        let old_umask = libc::umask(0o177); // c:2242
+        let fd = libc::mkstemp(tmpl.as_mut_ptr() as *mut libc::c_char); // c:2250
+        libc::umask(old_umask); // c:2275
+        fd
+    };
+    crate::ported::signals_h::unqueue_signals(); // c:2276
+    fd
+}
+
 fn multios_body_fd(body: &str, append_newline: bool) -> std::io::Result<i32> {
     let text = if append_newline { format!("{}\n", body) } else { body.to_string() };
     let mut tmpl: Vec<u8> = b"/tmp/zshrs_hs_XXXXXX\0".to_vec();
-    let write_fd = unsafe { libc::mkstemp(tmpl.as_mut_ptr() as *mut libc::c_char) };
+    let write_fd = mkstemp_owner_only(&mut tmpl);
     if write_fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -23719,6 +23735,16 @@ fn open_write_redir(op_byte: u8, target: &str) -> std::io::Result<fs::File> {
     }
 }
 
+/// Report a redirection whose file would not open: `zwarn("%e: %s", errno, fname)`
+/// (c:Src/exec.c:3741), or fish's own report in a `--fish` shell.
+fn redir_open_warn(err: &std::io::Error, target: &str) {
+    if crate::extensions::emulation_startup::fish_mode() {
+        crate::fish::report::redirect_failed(err, target);
+    } else {
+        crate::ported::utils::zwarn(&format!("{}: {}", redir_errno_msg(err), target));
+    }
+}
+
 fn redir_errno_msg(err: &std::io::Error) -> String {
     let errno = match err.raw_os_error() {
         Some(n) if n != 0 => n,
@@ -23856,8 +23882,7 @@ impl ShellExecutor {
                 // c:Src/exec.c:3741 — zwarn("%e: %s", errno, fname) with the
                 // real lineno prefix; redir_errno_msg builds the `%e` errno
                 // message for all errnos (not just the few hardcoded before).
-                let msg = redir_errno_msg(&e);
-                crate::ported::utils::zwarn(&format!("{}: {}", msg, target));
+                redir_open_warn(&e, target);
                 *redirect_failed = true;
                 // The /dev/null sink keeps a failed scoped redirect
                 // from leaking the aborted command's output to the
@@ -23905,7 +23930,7 @@ impl ShellExecutor {
                 }
             }
             Err(e) => {
-                crate::ported::utils::zwarn(&format!("{}: {}", redir_errno_msg(&e), target));
+                redir_open_warn(&e, target);
                 self.set_last_status(1);
                 self.redirect_failed = true;
             }
@@ -23914,6 +23939,17 @@ impl ShellExecutor {
     /// `host_apply_redirect` — see implementation.
     pub fn host_apply_redirect(&mut self, fd: u8, op_byte: u8, target: &str) {
         if redir_target_expansion_failed(self) {
+            return;
+        }
+        // fish's `<?` and `>?` (extensions/fish/emit.rs)
+        if let Some(name) = target.strip_prefix(crate::fish::emit::REDIR_TRY) {
+            match crate::fish::report::try_target(name, redir_is_write_file(op_byte)) {
+                Some(name) => self.host_apply_redirect(fd, op_byte, &name),
+                None => {
+                    self.set_last_status(1);
+                    self.redirect_failed = true;
+                }
+            }
             return;
         }
         // c:Src/exec.c:3726-3729 — `if (isset(RESTRICTED) &&

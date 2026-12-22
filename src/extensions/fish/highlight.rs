@@ -90,7 +90,7 @@ struct Tok {
 }
 
 /// fish `tok_is_string_character` (with `ampersand-nobg-in-token`, on by default).
-fn is_string_char(c: char, next: Option<char>) -> bool {
+pub(super) fn is_string_char(c: char, next: Option<char>) -> bool {
     match c {
         '\0' | ' ' | '\n' | '|' | '\t' | ';' | '\r' | '<' | '>' => false,
         '&' => next.is_some_and(|n| is_string_char(n, None)),
@@ -100,7 +100,7 @@ fn is_string_char(c: char, next: Option<char>) -> bool {
 
 /// fish `quote_end`: the closing quote, or the `$` of a `$(` that ends a double-quoted
 /// stretch.
-fn quote_end(s: &[char], mut pos: usize, quote: char) -> Option<usize> {
+pub(super) fn quote_end(s: &[char], mut pos: usize, quote: char) -> Option<usize> {
     loop {
         pos += 1;
         let c = *s.get(pos)?;
@@ -112,7 +112,7 @@ fn quote_end(s: &[char], mut pos: usize, quote: char) -> Option<usize> {
     }
 }
 
-fn comment_end(s: &[char], mut pos: usize) -> usize {
+pub(super) fn comment_end(s: &[char], mut pos: usize) -> usize {
     loop {
         pos += 1;
         if pos >= s.len() || s[pos] == '\n' {
@@ -123,7 +123,7 @@ fn comment_end(s: &[char], mut pos: usize) -> usize {
 
 /// The length of a pipe or redirection at the start of `s` (`PipeOrRedir::try_from`),
 /// and whether it is a pipe.
-fn pipe_or_redir(s: &[char]) -> Option<(usize, bool)> {
+pub(super) fn pipe_or_redir(s: &[char]) -> Option<(usize, bool)> {
     let mut i = s.iter().take_while(|c| c.is_ascii_digit()).count();
     let has_fd = i > 0;
     let at = |i: usize| s.get(i).copied();
@@ -257,35 +257,16 @@ fn read_string(s: &[char], start: usize) -> Result<usize, usize> {
 
 /// fish `unescape_keyword`: a word made only of keyword characters, with its quotes
 /// and backslashes taken out (an unclosed quote too), else nothing.
-fn unescape_keyword(w: &[char]) -> String {
+pub(super) fn unescape_keyword(w: &[char]) -> String {
     if !w.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, '\'' | '"' | '\\' | '\n' | '!')) {
         return String::new();
     }
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
-    let mut i = 0;
-    while i < w.len() {
-        let c = w[i];
-        match (quote, c) {
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (_, '\\') => {
-                i += 1;
-                if let Some(&n) = w.get(i) {
-                    if n != '\n' {
-                        out.push(n);
-                    }
-                }
-            }
-            _ => out.push(c),
-        }
-        i += 1;
-    }
-    out
+    // (what is not ASCII is `unescape`'s own marks)
+    super::syntax::unescape(w, false, false).unwrap_or_default().into_iter().filter(char::is_ascii).collect()
 }
 
 /// fish `parser_keywords_is_subcommand`: the words after which a command comes.
-fn is_subcommand(word: &str) -> bool {
+pub(super) fn is_subcommand(word: &str) -> bool {
     matches!(word, "!" | "and" | "begin" | "builtin" | "command" | "else" | "exec" | "if" | "not" | "or" | "time" | "while")
 }
 
@@ -383,7 +364,7 @@ fn tokenize(s: &[char]) -> Vec<Tok> {
 // Argument colouring (highlight.rs `color_string_internal`, `color_variable`).
 // ---------------------------------------------------------------------------
 
-fn valid_var_name_char(c: char) -> bool {
+pub(super) fn valid_var_name_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

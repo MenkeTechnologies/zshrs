@@ -178,6 +178,10 @@ impl Emitter {
         }
         let one = !text.contains([';', '\n']) && !text.contains("&&") && !text.contains("||");
         let text = if one { text } else { format!("{{ {text}; }}") };
+        if self.pipes {
+            // (`$pipestatus` too)
+            return format!("{{ __fish_ss=$? __fish_sp=(\"${{pipestatus[@]}}\"); {text} && __fish_ret_pipeline -s $__fish_ss \"${{__fish_sp[@]}}\"; }}");
+        }
         format!("{{ __fish_ss=$?; {text} && __fish_ret $__fish_ss; }}")
     }
 
@@ -258,6 +262,9 @@ impl Emitter {
                 squote(&format!("set: {name}: invalid variable name. See `help language#shell-variable-and-function-names`"))
             );
         }
+        if super::emit::READ_ONLY.contains(&name.as_str()) && !f.query && !f.list && !f.show && !f.names {
+            return format!("{{ print -u2 -r -- {}; __fish_ret 1; }}", squote(&format!("set: Tried to change the read-only variable '{name}'")));
+        }
         let mut z = self.zn(&name);
         let values = &operands[1..];
 
@@ -327,9 +334,15 @@ impl Emitter {
                         "1".to_string()
                     }
                     // `-l` asks for a local: a name that resolves to the plain global is local only when a function declared it
-                    _ if f.local && !f.global && self.for_vars.contains(&n) => "1".to_string(),
                     _ if f.local && !f.global && zn == global_name => format!("${{+{zn}}} && ${{#${{(M)${{(t){zn}}}:#*local*}}}}"),
                     _ => format!("${{+{zn}}}"),
+                };
+                // `-x` and `-u` ask for an exported or an unexported one
+                let t = if f.export || f.unexport {
+                    let exported = if zn.starts_with("__fx_") { "1".to_string() } else { format!("${{#${{(M)${{(t){zn}}}:#*export*}}}} > 0") };
+                    format!("{t} && ({exported}) == {}", u8::from(f.export))
+                } else {
+                    t
                 };
                 // (the status is how many of the names are not set)
                 tests.push(format!("(( {t} )) || (( ++__fish_nq ))"));
@@ -427,7 +440,8 @@ impl Emitter {
             // `$x` must still find the variable that is visible, so the local starts as a
             // copy of it
             if self.guarded && z != outer {
-                self.pre_chain.push(format!("(( ${{+{outer}}} )) && {decl} {z}=(${{{outer}+\"${{{outer}[@]}}\"}})"));
+                // (in a loop, the local of the last turn is gone)
+                self.pre_chain.push(format!("if (( ${{+{outer}}} )); then {decl} {z}=(${{{outer}+\"${{{outer}[@]}}\"}}); else unset {z}; fi"));
             }
             return self.declare_list(decl, &z, &items);
         }
@@ -864,40 +878,57 @@ impl Emitter {
         ok(group(format!("{pre}{ifs}builtin read {flags} {}", targets.join(" "))))
     }
 
-    /// `alias name 'command args'` / `alias name=command`: a function, as in fish.
+    /// `alias …`: a function made from fish source when it runs ([`alias_source`]).
     pub(super) fn alias_cmd(&mut self, args: &[Word]) -> String {
-        let texts: Vec<String> = args
-            .iter()
-            .filter_map(Word::text)
-            .filter(|t| !t.starts_with('-'))
-            .collect();
-        let (name, body, eq) = match texts.as_slice() {
-            [one] => match one.split_once('=') {
-                Some((n, b)) => (n.to_string(), b.to_string(), true),
-                None => return "{ print -u2 -r -- 'alias: body cannot be empty'; __fish_ret 1; }".into(),
-            },
-            [n, rest @ ..] => (n.clone(), rest.join(" "), false),
-            [] => return "__fish_alias_list".into(),
-        };
-        let translated = match super::parse::parse(&body) {
-            Ok(script) => self.script(&script),
-            Err(_) => body.clone(),
-        };
-        // what `functions NAME` / `type NAME` print, and what `alias` lists
-        let desc = if eq { format!("alias {name}={body}") } else { format!("alias {name} {body}") };
-        let shown = format!(
-            "function {} --wraps={} --description {}\n    {body} $argv\nend",
-            fish_escape(&name),
-            fish_escape(&body),
-            fish_escape(&desc)
-        );
-        format!(
-            "function {q} {{ {translated} \"$@\"; }}\n__fish_aliases[{q}]={}; __fish_fnsrc[{q}]={}; unset '__fish_fnline[{q}]' '__fish_fnfile[{q}]'",
-            squote(&body),
-            squote(&shown),
-            q = quote_lit(&name)
-        )
+        let all: Vec<String> = args.iter().map(|w| self.word_list(w)).collect();
+        format!("__fish_alias {}", all.join(" "))
     }
+}
+
+/// What `alias ARGS…` is to do (share/functions/alias.fish).
+pub(super) enum Alias {
+    Help,
+    List,
+    /// The name, the body and the source of the function, and whether `--save` was given.
+    Define(String, String, String, bool),
+}
+
+/// Read `alias`'s arguments; the error is its message.
+pub(super) fn alias_source(argv: &[String]) -> Result<Alias, String> {
+    let (mut save, mut literal, mut args) = (false, false, Vec::new());
+    for a in argv {
+        match a.as_str() {
+            _ if literal => args.push(a.clone()),
+            "--" => literal = true,
+            "-h" | "--help" => return Ok(Alias::Help),
+            "-s" | "--save" => save = true,
+            a if a.len() > 1 && a.starts_with('-') => return Err(format!("{a}: unknown option")),
+            _ => args.push(a.clone()),
+        }
+    }
+    let (name, mut body) = match args.as_slice() {
+        [] => return Ok(Alias::List),
+        [one] => one.split_once('=').map_or_else(|| (one.clone(), String::new()), |(n, b)| (n.to_string(), b.to_string())),
+        [n, b] => (n.clone(), b.clone()),
+        _ => return Err(format!("expected <= 2 arguments; got {}", args.len())),
+    };
+    if name.is_empty() {
+        return Err("name cannot be empty".to_string());
+    }
+    if body.is_empty() {
+        return Err("body cannot be empty".to_string());
+    }
+    let listed = body.clone();
+    let words: Vec<&str> = listed.split_whitespace().collect();
+    let (first, last) = (words.first().copied().unwrap_or(""), words.last().copied().unwrap_or(""));
+    // an alias of its own name is the command, and wraps nothing
+    if first == name {
+        let builtin = super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == name);
+        body = format!("{} {body}", if builtin { "builtin" } else { "command" });
+    }
+    let wraps = if first != name && last != name { format!(" --wraps {}", fish_escape(&body)) } else { String::new() };
+    let source = format!("function {name}{wraps} --description {}\n    {body} $argv\nend", fish_escape(&format!("alias {}", args.join(" "))));
+    Ok(Alias::Define(name, listed, source, save))
 }
 
 impl Emitter {

@@ -44,11 +44,33 @@ fn run(argv: &[String]) -> i32 {
         // `run_switch_statement`; the message ends in a newline, so a blank line
         // comes before the source line)
         "switch" => backtrace(&format!("switch: Expected at most one argument, got {}\n", num(2)), num(3), num(4), num(5), &arg(6)),
+        // `at LINE COL LEN TEXT MESSAGE`: a message where it says
+        "at" => backtrace(&arg(6), num(2), num(3), num(4), &arg(5)),
+        // `redir OP LINE COL LEN TEXT '' TARGET…`: is what a redirection's target expanded
+        // to one it can use? (parse_execution.rs `determine_redirections`)
+        "redir" => {
+            let msg = match argv.get(8..) {
+                Some([one]) => super::emit::redir_refusal(&arg(2), one),
+                _ => Some("Invalid redirection target: ".to_string()),
+            };
+            let Some(msg) = msg else { return 0 };
+            shell_stderr(&backtrace(&msg, num(3), num(4), num(5), &arg(6)));
+            if arg(2) == "<" && arg(6).chars().skip(num(4)).take(2).eq("<(".chars()) {
+                shell_stderr("If you wish to use process substitution, consider the psub command, see: `help cmds/psub`\n");
+            }
+            return 2;
+        }
         // a completion's `-a` list, which the completer runs as an argument of
         // `__fish_cl_words` (complete.rs `ShellEval::args`): fish expands it with
         // no command around it, so a substitution failing there reports only its
         // own error, not the command it was an argument of
         "cmdsub" if arg(6).starts_with("__fish_cl_words ") => return 0,
+        // (a bad index has been reported where it is: expand.rs `index`)
+        "cmdsub" if arg(3) == "reported" => return 0,
+        "usage" => {
+            usage(&arg(2), &arg(3));
+            return 2;
+        }
         "cmdsub" => {
             // expand.rs:933-977: the message for the substitution's status
             let msg = match num(2) {
@@ -85,6 +107,95 @@ fn run(argv: &[String]) -> i32 {
     0
 }
 
+/// What fish says of a redirection whose file would not open (`append_from_specs`,
+/// src/io.rs): for a missing one, the part of the path that is.
+pub fn redirect_failed(err: &std::io::Error, target: &str) {
+    let mut out = format!("warning: An error occurred while redirecting file '{target}'\n");
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR) => {
+            let mut path = std::path::Path::new(target);
+            while !path.as_os_str().is_empty() {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new(if target.starts_with('/') { "/" } else { "." }));
+                if let Ok(md) = std::fs::metadata(parent) {
+                    out.push_str(&if md.is_dir() {
+                        format!("warning: Path '{}' does not exist\n", path.display())
+                    } else {
+                        format!("warning: Path '{}' is not a directory\n", parent.display())
+                    });
+                    break;
+                }
+                path = parent;
+            }
+        }
+        // SAFETY: strerror returns a valid string for any number
+        Some(n) => out.push_str(&format!("open: {}\n", unsafe { std::ffi::CStr::from_ptr(libc::strerror(n)) }.to_string_lossy())),
+        None => {}
+    }
+    shell_stderr(&out);
+}
+
+/// The target of `<?` and `>?`, which carry a mark: `None` when the file `>?` would write
+/// is there already, `/dev/null` for a file `<?` cannot open.
+pub fn try_target(target: &str, writes: bool) -> Option<String> {
+    if !writes {
+        return Some(if std::fs::File::open(target).is_ok() { target } else { "/dev/null" }.to_string());
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            shell_stderr(&format!("warning: The file '{target}' already exists\n"));
+            None
+        }
+        _ => Some(target.to_string()),
+    }
+}
+
+/// A command that is there and cannot run (parse_execution.rs `handle_command_not_found`),
+/// or that the system refused to run (`exec_external_command`): fish's status for it.
+pub fn not_executable(errno: i32, cmd: &str) -> i32 {
+    if errno == libc::ENOEXEC {
+        eprintln!("exec: Failed to execute process '{cmd}':");
+        eprintln!("exec: The file is marked as an executable but could not be run by the operating system.");
+        return 126;
+    }
+    let msg = if errno == libc::ENOTDIR {
+        format!("Unknown command. A component of '{cmd}' is not a directory.")
+    } else if errno == libc::ENOENT {
+        shell_stderr(&{
+            let (line, col, len) = at();
+            format!("fish: Unknown command: {}\n{}", super::complete::escape(cmd), backtrace("", line, col, len, &source_line(line)))
+        });
+        return 127;
+    } else {
+        format!("Unknown command. '{cmd}' exists but is not an executable file.")
+    };
+    let (line, col, len) = at();
+    shell_stderr(&backtrace(&msg, line, col, len, &source_line(line)));
+    126
+}
+
+/// Where the command being run is (`__fish_at`).
+fn at() -> (usize, usize, usize) {
+    let at = var("__fish_at");
+    let mut at = at.split(' ').map(|n| n.parse::<usize>().unwrap_or(0));
+    (at.next().unwrap_or(0), at.next().unwrap_or(0), at.next().unwrap_or(0))
+}
+
+/// An error about the source text at `line`, `col`.
+pub(super) fn located(msg: &str, line: usize, col: usize, len: usize, text: &str) {
+    shell_stderr(&backtrace(msg, line, col, len, text));
+}
+
+/// A builtin's usage error.
+pub(super) fn usage(cmd: &str, msg: &str) {
+    usage_of(cmd, cmd, msg);
+}
+
+/// The same for a subcommand: `name` is what the message starts with, `cmd` what
+/// the help hint names.
+pub(super) fn usage_of(cmd: &str, name: &str, msg: &str) {
+    eprint!("{name}: {msg}\n\n{}", trailer(cmd));
+}
+
 /// The shell's own standard error, kept when the shell starts (close-on-exec, so no
 /// command inherits it).
 static SHELL_STDERR: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
@@ -92,7 +203,7 @@ static SHELL_STDERR: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 /// Write an error report where fish writes one: to the shell's standard error, which
 /// the redirections of the command or block it happened in do not move
 /// (`nosuch 2>/dev/null` still says "Unknown command").
-fn shell_stderr(text: &str) {
+pub(super) fn shell_stderr(text: &str) {
     use std::io::Write;
     match SHELL_STDERR.get() {
         Some(&fd) if fd >= 0 => {
@@ -105,12 +216,12 @@ fn shell_stderr(text: &str) {
     }
 }
 
-fn var(name: &str) -> String {
+pub(super) fn var(name: &str) -> String {
     crate::ported::params::getsparam(name).unwrap_or_default()
 }
 
 /// `$assoc[key]`.
-fn element(assoc: &str, key: &str) -> Option<String> {
+pub(super) fn element(assoc: &str, key: &str) -> Option<String> {
     let keys = crate::ported::params::gethkparam(assoc)?;
     let vals = crate::ported::params::gethparam(assoc)?;
     keys.iter().zip(vals).find(|(k, _)| *k == key).map(|(_, v)| v)
@@ -123,7 +234,7 @@ fn frames() -> Vec<String> {
 }
 
 /// `$HOME/x` as `~/x` (`user_presentable_path`).
-fn presentable(path: &str) -> String {
+pub(super) fn presentable(path: &str) -> String {
     let home = var("HOME");
     match path.strip_prefix(home.as_str()) {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
@@ -212,7 +323,7 @@ fn describe(text: &str, prefix: &str, line_text: &str, col: usize, len: usize, i
 /// fish `stack_trace`: one entry per enclosing function call, command
 /// substitution and sourced file, innermost first, each followed by where it
 /// was entered when that was in a file.
-fn stack_trace() -> String {
+pub(super) fn stack_trace() -> String {
     let mut out = String::new();
     for frame in frames() {
         let mut f = frame.split(SEP);
@@ -285,6 +396,11 @@ fn frame(argv: &[String]) -> i32 {
 /// (`Parser::current_line`: `FILE (line N): ` or `Standard input (line N): `, the
 /// line, a caret at the command, the blocks it is in), then the help hint.
 pub fn trailer(cmd: &str) -> String {
+    format!("{}\n(Type 'help {cmd}' for related documentation)\n", current_line())
+}
+
+/// fish `Parser::current_line`: where the command is, without the help hint.
+pub(super) fn current_line() -> String {
     let at = var("__fish_at");
     let mut at = at.split(' ').map(|n| n.parse::<usize>().unwrap_or(0));
     let (line, col) = (at.next().unwrap_or(0), at.next().unwrap_or(0));
@@ -302,7 +418,6 @@ pub fn trailer(cmd: &str) -> String {
         out.push('\n');
     }
     out.push_str(&stack_trace());
-    out.push_str(&format!("\n(Type 'help {cmd}' for related documentation)\n"));
     out
 }
 

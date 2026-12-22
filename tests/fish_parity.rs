@@ -629,6 +629,51 @@ fn errors_are_reported_as_fish_reports_them() {
     assert_eq!(got, want, "stdout and stderr differ from fish");
 }
 
+/// Each line of `tests/data/fish_one_liners.txt` as a `-c` string: expansion errors, indices,
+/// scopes, `$pipestatus`, redirections and command lookup. stdout, stderr and status must be
+/// fish's, so a message, its caret or its order going wrong is caught here.
+#[test]
+fn one_liners_match_fish_on_both_streams() {
+    let Some(reference) = fish() else { return };
+    let cases = include_str!("data/fish_one_liners.txt").lines().collect::<Vec<_>>();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bad = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for worker in 0..std::thread::available_parallelism().map_or(4, |n| n.get().div_ceil(2)) {
+            let (reference, cases, next, bad) = (&reference, &cases, &next, &bad);
+            s.spawn(move || {
+                while let Some(case) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let outcome = |bin: &Path, args: &[&str]| {
+                        // (a directory for each run: some lines leave files)
+                        let dir = scratch(&format!("line-{worker}"));
+                        let out = Command::new(bin)
+                            .args(args)
+                            .args(["-c", case])
+                            .env_clear()
+                            .env("HOME", &dir)
+                            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                            .env("TERM", "dumb")
+                            .current_dir(&dir)
+                            .stdin(Stdio::null())
+                            .output()
+                            .expect("spawn shell");
+                        let _ = std::fs::remove_dir_all(&dir);
+                        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                        (out.status.code(), text(&out.stdout), text(&out.stderr))
+                    };
+                    let want = outcome(reference, &["--no-config"]);
+                    let got = outcome(Path::new(env!("CARGO_BIN_EXE_zshrs")), &["--fish", "-f"]);
+                    if got != want {
+                        bad.lock().unwrap().push(format!("{case}\n  fish : {want:?}\n  zshrs: {got:?}"));
+                    }
+                }
+            });
+        }
+    });
+    let bad = bad.into_inner().unwrap();
+    assert!(bad.is_empty(), "{} lines differ from fish:\n{}", bad.len(), bad.join("\n"));
+}
+
 /// With its configuration (no `-f`), as fish without `--no-config`: share/config.fish's
 /// globals (`__fish_vendor_*dirs`, `__fish_added_user_paths`) are listed, the session is
 /// not private (`fish_private_mode` and `fish_history` unset, `history merge` succeeds),
@@ -658,4 +703,62 @@ fn variable_listing_matches_fish_with_its_configuration() {
     let _ = std::fs::remove_dir_all(&home);
     assert!(want.contains("\n__fish_vendor_confdirs "), "fish lists no vendor dirs:\n{want}");
     assert_eq!(got, want, "zshrs and fish list different variables");
+}
+
+/// fish's own command line: options, clusters, several `-c`/`-C`, `$argv`, `-n`, and the
+/// usage errors, run by a `zshrs` started as `fish`. stdout, stderr and status must match.
+#[cfg(unix)]
+#[test]
+fn command_line_options_match_fish() {
+    use std::os::unix::process::CommandExt;
+    let Some(reference) = fish() else { return };
+    let dir = scratch("cli");
+    std::fs::write(dir.join("ok.fish"), "echo ran $argv\n").unwrap();
+    std::fs::write(dir.join("bad.fish"), "echo one\nif true\n").unwrap();
+    let cases: &[&[&str]] = &[
+        &["--version"],
+        &["-v"],
+        &["-N", "-c", "echo $argv", "a", "b"],
+        &["-N", "-c", "set -g x 1", "-c", "echo $x $argv", "z"],
+        &["-N", "-C", "set -g x 2", "-c", "echo $x"],
+        &["-NC", "echo init", "ok.fish", "p", "q"],
+        &["-Nc", "echo a; echo b >&2; exit 3"],
+        &["--no-config", "--command=echo long"],
+        &["-N", "--features", "no-qmark-glob", "-c", "status test-feature qmark-noglob; echo $status"],
+        &["-N", "-n", "ok.fish"],
+        &["-N", "-n", "bad.fish"],
+        &["--no-such-option"],
+        &["-N", "-c"],
+        &["--interactive=yes"],
+    ];
+    let mut wrong = Vec::new();
+    for args in cases {
+        let run = |bin: &Path, lead: &[&str]| {
+            let out = Command::new(bin)
+                .arg0("fish")
+                .args(lead)
+                .args(*args)
+                .env_clear()
+                .env("HOME", &dir)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("TERM", "dumb")
+                .env("LC_ALL", "C.UTF-8")
+                .current_dir(&dir)
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn shell");
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+                out.status.code(),
+            )
+        };
+        let theirs = run(&reference, &[]);
+        let ours = run(Path::new(env!("CARGO_BIN_EXE_zshrs")), &["--fish"]);
+        if ours != theirs {
+            wrong.push(format!("{args:?}\n  fish:  {theirs:?}\n  zshrs: {ours:?}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

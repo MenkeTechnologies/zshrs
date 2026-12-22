@@ -7,6 +7,7 @@
 //! `--csh` is. The reference is fish 4.x; every rule here is checked against it.
 //!
 //! Layering (each file owns one concern):
+//!   * [`syntax`]   — fish's syntax errors: what is wrong, where, and in fish's words
 //!   * [`parse`]    — fish source → AST (quoting, substitutions, blocks)
 //!   * [`emit`]     — AST → zsh (variables as arrays, words, control flow)
 //!   * [`setcmd`]   — `set`, `read`, `alias`, `abbr`: the builtins that name variables
@@ -16,21 +17,43 @@
 //! anywhere prevents the first command from executing.
 
 pub mod builtins;
+pub mod cli;
 pub mod complete;
 pub mod emit;
+pub mod expand;
+mod getopt;
 pub mod pager;
+mod path;
 pub mod parse;
+mod random;
 pub mod report;
 pub mod highlight;
+mod history;
 pub mod set_color;
 pub mod setcmd;
+pub mod syntax;
 pub mod term;
+mod test;
+
+/// The platform this shell was built for, as `status build-info` names it.
+fn target() -> String {
+    use std::env::consts::{ARCH, OS};
+    match OS {
+        "macos" => format!("{ARCH}-apple-darwin"),
+        "linux" if cfg!(target_env = "musl") => format!("{ARCH}-unknown-linux-musl"),
+        "linux" => format!("{ARCH}-unknown-linux-gnu"),
+        os => format!("{ARCH}-unknown-{os}"),
+    }
+}
 
 /// zsh-side helpers the translated output relies on: the options fish's
 /// semantics need, `status`, `type`, `functions`, `set_color`, `source`/`eval`
 /// (which translate their input), the command-not-found message and the prompt
 /// hook. Installed once, ahead of the first translated input.
 pub const PREAMBLE: &str = include_str!("preamble.zsh");
+
+/// The fish release `--fish` stands in for (`$version`, `--version`).
+pub const VERSION: &str = "4.10.0";
 
 /// Set for `zshrs --fish-translate --source`: the text is a file that `source` runs, so a
 /// top-level `exit` in it leaves only that file (`return` in the `source` function).
@@ -44,20 +67,54 @@ pub fn source_mode() -> bool {
     SOURCE_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Translate a whole fish script to zsh.
+thread_local! {
+    /// The file the text being translated comes from, as fish's messages name it.
+    static SOURCE_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Whether the last error of [`translate`] only means the input is unfinished.
+    static UNFINISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, whose translations read the file `name`: syntax errors in them name it.
+pub fn with_source_name<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let outer = SOURCE_NAME.with(|n| n.replace(Some(name.to_string())));
+    let result = f();
+    SOURCE_NAME.with(|n| n.replace(outer));
+    result
+}
+
+/// Translate a whole fish script to zsh. The error is what fish prints for it.
 pub fn translate(src: &str) -> Result<String, String> {
+    UNFINISHED.with(|u| u.set(false));
+    let chars: Vec<char> = src.chars().collect();
+    if let Err(e) = syntax::check(&chars) {
+        UNFINISHED.with(|u| u.set(e.incomplete));
+        let prefix = match (SOURCE_NAME.with(|n| n.borrow().clone()), e.at) {
+            (Some(file), Some((at, _))) => {
+                format!("{} (line {})", report::presentable(&file), syntax::line_of(&chars, at))
+            }
+            (Some(file), None) => report::presentable(&file),
+            _ => "fish".to_string(),
+        };
+        let interactive = crate::ported::zsh_h::interact() && prefix == "fish";
+        return Err(syntax::describe(&e, &chars, &prefix, interactive));
+    }
     let script = parse::parse(src)?;
     let mut emitter = emit::Emitter::default();
     emitter.plain_top = emit::uses_dynamic_names(&script);
     emitter.watched_vars = watched_variables(src);
+    emitter.pipes = src.contains("pipestatus");
+    emitter.eval = EVAL.with(std::cell::Cell::take);
+    emitter.plain_top |= emitter.eval.is_some();
     emit::note_path_flags(src);
     // `eval` text sees the locals of the code that runs it
-    if let Ok(pairs) = std::env::var("ZSHRS_FISH_LOCALS") {
+    let pairs = LOCALS.with(|l| l.borrow().clone());
+    if !pairs.is_empty() {
         let words: Vec<&str> = pairs.split(' ').filter(|w| !w.is_empty()).collect();
         emitter.seeded = words.chunks(2).filter(|p| p.len() == 2).map(|p| (p[0].to_string(), p[1].to_string())).collect();
     }
     let mut text = emitter.script(&script);
     text.push('\n');
+    EVAL_LOCALS.with(|l| l.set(emitter.eval_locals));
     Ok(text)
 }
 
@@ -84,15 +141,91 @@ thread_local! {
     static WATCHED: std::cell::RefCell<std::collections::HashSet<String>> = Default::default();
 }
 
-/// True for the errors that mean "the input is not finished yet" (an open block
-/// or an unterminated quote), so a prompt keeps reading lines.
-pub fn is_incomplete(msg: &str) -> bool {
-    msg.contains("Missing end") || msg.contains("quotes are not balanced") || msg.contains("parentheses do not match")
+/// True when the last error [`translate`] gave means "the input is not finished yet" (an
+/// open block, quote or pipe), so a prompt keeps reading lines.
+pub fn is_incomplete() -> bool {
+    UNFINISHED.with(std::cell::Cell::get)
+}
+
+/// `__fish_translate source FILE` and `__fish_translate eval TEXT [LOCALS]`: the zsh text
+/// of a file (`-` is standard input) or of `eval`'s argument, in `__fish_tr`. An error is
+/// reported as fish does it, with the status `source` and `eval` give.
+fn run_translate(argv: &[String]) -> i32 {
+    let arg = |i: usize| argv.get(i).cloned().unwrap_or_default();
+    let (from_file, operand) = (arg(1) == "source", arg(2));
+    let src = if !from_file {
+        operand.clone()
+    } else {
+        let read = if operand == "-" {
+            // SAFETY: fd 0 is borrowed for the read and not closed (`ManuallyDrop`)
+            let mut input = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(0) });
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut *input, &mut bytes).map(|_| bytes)
+        } else {
+            std::fs::read(&operand)
+        };
+        match read {
+            Ok(bytes) => crate::script_bytes::decode_script_bytes(&bytes),
+            Err(e) => {
+                let why = e.to_string();
+                let why = why.split(" (os error").next().unwrap_or("");
+                eprintln!("source: Error encountered while sourcing file '{operand}':\nsource: {why}");
+                return 1;
+            }
+        }
+    };
+    let outer_mode = SOURCE_MODE.swap(from_file, std::sync::atomic::Ordering::Relaxed);
+    let locals = arg(3);
+    if !from_file {
+        let n = EVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        EVAL.with(|e| e.set(Some(n)));
+    }
+    LOCALS.with(|l| *l.borrow_mut() = locals);
+    let file = if from_file { operand.clone() } else { report::var("__fish_file") };
+    let result = if file.is_empty() { translate(&src) } else { with_source_name(&file, || translate(&src)) };
+    LOCALS.with(|l| l.borrow_mut().clear());
+    set_source_mode(outer_mode);
+    match result {
+        Ok(text) => {
+            // (a local the text declares belongs to the code that runs the `eval`)
+            let inline = !from_file && EVAL_LOCALS.with(std::cell::Cell::take);
+            crate::ported::params::setsparam(if inline { "__fish_evi" } else { "__fish_tr" }, &text);
+            0
+        }
+        Err(msg) if from_file => {
+            report::shell_stderr(&format!("{msg}\n{}", report::stack_trace()));
+            let name = if operand == "-" { "<stdin>" } else { &operand };
+            eprintln!("source: Error while reading file '{name}'");
+            1
+        }
+        Err(msg) => {
+            report::shell_stderr(&format!("{msg}\n{}\n", report::stack_trace()));
+            123
+        }
+    }
+}
+
+/// How many `eval`s were translated: each has names of its own for its locals.
+static EVALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    /// The number of the `eval` whose text is translated next.
+    static EVAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether the last text translated declares a local at its top level.
+    static EVAL_LOCALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The caller's local variables, which `eval`'s text may name: `NAME PARAM …`.
+    static LOCALS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn register_all() {
+    crate::native_cmds::register("__fish_translate", |argv| run_translate(argv));
+    expand::register_all();
 }
 
 /// The preamble with the path of this binary spliced into `source` and `eval`.
 pub fn preamble(exe: &str) -> String {
-    let mut text = PREAMBLE.replace("@ZSHRS@", &exe.replace('\'', "'\\''"));
+    let mut text = PREAMBLE.replace("@ZSHRS@", &exe.replace('\'', "'\\''")).replace("@FISH_VERSION@", VERSION).replace("@TARGET@", &target());
+    text.push_str(cli::startup());
     text.push_str(&env_fixups());
     text
 }
@@ -231,8 +364,8 @@ mod tests {
         assert_eq!(t("echo $x"), "echo ${x+\"${x[@]}\"}");
         assert_eq!(t("echo \"$x\""), "echo \"${(j: :)x}\"");
         // an index goes through `__fish_index`, which selects nothing for a missing element
-        assert_eq!(t("echo $x[2]"), "{ __fish_index __fc1 x \"2\"; echo \"${__fc1[@]}\"; }");
-        assert_eq!(t("echo $x[2..3]"), "{ __fish_index __fc1 x \"2..3\"; echo \"${__fc1[@]}\"; }");
+        assert_eq!(t("echo $x[2]"), "{ __fish_index __fc1 1 8 'echo $x[2]' 2 $'\\x1d' ${x+\"${x[@]}\"}; echo \"${__fc1[@]}\"; }");
+        assert_eq!(t("echo $x[2..3]"), "{ __fish_index __fc1 1 8 'echo $x[2..3]' 2..3 $'\\x1d' ${x+\"${x[@]}\"}; echo \"${__fc1[@]}\"; }");
         // a list inside a word is a loop, so an unset variable leaves no word at all
         assert_eq!(
             t("echo $x.txt"),
@@ -255,14 +388,16 @@ mod tests {
 
     #[test]
     fn colliding_names_do_not_touch_zsh_specials() {
-        assert_eq!(t("for path in a b\nend"), "for _fish_v_path in a b\ndo\n__fish_ret $?\ndone");
+        // (the loop's variable is a local of its own: zsh's `path` would change $PATH)
+        let out = t("for path in a b\nend");
+        assert!(out.contains("_fl_top_path=(\"$__fc1\")") && !out.contains(" path=") && !out.contains("for path"), "{out}");
         assert_eq!(t("set PATH $PATH /x"), kept("path=(${path+\"${path[@]}\"} /x)"));
     }
 
     #[test]
     fn control_flow() {
         assert_eq!(t("if test -f a\necho y\nelse if true\necho z\nelse\necho n\nend"),
-                   "if __fish_test -f a\nthen\necho y\nelif true\nthen\necho z\nelse\necho n\nfi");
+                   "if __fish_test ${${__fish_at::=1 3 4}:+} -f a\nthen\necho y\nelif true\nthen\necho z\nelse\necho n\nfi");
         // a command that may be a function or unknown carries its place in the source
         // (`__fish_at`, a word that expands to nothing; fish/report.rs)
         let at = |l: usize, c: usize, n: usize| format!("${{${{__fish_at::={l} {c} {n}}}:+}}");

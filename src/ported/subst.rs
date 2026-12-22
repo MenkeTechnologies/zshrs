@@ -5115,6 +5115,9 @@ pub fn paramsubst(
                         // "ignored braces, part 4" — `(eval):3: parse error
                         // near `}'`).
                         rplytmp = crate::ported::utils::gettempname(None, true); // c:1996
+                        if let Some(t) = &rplytmp {
+                            crate::extensions::emulation_startup::precreate_capture_file(t);
+                        }
                         text_to_run = match &rplytmp {
                             Some(t) => format!(
                                 ">| {} {{\n{}\n;}}", // c:1993 outfmt

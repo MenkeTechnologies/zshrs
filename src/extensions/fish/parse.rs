@@ -1,10 +1,10 @@
 //! fish source → AST.
 //!
-//! One pass over the characters: fish has no separate token stream because
-//! its quoting is context sensitive (`(` starts a command substitution in a
-//! bare word but not inside `'…'` or `"…"`; `[` is an index only directly
-//! after `$name`). Everything here follows the fish 4 grammar as documented
-//! in `fish-doc` (`language`, `cmds/*`) and checked against /opt/homebrew/bin/fish.
+//! Statements come from [`super::syntax`], which has fish's tokenizer and grammar; this
+//! file turns its tree into the one the emitter reads and takes the words apart: quotes,
+//! escapes, variables, substitutions, braces and wildcards.
+
+use super::syntax::{self, Arg, Conjunction, Form, Span, Statement};
 
 /// `$name`, `$$name`, `$name[idx…]`.
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +14,28 @@ pub struct VarRef {
     pub deref: bool,
     /// Whitespace-separated tokens between `[` and `]`, raw (`1`, `-1`, `2..4`, `$i`).
     pub index: Option<Vec<String>>,
+    /// How many names the value goes through (`$$x`: 1).
+    pub depth: usize,
+    /// The indices: one after a plain name; `$$x[1][2]` takes the first from `$x` and the
+    /// second from the variable it names.
+    pub slices: Vec<Slice>,
+}
+
+/// The text between `[` and `]`, which expands as a word does before it is read as
+/// numbers and ranges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slice {
+    pub word: Word,
+    pub at: Loc,
+    /// Where it starts in the text.
+    pub start: usize,
+}
+
+impl VarRef {
+    /// `$name`.
+    pub fn plain(name: &str) -> VarRef {
+        VarRef { name: name.to_string(), deref: false, index: None, depth: 0, slices: Vec::new() }
+    }
 }
 
 /// One piece of a double-quoted string.
@@ -58,6 +80,8 @@ pub struct Loc {
 pub struct Subst {
     pub at: Loc,
     pub src: String,
+    /// The index after it.
+    pub slice: Option<Slice>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -66,6 +90,8 @@ pub struct Word {
     /// Where the word is, kept for a command name and a word with a wildcard: the
     /// words fish's errors point at.
     pub loc: Option<Box<Loc>>,
+    /// An index fish refuses when the word expands: the message, and where.
+    pub error: Option<Box<(&'static str, Loc)>>,
 }
 
 impl Word {
@@ -122,6 +148,8 @@ pub struct Redir {
     /// `>`, `>>`, `<`, `>&`, `<&`, `>?`, `&>`, `&>>`.
     pub op: String,
     pub target: Word,
+    /// The operator and target, which an error about it points at.
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +186,8 @@ pub enum Cmd {
         body: Script,
         /// The definition as written, `function` through `end`.
         src: String,
+        /// Its body as written: from after the header's `;` or newline up to `end`.
+        body_src: String,
         /// The whole lines the definition is on, as written: what an error inside the
         /// function shows its line from.
         lines: String,
@@ -192,8 +222,8 @@ pub enum Pipe {
     Out,
     /// `&|`
     Both,
-    /// `2>|`: standard error only.
-    Err,
+    /// `2>|`, `N>|`: that file descriptor only.
+    Fd(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,50 +248,28 @@ pub type Script = Vec<Stmt>;
 
 type PResult<T> = Result<T, String>;
 
-pub struct Parser {
+/// The words of a source, whose statements are in a [`syntax`] tree.
+struct Parser {
     s: Vec<char>,
     i: usize,
+    /// Where the word being read ends.
+    limit: usize,
     /// Positions of the newlines, for line numbers.
     nl: Vec<usize>,
-    /// Line number of the first line (a command substitution starts partway down).
-    base: usize,
-    /// Open `{ … }` blocks; a `}` at statement start closes one.
-    braces: usize,
-    /// Open `while` / `for` loops in the function (or script) being read; `break` and
-    /// `continue` need one.
-    loops: usize,
 }
 
-/// Parse a whole fish script.
+/// Parse a whole fish script. The error is a syntax error's message alone; what fish
+/// prints for it is [`syntax::describe`]'s.
 pub fn parse(src: &str) -> PResult<Script> {
-    parse_at(src, 1)
-}
-
-/// [`parse`] for text that starts on line `first` of its file.
-pub fn parse_at(src: &str, first: usize) -> PResult<Script> {
     let s: Vec<char> = src.chars().collect();
+    let tree = syntax::tree(&s).map_err(|e| format!("fish: {}", e.text))?;
     let nl = s.iter().enumerate().filter(|(_, &c)| c == '\n').map(|(i, _)| i).collect();
-    let mut p = Parser {
-        s,
-        i: 0,
-        nl,
-        base: first - 1,
-        braces: 0,
-        loops: 0,
-    };
-    let script = p.script(&[]).map_err(|e| format!("{e} (line {})", p.line_at(p.i)))?;
-    match p.peek_kw() {
-        Some(kw) => Err(format!("fish: '{kw}' outside of a block")),
-        None if p.i < p.s.len() => Err("fish: Expected a command, but found ')'".to_string()),
-        None => Ok(script),
-    }
+    Parser { limit: s.len(), s, i: 0, nl }.jobs(&tree)
 }
-
-const WORD_END: &[char] = &[' ', '\t', '\n', ';', '|', '&', '<', '>', ')'];
 
 impl Parser {
     fn line_at(&self, i: usize) -> usize {
-        self.base + self.nl.partition_point(|&p| p < i) + 1
+        self.nl.partition_point(|&p| p < i) + 1
     }
 
     /// Where `start..end` is: its line, column and width (cut off at the end of the line)
@@ -271,7 +279,7 @@ impl Parser {
         let from = if n == 0 { 0 } else { self.nl[n - 1] + 1 };
         let to = self.nl.get(n).copied().unwrap_or(self.s.len());
         Loc {
-            line: self.base + n + 1,
+            line: n + 1,
             col: start - from,
             len: end.min(to).saturating_sub(start),
             text: self.s[from..to].iter().collect(),
@@ -279,44 +287,15 @@ impl Parser {
     }
 
     fn peek(&self) -> Option<char> {
-        self.s.get(self.i).copied()
+        self.at(0)
     }
 
     fn at(&self, off: usize) -> Option<char> {
-        self.s.get(self.i + off).copied()
+        self.s[..self.limit].get(self.i + off).copied()
     }
 
-    fn starts_with(&self, lit: &str) -> bool {
-        lit.chars().enumerate().all(|(k, c)| self.at(k) == Some(c))
-    }
-
-    /// Spaces, tabs and `\<newline>` continuations.
-    fn skip_blank(&mut self) {
-        loop {
-            match self.peek() {
-                Some(' ' | '\t') => self.i += 1,
-                Some('\\') if self.at(1) == Some('\n') => {
-                    self.i += 2;
-                    // comment lines (and blank ones) inside a continuation are skipped
-                    // and the command goes on after them
-                    loop {
-                        let mut j = self.i;
-                        while matches!(self.s.get(j), Some(' ' | '\t')) {
-                            j += 1;
-                        }
-                        if self.s.get(j) == Some(&'#') {
-                            while !matches!(self.s.get(j), None | Some('\n')) {
-                                j += 1;
-                            }
-                            self.i = (j + 1).min(self.s.len());
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-        }
+    fn text(&self, span: Span) -> String {
+        self.s[span.start..span.end].iter().collect()
     }
 
     fn skip_comment(&mut self) {
@@ -325,572 +304,176 @@ impl Parser {
         }
     }
 
-    /// Blank space, newlines, `;` and comments between statements.
-    fn skip_separators(&mut self) {
-        loop {
-            self.skip_blank();
-            match self.peek() {
-                Some('\n' | ';') => self.i += 1,
-                Some('#') => self.skip_comment(),
-                _ => break,
-            }
-        }
+    /// The word at `span`.
+    fn word_at(&mut self, span: Span) -> PResult<Word> {
+        let outer = (self.i, self.limit);
+        (self.i, self.limit) = (span.start, span.end);
+        let word = self.word();
+        (self.i, self.limit) = outer;
+        word
     }
 
-    /// The bare word at the cursor, without consuming it.
-    fn peek_kw(&self) -> Option<String> {
-        let mut j = self.i;
-        let mut w = String::new();
-        while let Some(&c) = self.s.get(j) {
-            if WORD_END.contains(&c) || matches!(c, '(' | '\'' | '"' | '$' | '\\' | '#') {
-                break;
-            }
-            w.push(c);
-            j += 1;
-        }
-        let kw = matches!(
-            w.as_str(),
-            "if" | "else" | "end" | "for" | "while" | "switch" | "case" | "function" | "begin"
-        );
-        kw.then_some(w)
+    /// The word at `span`, which an error can point at.
+    fn located(&mut self, span: Span) -> PResult<Word> {
+        let mut w = self.word_at(span)?;
+        w.loc = Some(Box::new(self.loc(span.start, span.end)));
+        Ok(w)
     }
 
-    fn eat_kw(&mut self, kw: &str) {
-        self.i += kw.chars().count();
+    fn words(&mut self, spans: &[Span]) -> PResult<Vec<Word>> {
+        spans.iter().map(|s| self.word_at(*s)).collect()
     }
 
-    /// Statements until EOF or one of the `terms` keywords (left unconsumed).
-    fn script(&mut self, terms: &[&str]) -> PResult<Script> {
+    fn jobs(&mut self, list: &[Conjunction]) -> PResult<Script> {
         let mut out = Vec::new();
-        let mut conn = Conn::Seq;
-        loop {
-            self.skip_separators();
-            if self.peek().is_none() || self.peek() == Some(')') {
-                break;
-            }
-            if self.braces > 0 && self.peek() == Some('}') {
-                break;
-            }
-            if let Some(kw) = self.peek_kw() {
-                if terms.contains(&kw.as_str()) {
-                    break;
-                }
-            }
-            match self.peek_word_text().as_deref() {
-                Some(kw @ ("and" | "or")) => {
-                    self.i += kw.len();
-                    conn = if kw == "and" { Conn::And } else { Conn::Or };
-                    // the command follows on the same line
-                    self.skip_blank();
-                    if matches!(self.peek(), None | Some('\n' | ';' | '#')) {
-                        return Err("fish: Expected a command, but found end of the input".to_string());
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            let job = self.job()?;
-            out.push(Stmt { conn, job });
-            conn = Conn::Seq;
-            // `a && b || c` on one line.
-            self.skip_blank();
-            if self.starts_with("&&") {
-                self.i += 2;
-                conn = Conn::And;
-                self.skip_blank_nl();
-            } else if self.starts_with("||") {
-                self.i += 2;
-                conn = Conn::Or;
-                self.skip_blank_nl();
-            }
-        }
-        // `a &&` / `a; and` with nothing after it
-        if conn != Conn::Seq {
-            return Err("fish: Expected a command, but found end of the input".to_string());
+        for c in list {
+            out.extend(self.conjunction(c)?);
         }
         Ok(out)
     }
 
-    fn skip_blank_nl(&mut self) {
-        loop {
-            self.skip_blank();
-            match self.peek() {
-                Some('\n') => self.i += 1,
-                Some('#') => self.skip_comment(),
-                _ => break,
-            }
+    /// A job with the `&&` and `||` jobs after it. With an `and` or `or` in front the
+    /// whole line runs or not, so it is one statement.
+    fn conjunction(&mut self, c: &Conjunction) -> PResult<Script> {
+        let mut out = vec![Stmt { conn: Conn::Seq, job: self.job(&c.job)? }];
+        for (word, _, job) in &c.rest {
+            let conn = if *word == "&&" { Conn::And } else { Conn::Or };
+            out.push(Stmt { conn, job: self.job(job)? });
         }
+        let Some((word, _)) = c.decorator else { return Ok(out) };
+        let conn = if word == "and" { Conn::And } else { Conn::Or };
+        if out.len() == 1 {
+            out[0].conn = conn;
+            return Ok(out);
+        }
+        let line = self.line_at(c.job.span.start);
+        let group = Cmd::Begin { body: out, redirs: Vec::new() };
+        Ok(vec![Stmt { conn, job: Job { line, negate: false, timed: false, cmds: vec![(group, Pipe::Out)], bg: false } }])
     }
 
-    /// The unquoted literal word at the cursor (`and`, `or`, `not`, `in`), unconsumed.
-    fn peek_word_text(&self) -> Option<String> {
-        let mut j = self.i;
-        let mut w = String::new();
-        while let Some(&c) = self.s.get(j) {
-            if WORD_END.contains(&c) || matches!(c, '(' | '\'' | '"' | '$' | '\\') {
-                // a word like `and` ends only at a real delimiter
-                if w.is_empty() || matches!(c, '(' | '\'' | '"' | '$' | '\\') {
-                    return None;
-                }
-                break;
+    fn job(&mut self, j: &syntax::Job) -> PResult<Job> {
+        let mut job = Job { line: self.line_at(j.span.start), negate: false, timed: j.timed, cmds: Vec::new(), bg: j.background };
+        for stage in &j.stages {
+            // `not` in front of any statement of a pipeline turns the status of the job
+            // around, a second one turns it back (`populate_not_process`)
+            let mut assigns = stage.assigns.clone();
+            let mut statement = &stage.statement;
+            while let Statement::Not { timed, assigns: more, inner } = statement {
+                job.negate = !job.negate;
+                job.timed |= *timed;
+                assigns.extend(more);
+                statement = inner;
             }
-            w.push(c);
-            j += 1;
-        }
-        (!w.is_empty()).then_some(w)
-    }
-
-    /// `and` / `or` chained onto a condition (`if a; and b`).
-    fn condition(&mut self) -> PResult<Vec<Stmt>> {
-        let mut out = vec![Stmt {
-            conn: Conn::Seq,
-            job: self.job()?,
-        }];
-        loop {
-            let save = self.i;
-            // `if a && b` / `while a || b`: the operator form on the same line
-            self.skip_blank();
-            let op = if self.starts_with("&&") {
-                Some(Conn::And)
-            } else if self.starts_with("||") {
-                Some(Conn::Or)
-            } else {
-                None
+            let pipe = match stage.pipe.map(|p| self.text(p)).as_deref() {
+                Some("&|" | "|&") => Pipe::Both,
+                Some(p) => match p.trim_end_matches('|').trim_end_matches('>').parse() {
+                    Ok(1) | Err(_) => Pipe::Out,
+                    Ok(fd) => Pipe::Fd(fd),
+                },
+                None => Pipe::Out,
             };
-            if let Some(conn) = op {
-                self.i += 2;
-                self.skip_blank_nl();
-                out.push(Stmt {
-                    conn,
-                    job: self.job()?,
-                });
-                continue;
-            }
-            self.i = save;
-            self.skip_separators();
-            let conn = match self.peek_word_text().as_deref() {
-                Some("and") => Conn::And,
-                Some("or") => Conn::Or,
-                _ => {
-                    self.i = save;
-                    return Ok(out);
-                }
-            };
-            self.i += if conn == Conn::And { 3 } else { 2 };
-            self.skip_blank();
-            out.push(Stmt {
-                conn,
-                job: self.job()?,
-            });
+            job.cmds.push((self.statement(statement, &assigns)?, pipe));
         }
+        Ok(job)
     }
 
-    fn job(&mut self) -> PResult<Job> {
-        self.skip_blank();
-        let line = self.line_at(self.i);
-        let mut negate = false;
-        let mut timed = false;
-        loop {
-            self.skip_blank();
-            match self.peek_word_text().as_deref() {
-                Some("not" | "!") => {
-                    negate = !negate;
-                    self.i += if self.peek() == Some('!') { 1 } else { 3 };
-                }
-                Some("time") if !timed => {
-                    timed = true;
-                    self.i += 4;
-                }
-                _ => break,
+    fn statement(&mut self, st: &Statement, assigns: &[Span]) -> PResult<Cmd> {
+        let mut assigns = self.words(assigns)?;
+        if let Statement::Command { decoration, span, command, args } = st {
+            let mut words = assigns;
+            if let Some(d) = decoration {
+                words.push(self.word_at(*d)?);
             }
-        }
-        let mut cmds = Vec::new();
-        let bg;
-        loop {
-            // `x | not y`: the status of the pipeline is the negated status of its last stage
-            self.skip_blank();
-            if !cmds.is_empty() {
-                if let Some("not" | "!") = self.peek_word_text().as_deref() {
-                    negate = !negate;
-                    self.i += if self.peek() == Some('!') { 1 } else { 3 };
-                    self.skip_blank();
+            // (an unknown command's error points at its name, one about a wildcard in it at
+            // the whole statement: `report_wildcard_error`)
+            let mut name = self.located(*command)?;
+            if name.parts.iter().any(|p| matches!(p, Part::Raw(r) if r.starts_with('*'))) {
+                name.loc = Some(Box::new(self.loc(span.start, span.end)));
+            }
+            words.push(name);
+            let mut redirs = Vec::new();
+            for a in args {
+                match a {
+                    Arg::Word(w) => words.push(self.word_at(*w)?),
+                    Arg::Redir(op, target) => redirs.push(self.redir(*op, *target)?),
                 }
             }
-            let cmd = self.command()?;
-            self.skip_blank();
-            let mut pipe = self.pipe_operator();
-            if pipe.is_none() {
-                // a pipe may start the next line, with comment lines between
-                let save = self.i;
-                self.skip_blank_nl();
-                pipe = self.pipe_operator();
-                if pipe.is_none() {
-                    self.i = save;
-                }
-            }
-            match pipe {
-                Some(p) => {
-                    cmds.push((cmd, p));
-                    self.skip_blank_nl();
-                }
-                None => {
-                    cmds.push((cmd, Pipe::Out));
-                    bg = self.peek() == Some('&')
-                        && !matches!(self.at(1), Some('&' | '>' | '|'));
-                    if bg {
-                        self.i += 1;
-                    }
-                    break;
-                }
-            }
+            return Ok(Cmd::Simple { words, redirs });
         }
-        Ok(Job { line, negate, timed, cmds, bg })
+        let inner = self.block(st)?;
+        if assigns.is_empty() {
+            return Ok(inner);
+        }
+        Ok(Cmd::WithEnv { assigns: std::mem::take(&mut assigns), inner: Box::new(inner) })
     }
 
-    /// `|`, `&|` (both streams) or `2>|` (stderr only), consumed.
-    fn pipe_operator(&mut self) -> Option<Pipe> {
-        if self.starts_with("&|") {
-            self.i += 2;
-            Some(Pipe::Both)
-        } else if self.starts_with("2>|") {
-            self.i += 3;
-            Some(Pipe::Err)
-        } else if self.peek() == Some('|') && self.at(1) != Some('|') {
-            self.i += 1;
-            Some(Pipe::Out)
-        } else {
-            None
-        }
-    }
-
-    fn command(&mut self) -> PResult<Cmd> {
-        self.skip_blank();
-        if let Some(c) = self.env_prefixed_compound()? {
-            return Ok(c);
-        }
-        // fish 4.1 brace block: `{ cmd; cmd }`. A `{` in command position always opens one
-        // (tokenizer.rs, `'{' if … at_command_position`), so `{echo a}` is a block too.
-        if self.peek() == Some('{') {
-            self.i += 1;
-            self.braces += 1;
-            let body = self.script(&[]);
-            self.braces -= 1;
-            let body = body?;
-            self.skip_separators();
-            if self.peek() != Some('}') {
-                return Err("fish: Missing end to balance this brace".to_string());
-            }
-            self.i += 1;
-            return Ok(Cmd::Begin {
-                body,
-                redirs: self.trailing_redirs()?,
-            });
-        }
-        let kw = self.peek_kw();
-        match kw.as_deref() {
-            Some("if") => self.cmd_if(),
-            Some("while") => {
-                self.eat_kw("while");
-                let cond = self.condition()?;
-                self.loops += 1;
-                let body = self.script(&["end"]);
-                self.loops -= 1;
-                let body = body?;
-                self.expect_end()?;
-                Ok(Cmd::While {
-                    cond,
-                    body,
-                    redirs: self.trailing_redirs()?,
-                })
-            }
-            Some("for") => self.cmd_for(),
-            Some("switch") => self.cmd_switch(),
-            Some("function") => {
-                let start = self.i;
-                let line = self.line_at(start);
-                self.eat_kw("function");
-                let header = self.words_to_eol()?;
-                if header.is_empty() {
-                    return Err("fish: function: Expected exactly one function name".to_string());
-                }
-                // a function body is its own place: a loop around the definition does not count
-                let outer_loops = std::mem::take(&mut self.loops);
-                let body = self.script(&["end"]);
-                self.loops = outer_loops;
-                let body = body?;
-                self.expect_end()?;
-                let src: String = self.s[start..self.i].iter().collect();
-                let first = self.s[..start].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1);
-                let last = self.s[self.i..].iter().position(|&c| c == '\n').map_or(self.s.len(), |n| self.i + n);
-                let lines: String = self.s[first..last].iter().collect();
-                Ok(Cmd::Function {
-                    header,
-                    body,
-                    src,
-                    lines,
-                    line,
-                })
-            }
-            Some("begin") => {
-                self.eat_kw("begin");
-                let body = self.script(&["end"])?;
-                self.expect_end()?;
-                Ok(Cmd::Begin {
-                    body,
-                    redirs: self.trailing_redirs()?,
-                })
-            }
-            Some(other) => Err(format!("fish: '{other}' outside of a block")),
-            None => self.simple(),
-        }
-    }
-
-    /// `NAME=value … if|while|for|switch|begin|function …`.
-    fn env_prefixed_compound(&mut self) -> PResult<Option<Cmd>> {
-        let save = self.i;
-        let mut assigns = Vec::new();
-        loop {
-            self.skip_blank();
-            let before = self.i;
-            let is_assign = self.s[before..]
-                .iter()
-                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
-                .count();
-            if is_assign == 0 || self.s.get(before + is_assign) != Some(&'=') {
-                break;
-            }
-            match self.word()? {
-                Some(w) => assigns.push(w),
-                None => break,
-            }
-        }
-        if !assigns.is_empty() && self.peek_kw().is_some() {
-            let inner = Box::new(self.command()?);
-            return Ok(Some(Cmd::WithEnv { assigns, inner }));
-        }
-        self.i = save;
-        Ok(None)
-    }
-
-    fn expect_end(&mut self) -> PResult<()> {
-        self.skip_separators();
-        if self.peek_kw().as_deref() == Some("end") {
-            self.eat_kw("end");
-            Ok(())
-        } else {
-            Err("fish: Missing end to balance this block".to_string())
-        }
-    }
-
-    fn cmd_if(&mut self) -> PResult<Cmd> {
-        self.eat_kw("if");
-        let mut arms = Vec::new();
-        let mut els = None;
-        let mut cond = self.condition()?;
-        loop {
-            let body = self.script(&["else", "end"])?;
-            arms.push((cond, body));
-            self.skip_separators();
-            if self.peek_kw().as_deref() == Some("else") {
-                self.eat_kw("else");
-                self.skip_blank();
-                if self.peek_kw().as_deref() == Some("if") {
-                    self.eat_kw("if");
-                    cond = self.condition()?;
-                    continue;
-                }
-                els = Some(self.script(&["end"])?);
-            }
-            break;
-        }
-        self.expect_end()?;
-        Ok(Cmd::If {
-            arms,
-            els,
-            redirs: self.trailing_redirs()?,
-        })
-    }
-
-    fn cmd_for(&mut self) -> PResult<Cmd> {
-        self.eat_kw("for");
-        self.skip_blank();
-        let var = self.word()?.ok_or("fish: for: Expected a variable name")?;
-        self.skip_blank();
-        if self.peek_word_text().as_deref() != Some("in") {
-            return Err("fish: for: Expected the word 'in'".to_string());
-        }
-        self.i += 2;
-        let list = self.words_to_eol()?;
-        self.loops += 1;
-        let body = self.script(&["end"]);
-        self.loops -= 1;
-        let body = body?;
-        self.expect_end()?;
-        Ok(Cmd::For {
-            var,
-            list,
-            body,
-            redirs: self.trailing_redirs()?,
-        })
-    }
-
-    fn cmd_switch(&mut self) -> PResult<Cmd> {
-        self.eat_kw("switch");
-        self.skip_blank();
-        let at = self.i;
-        let mut subject = self.word()?.ok_or("fish: switch: Expected exactly one argument")?;
-        // (its errors point at it)
-        if subject.loc.is_none() {
-            subject.loc = Some(Box::new(self.loc(at, self.i)));
-        }
-        let mut cases = Vec::new();
-        loop {
-            self.skip_separators();
-            match self.peek_kw().as_deref() {
-                Some("case") => {
-                    self.eat_kw("case");
-                    let pats = self.words_to_eol()?;
-                    let body = self.script(&["case", "end"])?;
-                    cases.push((pats, body));
-                }
-                Some("end") => break,
-                _ => return Err("fish: switch: Expected a 'case' or 'end'".to_string()),
-            }
-        }
-        self.expect_end()?;
-        Ok(Cmd::Switch {
-            subject,
-            cases,
-            redirs: self.trailing_redirs()?,
-        })
-    }
-
-    /// Words up to the end of the statement (newline or `;`), used by `for`, `case` and
-    /// `function` headers.
-    fn words_to_eol(&mut self) -> PResult<Vec<Word>> {
-        let mut out = Vec::new();
-        loop {
-            self.skip_blank();
-            if matches!(self.peek(), None | Some('\n' | ';')) {
-                return Ok(out);
-            }
-            if self.peek() == Some('#') {
-                self.skip_comment();
-                continue;
-            }
-            match self.word()? {
-                Some(w) => out.push(w),
-                None => return Err("fish: Expected a word".to_string()),
-            }
-        }
-    }
-
-    fn trailing_redirs(&mut self) -> PResult<Vec<Redir>> {
-        let mut redirs = Vec::new();
-        loop {
-            self.skip_blank();
-            match self.redirect()? {
-                Some(r) => redirs.push(r),
-                None => return Ok(redirs),
-            }
-        }
-    }
-
-    fn simple(&mut self) -> PResult<Cmd> {
-        let mut words = Vec::new();
-        let mut redirs = Vec::new();
-        loop {
-            self.skip_blank();
-            match self.peek() {
-                None | Some('\n' | ';' | ')') => break,
-                Some('2') if self.starts_with("2>|") => break,
-                // a `}` outside a word closes a `{ … }` block, or is an error (tokenizer.rs,
-                // ClosingUnopenedBrace)
-                Some('}') if self.braces > 0 => break,
-                Some('}') => return Err("fish: Unexpected '}' for unopened brace".to_string()),
-                Some('#') if words.is_empty() || self.at_word_start() => {
-                    self.skip_comment();
-                    break;
-                }
-                Some('|') => break,
-                Some('&') if !matches!(self.at(1), Some('>')) => break,
-                _ => {}
-            }
-            if let Some(r) = self.redirect()? {
-                redirs.push(r);
-                continue;
-            }
-            let at = self.i;
-            match self.word()? {
-                Some(mut w) => {
-                    // (the command name, after any `NAME=value` words: an unknown
-                    // command's error points at it)
-                    let assigns = words.iter().all(|p: &Word| matches!(p.parts.first(), Some(Part::Lit(s)) if s.contains('=')));
-                    if assigns && w.loc.is_none() {
-                        w.loc = Some(Box::new(self.loc(at, self.i)));
-                    }
-                    words.push(w)
-                }
-                None => break,
-            }
-        }
-        if words.is_empty() && redirs.is_empty() {
-            return Err("fish: Expected a command".to_string());
-        }
-        if self.loops == 0 {
-            if let Some(name @ ("break" | "continue")) = words.first().and_then(|w| w.bare()) {
-                return Err(format!("fish: {name}: Not inside of loop"));
-            }
-        }
-        Ok(Cmd::Simple { words, redirs })
-    }
-
-    /// True when the cursor is at the start of a word (the previous char is blank).
-    fn at_word_start(&self) -> bool {
-        self.i == 0 || matches!(self.s[self.i - 1], ' ' | '\t' | '\n')
-    }
-
-    /// `[N]>`, `>>`, `<`, `>&`, `<&`, `>?`, `&>`, `&>>` and their target.
-    fn redirect(&mut self) -> PResult<Option<Redir>> {
-        let save = self.i;
-        let mut fd = None;
-        let mut j = self.i;
-        let mut digits = String::new();
-        while let Some(c) = self.s.get(j).filter(|c| c.is_ascii_digit()) {
-            digits.push(*c);
-            j += 1;
-        }
-        if !digits.is_empty() && matches!(self.s.get(j), Some('<' | '>')) {
-            fd = digits.parse().ok();
-            self.i = j;
-        }
-        let op = ["&>>", "&>", ">>", ">&", ">?", ">", "<&", "<"]
-            .into_iter()
-            .find(|op| self.starts_with(op));
-        let Some(op) = op else {
-            self.i = save;
-            return Ok(None);
+    fn block(&mut self, st: &Statement) -> PResult<Cmd> {
+        let Statement::Block { form, span, header, parts, tail } = st else {
+            return Err("fish: Expected a block".to_string());
         };
-        if fd.is_some() && op.starts_with('&') {
-            self.i = save;
-            return Ok(None);
+        let mut redirs = Vec::new();
+        for a in tail {
+            if let Arg::Redir(op, target) = a {
+                redirs.push(self.redir(*op, *target)?);
+            }
         }
-        self.i += op.len();
-        self.skip_blank();
-        let target = self.word()?.ok_or("fish: Expected a string, but found end of the statement")?;
-        Ok(Some(Redir {
-            fd,
-            op: op.to_string(),
-            target,
-        }))
+        // the parts in order: conditions with their `and`/`or` lines, bodies, patterns
+        let (mut conds, mut bodies, mut patterns) = (Vec::new(), Vec::new(), Vec::new());
+        for p in parts {
+            match p {
+                syntax::Part::Condition(c) => conds.push(self.conjunction(c)?),
+                syntax::Part::Tail(t) => {
+                    let more = self.jobs(t)?;
+                    if let Some(c) = conds.last_mut() {
+                        c.extend(more);
+                    }
+                }
+                syntax::Part::Jobs(j) => bodies.push(self.jobs(j)?),
+                syntax::Part::Words(w) => patterns.push(self.words(w)?),
+            }
+        }
+        let mut first_body = || if bodies.is_empty() { Vec::new() } else { bodies.remove(0) };
+        Ok(match form {
+            Form::For => Cmd::For {
+                var: self.located(header[0])?,
+                list: self.words(&header[1..])?,
+                body: first_body(),
+                redirs,
+            },
+            Form::While => Cmd::While { cond: conds.pop().unwrap_or_default(), body: first_body(), redirs },
+            Form::Begin | Form::Brace => Cmd::Begin { body: first_body(), redirs },
+            Form::If => {
+                let arms = conds.into_iter().map(|c| (c, first_body())).collect();
+                Cmd::If { arms, els: bodies.pop(), redirs }
+            }
+            Form::Switch => Cmd::Switch { subject: self.located(header[0])?, cases: patterns.into_iter().zip(bodies).collect(), redirs },
+            Form::Function => {
+                let first = self.s[..span.start].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1);
+                let last = self.s[span.end..].iter().position(|&c| c == '\n').map_or(self.s.len(), |n| span.end + n);
+                Cmd::Function {
+                    header: self.words(header)?,
+                    body: first_body(),
+                    src: self.text(*span),
+                    body_src: self.function_body(header, *span),
+                    lines: self.text(Span { start: first, end: last }),
+                    line: self.line_at(span.start),
+                }
+            }
+        })
     }
 
-    /// One word, or `None` at a delimiter.
-    ///
-    /// The extent of a word is the one fish's tokenizer gives it (`read_string`,
-    /// src/tokenizer.rs): while a `{`, or a `[` that does not start the word, is open,
-    /// blanks, `;`, `|`, `&`, `<` and `>` belong to the word; a `}` that closes nothing ends
-    /// it, and a `)` inside an open one is an error.
+    fn redir(&mut self, op: Span, target: Span) -> PResult<Redir> {
+        let text = self.text(op);
+        let digits = text.chars().take_while(char::is_ascii_digit).count();
+        Ok(Redir {
+            fd: text[..digits].parse().ok(),
+            op: text[digits..].to_string(),
+            target: self.word_at(target)?,
+            loc: self.loc(op.start, target.end),
+        })
+    }
+
+    /// The word from the cursor to `limit`, which fish's tokenizer found.
     ///
     /// Brace groups are read as `unescape_string_internal` (crates/common/src/lib.rs) reads
     /// them: a group with no `,` or `$` directly in it is literal text (`{a}`, `{}`, `{a b}`),
@@ -899,7 +482,7 @@ impl Parser {
     /// one. Inside a variable's index a BRACE_SPACE is not whitespace to fish's
     /// `parse_slice`, so `{$x[1 2],z}` is the expansion error "Invalid index value"; the
     /// index keeps the marker for the emitter to report it.
-    fn word(&mut self) -> PResult<Option<Word>> {
+    fn word(&mut self) -> PResult<Word> {
         let mut parts: Vec<Part> = Vec::new();
         let start = self.i;
         let mut lit = String::new();
@@ -918,14 +501,7 @@ impl Parser {
             };
         }
         while let Some(c) = self.peek() {
-            if expecting.is_empty() && WORD_END.contains(&c) {
-                break;
-            }
             match c {
-                ')' => {
-                    let want = expecting.last().copied().unwrap_or('}');
-                    return Err(format!("fish: Unexpected ')' found, expecting '{want}'"));
-                }
                 ' ' if !open.is_empty() => {
                     flush!();
                     spaced.push(parts.len());
@@ -959,14 +535,14 @@ impl Parser {
                 '"' => {
                     flush!();
                     self.i += 1;
-                    let d = self.double_quoted()?;
+                    let d = self.double_quoted(true)?;
                     if d.iter().any(|p| matches!(p, DPart::Var(_))) {
                         vars_or_seps.push(parts.len());
                     }
                     parts.push(Part::Double(d));
                 }
                 '$' => {
-                    if let Some(p) = self.dollar(!open.is_empty())? {
+                    if let Some(p) = self.dollar(!open.is_empty(), false)? {
                         flush!();
                         if let Part::Var(v) = &p {
                             vars_or_seps.push(parts.len());
@@ -983,7 +559,7 @@ impl Parser {
                 '(' => {
                     flush!();
                     self.i += 1;
-                    parts.push(self.cmd_subst()?);
+                    parts.push(self.cmd_subst(false)?);
                 }
                 '*' => {
                     flush!();
@@ -1012,14 +588,12 @@ impl Parser {
                         self.i += 1;
                     }
                     // fish has no `~+` / `~-` (zsh's PWD and OLDPWD): they stay as written
-                    if t == "~-" || (t == "~" && self.peek() == Some('+')) {
+                    // and a `~name` that is no user is plain text (`expand_home_directory`)
+                    if t == "~-" || (t == "~" && self.peek() == Some('+')) || (t != "~" && !is_user(&t[1..])) {
                         parts.push(Part::Lit(t));
                     } else {
                         parts.push(Part::Raw(t));
                     }
-                }
-                '{' if self.brace_unclosed() => {
-                    return Err("fish: Unexpected end of string, incomplete parameter expansion".to_string());
                 }
                 '{' => {
                     flush!();
@@ -1029,7 +603,7 @@ impl Parser {
                     self.i += 1;
                 }
                 '}' => match expecting.last() {
-                    None => break,
+                    None => return Err("fish: Unexpected '}' for unopened brace".to_string()),
                     Some(']') => return Err("fish: Unexpected '}' found, expecting ']'".to_string()),
                     Some(_) => {
                         expecting.pop();
@@ -1068,51 +642,60 @@ impl Parser {
         if expecting.last() == Some(&']') {
             return Err("fish: Unexpected end of string, square brackets do not match".to_string());
         }
+        // (`%self` alone is the shell's process id, `expand_percent_self`)
+        if parts.is_empty() && lit == "%self" && self.s[start] == '%' {
+            lit.clear();
+            parts.push(Part::Var(VarRef::plain("__fish_pself")));
+        }
         flush!();
         let parts = trim_brace_spaces(parts);
         let loc = parts
             .iter()
             .any(|p| matches!(p, Part::Raw(r) if r.starts_with('*')))
             .then(|| Box::new(self.loc(start, self.i)));
-        Ok((!parts.is_empty() || self.i > start).then_some(Word { parts, loc }))
+        // a command's argument ends at a NUL (`echo a\x00b` writes `a`)
+        let mut parts = parts;
+        if let Some(n) = parts.iter().position(|p| matches!(p, Part::Lit(t) if t.contains('\0'))) {
+            parts.truncate(n + 1);
+            if let Some(Part::Lit(t)) = parts.last_mut() {
+                t.truncate(t.find('\0').unwrap_or(0));
+            }
+        }
+        let error = self.index_error(&parts);
+        Ok(Word { parts, loc, error })
     }
 
-    /// At `{`: true when no `}` closes it anywhere in the rest of the input (the braces of
-    /// `{a b}` or `{a;b}` are literal text once closed, but an open one is an error).
-    fn brace_unclosed(&self) -> bool {
-        self.brace_close().is_none()
-    }
-
-    /// The index of the `}` that closes the `{` at the cursor.
-    fn brace_close(&self) -> Option<usize> {
-        let mut depth = 0i32;
-        let mut j = self.i;
-        while let Some(&c) = self.s.get(j) {
-            match c {
-                '\\' => j += 1,
-                '\'' | '"' => {
-                    j += 1;
-                    while let Some(&q) = self.s.get(j) {
-                        if q == '\\' {
-                            j += 1;
-                        } else if q == c {
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
+    /// The error of fish's `parse_slice` (src/expand.rs) for an index in the word that can
+    /// be judged before anything expands: a literal 0 (`$x[0]`, `$x[-0]`, `$x[1..0]`), text
+    /// that is no number (`$x[a]`), or an unquoted space inside a live brace group
+    /// (`{$x[1 2],z}`), which reaches it as a BRACE_SPACE.
+    fn index_error(&self, parts: &[Part]) -> Option<Box<(&'static str, Loc)>> {
+        let mut found: Vec<(Option<&[String]>, &Slice)> = Vec::new();
+        for p in parts {
+            match p {
+                Part::Var(v) => found.extend(v.slices.iter().enumerate().map(|(n, s)| (v.index.as_deref().filter(|_| n == 0), s))),
+                Part::Double(ds) => found.extend(ds.iter().flat_map(|d| match d {
+                    DPart::Var(v) => v.slices.iter().collect::<Vec<_>>(),
+                    DPart::Cmd(_, sub) => sub.slice.iter().collect(),
+                    DPart::Lit(_) => Vec::new(),
+                }).map(|s| (None, s))),
+                Part::Cmd(_, ix, sub) => found.extend(sub.slice.as_ref().map(|s| (ix.as_deref(), s))),
                 _ => {}
             }
-            j += 1;
         }
-        None
+        found.into_iter().find_map(|(toks, slice)| {
+            if slice.word.error.is_some() {
+                return slice.word.error.clone();
+            }
+            // (where a space in braces is, by the text before it)
+            if let Some(t) = toks.and_then(|t| t.iter().find(|t| t.contains(BRACE_SPACE))) {
+                let word: Vec<char> = t.chars().take_while(|c| *c != BRACE_SPACE).collect();
+                let at = self.s[slice.start..].windows(word.len().max(1)).position(|w| w == word).map_or(slice.start, |n| slice.start + n);
+                return Some(Box::new(("Invalid index value", self.loc(at, at))));
+            }
+            let (at, msg) = super::expand::parse_slice(&slice.word.text()?, 1).err()?;
+            Some(Box::new((msg, self.loc(slice.start + at, slice.start + at))))
+        })
     }
 
     /// After a backslash outside quotes: the text it stands for, or `None` for a continuation.
@@ -1278,12 +861,35 @@ impl Parser {
         }
     }
 
-    /// After the opening `"`.
-    fn double_quoted(&mut self) -> PResult<Vec<DPart>> {
+    /// The source between a function's header and its `end` (`get_function_body_source`,
+    /// src/function.rs).
+    fn function_body(&self, header: &[Span], span: Span) -> String {
+        let mut at = header.last().map_or(span.start, |h| h.end);
+        while at < span.end && !matches!(self.s[at], ';' | '\n') {
+            // (a comment ends with its line, whatever is in it)
+            let skipped = if self.s[at] == '#' { self.s[at..span.end].iter().position(|c| *c == '\n').unwrap_or(1) } else { 1 };
+            at += skipped;
+        }
+        let text = self.text(Span { start: (at + 1).min(span.end), end: span.end });
+        text.strip_suffix("end").unwrap_or(&text).to_string()
+    }
+
+    /// The text of an index inside `"…"`: only variables and `$(…)` expand in it.
+    fn quoted_slice(&mut self, span: Span) -> PResult<Word> {
+        let outer = (self.i, self.limit);
+        (self.i, self.limit) = (span.start, span.end);
+        let ds = self.double_quoted(false);
+        (self.i, self.limit) = outer;
+        Ok(Word { parts: vec![Part::Double(ds?)], ..Word::default() })
+    }
+
+    /// After the opening `"`, up to the closing one (`closed`) or the end of the text.
+    fn double_quoted(&mut self, closed: bool) -> PResult<Vec<DPart>> {
         let mut out = Vec::new();
         let mut lit = String::new();
         loop {
             match self.peek() {
+                None if !closed => break,
                 None => return Err("fish: Unexpected end of string, quotes are not balanced".to_string()),
                 Some('"') => {
                     self.i += 1;
@@ -1300,7 +906,7 @@ impl Parser {
                         self.i += 1;
                     }
                 },
-                Some('$') => match self.dollar(false)? {
+                Some('$') => match self.dollar(false, true)? {
                     Some(Part::Var(v)) => {
                         if !lit.is_empty() {
                             out.push(DPart::Lit(std::mem::take(&mut lit)));
@@ -1330,15 +936,17 @@ impl Parser {
     /// At `$`: a variable reference or `$(…)`; `None` when the `$` is a plain character.
     /// `in_brace`: the `$` is unquoted inside an open brace group, where a space in its
     /// index is a BRACE_SPACE.
-    fn dollar(&mut self, in_brace: bool) -> PResult<Option<Part>> {
+    fn dollar(&mut self, in_brace: bool, quoted: bool) -> PResult<Option<Part>> {
         let mut j = self.i + 1;
         if self.s.get(j) == Some(&'(') {
             self.i = j + 1;
-            return Ok(Some(self.cmd_subst()?));
+            return Ok(Some(self.cmd_subst(quoted)?));
         }
         let mut deref = false;
+        let mut depth = 0;
         while self.s.get(j) == Some(&'$') {
             deref = true;
+            depth += 1;
             j += 1;
         }
         let mut name = String::new();
@@ -1354,14 +962,20 @@ impl Parser {
             return Ok(None);
         }
         self.i = j;
-        let index = self.index_suffix(in_brace)?;
-        Ok(Some(Part::Var(VarRef { name, deref, index })))
+        let mut index = None;
+        let mut slices = Vec::new();
+        while slices.len() <= depth {
+            let Some((toks, slice)) = self.index_suffix(in_brace, quoted)? else { break };
+            index.get_or_insert(toks);
+            slices.push(slice);
+        }
+        Ok(Some(Part::Var(VarRef { name, deref, index, depth, slices })))
     }
 
     /// `[…]` directly after a variable name or a command substitution. With `brace_space`,
     /// a space outside any `(cmd)` in it is stored as BRACE_SPACE (the substitution's own
     /// text is replaced by its escaped output before fish unescapes the word).
-    fn index_suffix(&mut self, brace_space: bool) -> PResult<Option<Vec<String>>> {
+    fn index_suffix(&mut self, brace_space: bool, quoted: bool) -> PResult<Option<(Vec<String>, Slice)>> {
         if self.peek() != Some('[') {
             return Ok(None);
         }
@@ -1379,21 +993,33 @@ impl Parser {
                 ']' => {
                     depth -= 1;
                     if depth == 0 {
+                        let span = Span { start: self.i + 1, end: j };
+                        let at = self.loc(span.start, span.end);
+                        let word = if quoted { self.quoted_slice(span)? } else { self.word_at(span)? };
                         self.i = j + 1;
                         if brace_space {
                             body = mark_brace_spaces(&body);
                         }
                         let toks = split_index_tokens(&body);
-                        return Ok(Some(toks));
+                        return Ok(Some((toks, Slice { word, at, start: span.start })));
                     }
                     body.push(c);
                 }
-                '\n' => break,
                 _ => body.push(c),
             }
             j += 1;
         }
-        // an unmatched `[` after a name is just a character
+        // in quotes an unmatched `[` after a name is an index that has no end
+        if quoted {
+            let start = self.i + 1;
+            let limit = self.limit.min(self.s.len()).max(start);
+            let end = self.s[start..limit].iter().position(|c| *c == '"').map_or(limit, |n| start + n);
+            let word = Word { parts: vec![Part::Lit(self.s[start..end].iter().chain(['['].iter()).collect())], ..Word::default() };
+            self.i = end;
+            // (fish's error is at the character after the closing quote)
+            return Ok(Some((Vec::new(), Slice { word, at: self.loc(start, end), start: start + 1 })));
+        }
+        // elsewhere it is just a character
         Ok(None)
     }
 
@@ -1451,10 +1077,10 @@ impl Parser {
     }
 
     /// After `(`: the substitution up to its matching `)`.
-    fn cmd_subst(&mut self) -> PResult<Part> {
+    fn cmd_subst(&mut self, quoted: bool) -> PResult<Part> {
         let start = self.i;
         if !self.scan_close() {
-            return Err("fish: Unexpected end of string, parentheses do not match".to_string());
+            return Err("fish: Unexpected end of string, expecting ')'".to_string());
         }
         self.i -= 1; // back onto the `)`
         let inner: String = self.s[start..self.i].iter().collect();
@@ -1462,9 +1088,16 @@ impl Parser {
         let at = self.loc(start - 1, self.i);
         // (fish numbers the lines of a substitution from 1)
         let script = parse(&inner)?;
-        let index = self.index_suffix(false)?;
-        Ok(Part::Cmd(script, index, Box::new(Subst { at, src: inner })))
+        let (index, slice) = self.index_suffix(false, quoted)?.unzip();
+        Ok(Part::Cmd(script, index, Box::new(Subst { at, src: inner, slice })))
     }
+}
+
+/// Is there a user of this name?
+fn is_user(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else { return false };
+    // SAFETY: the name is a valid C string; only whether the result is null is looked at
+    unsafe { !libc::getpwnam(name.as_ptr()).is_null() }
 }
 
 /// fish's BRACE_SPACE (widestring/src/lib.rs): an unquoted space inside a brace group, kept
@@ -1491,26 +1124,6 @@ fn mark_brace_spaces(body: &str) -> String {
 /// neither whitespace nor a number, the expansion error "Invalid index value".
 pub fn index_has_brace_space(v: &VarRef) -> bool {
     v.index.as_ref().is_some_and(|ix| ix.iter().any(|t| t.contains(BRACE_SPACE)))
-}
-
-/// An index fish's `parse_slice` cannot read: a literal that is not a number or a `..` range
-/// (`$x[a]`, `$x[1,2]`); one that names a variable is judged by what it expands to.
-pub fn index_is_invalid(v: &VarRef) -> bool {
-    let number = |t: &str| {
-        let t = t.strip_prefix('-').unwrap_or(t);
-        t.chars().all(|c| c.is_ascii_digit())
-    };
-    v.index.as_ref().is_some_and(|ix| {
-        ix.iter().any(|t| {
-            if t.contains('(') || t.contains(BRACE_SPACE) {
-                return false;
-            }
-            if t.contains('$') {
-                return false;
-            }
-            !t.split("..").all(number)
-        })
-    })
 }
 
 /// A part inside a literal brace group gets its spaces back.

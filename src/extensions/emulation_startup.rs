@@ -780,6 +780,19 @@ pub fn fish_mode() -> bool {
     emulating() && personality() == Personality::Fish
 }
 
+/// Create the file a `${ cmd }` body is captured in with mode 0600, so the body's `>|`
+/// truncates it in place and it can be read back under any umask. ksh93, mksh and fish
+/// capture in memory and have no such failure; zsh does, so its modes are left alone.
+pub fn precreate_capture_file(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if !crate::dash_mode::korn_mode() && !fish_mode() {
+        return;
+    }
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(path).is_ok() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 /// A fish feature flag (`status test-feature NAME`), from the preamble's
 /// `__fish_feature_flags`, which holds fish's defaults with `$fish_features`
 /// applied; `default` (fish's own default) before the preamble has run.
@@ -1219,7 +1232,7 @@ fn translate_partial(src: &str) -> Result<String, String> {
 
 /// An error that means "keep reading lines" rather than "report and drop the input".
 fn needs_more_input(msg: &str) -> bool {
-    msg.ends_with("not found.") || (personality() == Personality::Fish && crate::fish::is_incomplete(msg))
+    msg.ends_with("not found.") || (personality() == Personality::Fish && crate::fish::is_incomplete())
 }
 
 thread_local! {
@@ -1394,6 +1407,19 @@ pub fn run_init_scripts() {
     if let Some(text) = take_translation_preamble() {
         let _ = crate::ported::exec::execute_script_zsh_pipeline(&text);
     }
+    source_startup_files();
+    // fish's `-C`, and every `-c` but the last (fish/cli.rs)
+    for command in crate::fish::cli::take_commands() {
+        match csh_input(&command, translate_script) {
+            Ok(text) => {
+                let _ = crate::ported::exec::execute_script_zsh_pipeline(&text);
+            }
+            Err(msg) => eprintln!("{msg}"),
+        }
+    }
+}
+
+fn source_startup_files() {
     // `-f` / `unsetopt rcs` suppresses every startup file, the same way
     // bash's `--norc` + `--noprofile` do.
     if !crate::ported::zsh_h::isset(crate::ported::zsh_h::RCS) {

@@ -15,8 +15,8 @@ enum Color {
     Rgb(u8, u8, u8),
 }
 
-/// fish's named colours, sorted by name: (name, palette index, shown by
-/// `--print-colors`).
+/// fish's named colours, sorted by name: (name, palette index, main
+/// name for that index rather than an alias of it).
 const NAMED: &[(&str, u8, bool)] = &[
     ("black", 0, true),
     ("blue", 4, true),
@@ -491,7 +491,12 @@ pub fn run(argv: &[String]) -> i32 {
             return 2;
         }
         let names: Vec<String> = if operands.is_empty() {
-            NAMED.iter().filter(|n| n.2).map(|n| n.0.to_string()).chain(std::iter::once("normal".to_string())).collect()
+            // a colour with its other names: `yellow or brown`
+            let with_aliases = |main: &(&str, u8, bool)| {
+                let aliases = NAMED.iter().filter(|n| !n.2 && n.1 == main.1).map(|n| n.0);
+                std::iter::once(main.0).chain(aliases).collect::<Vec<_>>().join(" or ")
+            };
+            NAMED.iter().filter(|n| n.2).map(with_aliases).chain(std::iter::once("normal".to_string())).collect()
         } else {
             operands
         };

@@ -6797,6 +6797,12 @@ impl ShellExecutor {
                 if let Some(rc) = self.try_registered_ffi_command(cmd, args) {
                     return Ok(rc);
                 }
+                // c:Src/exec.c:873 — `commandnotfound(arg0, args)` runs here too.
+                let mut hook_args = vec![cmd.to_string()];
+                hook_args.extend_from_slice(args);
+                if let Some(rc) = self.dispatch_function_call("command_not_found_handler", &hook_args) {
+                    return Ok(rc);
+                }
                 eprintln!("{}: command not found: {}", zerr_prefix(&sn), crate::ported::utils::nicedupstring(&cmd));
                 return Ok(127);
             }
@@ -7110,6 +7116,9 @@ impl ShellExecutor {
         // == ENOEXEC) ? 126 : 127);`. Emitted directly rather than through
         // `zerr`: C prints from the doomed child, so the parent's errflag is
         // never raised and the script continues.
+        if eno != 0 && crate::extensions::emulation_startup::fish_mode() {
+            return Ok(crate::fish::report::not_executable(eno, cmd));
+        }
         if eno != 0 {
             eprintln!(
                 "{}: {}: {}",

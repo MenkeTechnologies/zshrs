@@ -1054,6 +1054,10 @@ fn main() {
 /// decoded instead, so the byte reaches the lexer Meta-encoded.
 fn argv_strings() -> Vec<String> {
     use std::os::unix::ffi::OsStrExt;
+    // `--fish` / argv[0] `fish`: fish's options, rewritten (fish/cli.rs)
+    if let Some(argv) = zsh::fish::cli::argv() {
+        return argv;
+    }
     env::args_os()
         .map(|a| zsh::script_bytes::decode_script_bytes(a.as_bytes()))
         .collect()
@@ -1101,6 +1105,9 @@ pub fn zshrs_main() {
     // OnceLock semantics mean only the first init() call wins — must
     // scan args BEFORE calling init so the right filename is picked.
     // Default level: info. Override with ZSHRS_LOG=debug or ZSHRS_LOG=trace.
+    if let Some(status) = zsh::fish::cli::install(&argv_strings()) {
+        zsh::atexit_teardown::exit(status);
+    }
     let log_name = {
         let raw_args: Vec<String> = argv_strings();
         if raw_args.iter().any(|a| a == "--lsp") {
@@ -1582,6 +1589,7 @@ pub fn zshrs_main() {
             if p == Personality::Fish {
                 zsh::fish::builtins::register_all();
                 zsh::fish::complete::register_all();
+                zsh::fish::register_all();
                 zsh::fish::term::register_all();
                 zsh::fish::report::register_all();
             }
@@ -2810,10 +2818,13 @@ pub fn zshrs_main() {
         let script_result = if zsh::emulation_startup::translating() {
             // csh and fish text cannot take the bytecode-cache path: translate first.
             match std::fs::read_to_string(&runscript_open) {
-                Ok(src) => match csh_input(&src) {
+                Ok(src) => match csh_input_file(&src, &args[1]) {
                     Ok(text) => executor.execute_script(&text),
                     Err(msg) => {
                         eprintln!("{msg}");
+                        if zsh::emulation_startup::fish_mode() {
+                            eprintln!("warning: Error while reading file {}", args[1]);
+                        }
                         zsh::atexit_teardown::exit(zsh::emulation_startup::translation_error_status());
                     }
                 },
@@ -3188,6 +3199,22 @@ fn global_rc(name: &str) -> PathBuf {
 /// binary cannot drift from it. See that module for the per-shell table
 /// and the reference-binary runs each row was verified against.
 fn source_emulation_startup_files(
+    executor: &mut ShellExecutor,
+    is_login: bool,
+    is_interactive: bool,
+    no_rcs: bool,
+) {
+    source_emulation_files(executor, is_login, is_interactive, no_rcs);
+    // fish's `-C`, and every `-c` but the last (fish/cli.rs)
+    for command in zsh::fish::cli::take_commands() {
+        match csh_input(&command) {
+            Ok(text) => drop(executor.execute_script(&text)),
+            Err(msg) => eprintln!("{msg}"),
+        }
+    }
+}
+
+fn source_emulation_files(
     executor: &mut ShellExecutor,
     is_login: bool,
     is_interactive: bool,
@@ -3774,6 +3801,11 @@ fn process_line(line: &str, executor: &mut ShellExecutor) {
 /// (an interactive shell) goes through the same boundary.
 fn csh_input(src: &str) -> Result<String, String> {
     zsh::emulation_startup::csh_input(src, zsh::emulation_startup::translate_script)
+}
+
+/// [`csh_input`] for the script file `name`, which fish's syntax errors name.
+fn csh_input_file(src: &str, name: &str) -> Result<String, String> {
+    zsh::fish::with_source_name(name, || csh_input(src))
 }
 
 /// One line of interactive or stdin input; see `emulation_startup::csh_line`.

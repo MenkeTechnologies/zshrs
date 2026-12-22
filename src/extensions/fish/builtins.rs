@@ -3,7 +3,7 @@
 //! `contains`. Registered as native commands when `--fish` is selected, so they
 //! dispatch in-process like `cat` does.
 //!
-//! Behaviour is checked against fish 4.9: option spellings, output formats, exit
+//! Behaviour is checked against fish 4.10: option spellings, output formats, exit
 //! statuses. Regular expressions use `fancy-regex` (PCRE-style syntax, lookaround
 //! and backreferences included), which is what fish's `-r` takes.
 
@@ -12,7 +12,7 @@ use std::io::{BufRead, Read, Write};
 
 /// Register every fish command in the native-command table.
 pub fn register_all() {
-    for name in ["string", "math", "count", "contains", "path", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize"] {
+    for name in ["string", "math", "count", "contains", "path", "random", "__fish_builtin_realpath", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize", "__fish_getopt", "__fish_history_search"] {
         crate::native_cmds::register(name, move |argv| run(argv));
     }
 }
@@ -22,9 +22,28 @@ thread_local! {
     static WRITE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The manual page a `-h` or `--help` asks for, given first or after a subcommand.
+fn help_page(argv: &[String]) -> Option<String> {
+    let help = |i: usize| argv.get(i).is_some_and(|a| a == "-h" || a == "--help");
+    let name = match argv[0].as_str() {
+        "__fish_builtin_realpath" => "realpath",
+        n @ ("string" | "path" | "math" | "random" | "contains" | "set_color") => n,
+        _ => return None,
+    };
+    if help(1) {
+        return Some(name.to_string());
+    }
+    let sub = argv.get(1).filter(|s| s.bytes().all(|b| b.is_ascii_lowercase()))?;
+    (matches!(name, "string" | "path") && help(2)).then(|| if name == "string" { format!("string-{sub}") } else { name.to_string() })
+}
+
 /// Entry point: `argv[0]` names the command.
 pub fn run(argv: &[String]) -> i32 {
     WRITE_FAILED.set(false);
+    if let Some(page) = help_page(argv) {
+        let _ = crate::ported::exec::execute_script_zsh_pipeline(&format!("__fish_print_help {page}"));
+        return 0;
+    }
     let rc = run_command(argv);
     if rc == 0 && WRITE_FAILED.replace(false) { 1 } else { rc }
 }
@@ -46,18 +65,28 @@ fn run_command(argv: &[String]) -> i32 {
         "string" => string(args),
         "math" => math(args),
         "count" => count(args),
-        "__fish_test" => test(args),
+        "__fish_test" => super::test::run(args),
+        "random" => super::random::run(args),
+        "__fish_history_search" => super::history::run(args),
+        "__fish_getopt" => super::getopt::for_function(args),
+        "path" => super::path::run(args),
+        "__fish_builtin_realpath" => super::path::realpath_command(args),
         // the translation's way of setting `$?` (a function's `return`): native, as it runs
         // around nearly every command
         "__fish_ret" => args.first().and_then(|s| s.trim().parse().ok()).unwrap_or(0),
         // `__fish_ret_pipeline A B …`: a pipeline's statuses put back, `$pipestatus` becomes
         // them and the last is `$?` (what a substitution's prologue hands its body)
         "__fish_ret_pipeline" => {
+            // (`-s STATUS` first: `$?` is that one)
+            let (status, args) = match args {
+                [flag, s, rest @ ..] if flag == "-s" => (s.trim().parse().ok(), rest),
+                _ => (None, args),
+            };
             let st: Vec<i32> = args.iter().map(|s| s.trim().parse().unwrap_or(0)).collect();
-            if st.len() > 1 {
+            if st.len() > 1 || status.is_some() && !st.is_empty() {
                 PIPESTATUS_REPLAY.with(|r| *r.borrow_mut() = Some(st.clone()));
             }
-            st.last().copied().unwrap_or(0)
+            status.or(st.last().copied()).unwrap_or(0)
         }
         "set_color" => super::set_color::run(argv),
         "__fish_uvar_list" => uvar_list(args),
@@ -67,7 +96,6 @@ fn run_command(argv: &[String]) -> i32 {
             0
         }
         "contains" => contains(args),
-        "path" => path(args),
         "__fish_printf" => printf(args),
         "__fish_uvar_load" => uvar_load(),
         "__fish_history_delete" => history_delete(args),
@@ -188,33 +216,57 @@ fn inputs(operands: &[String], null_sep: bool) -> Vec<String> {
     if !operands.is_empty() {
         return operands.to_vec();
     }
-    let mut out = Vec::new();
-    let stdin = std::io::stdin();
     if null_sep {
+        let mut out = Vec::new();
         let mut buf = Vec::new();
-        let _ = stdin.lock().read_to_end(&mut buf);
+        let _ = std::io::stdin().lock().read_to_end(&mut buf);
         for chunk in buf.split(|&b| b == 0).filter(|c| !c.is_empty()) {
             out.push(String::from_utf8_lossy(chunk).into_owned());
         }
         return out;
     }
-    let mut lock = stdin.lock();
-    let mut line = String::new();
-    let mut unterminated = false;
-    while lock.read_line(&mut line).unwrap_or(0) > 0 {
-        unterminated = !line.ends_with('\n');
-        if !unterminated {
+    stdin_lines().collect()
+}
+
+/// fd 0, left open when dropped.
+struct FdZero;
+
+impl Read for FdZero {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // SAFETY: `buf` is a valid writable slice of the length passed.
+        match unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } {
+            n if n < 0 => Err(std::io::Error::last_os_error()),
+            n => Ok(n as usize),
+        }
+    }
+}
+
+/// The lines of stdin, each read when it is asked for: a quiet command that has
+/// its answer stops reading, so `yes | string match -q y` ends.
+fn stdin_lines() -> impl Iterator<Item = String> {
+    STDIN_SHAPE.with(|s| s.set(Some((0, false))));
+    // Not `std::io::stdin()`: its buffer belongs to the process, and what an early
+    // stop leaves in it would be the next command's input.
+    let mut input = std::io::BufReader::new(FdZero);
+    let mut count = 0;
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        if input.read_until(b'\n', &mut line).unwrap_or(0) == 0 {
+            return None;
+        }
+        let terminated = line.last() == Some(&b'\n');
+        if terminated {
             line.pop();
         }
-        out.push(std::mem::take(&mut line));
-    }
-    STDIN_SHAPE.with(|s| s.set(Some((out.len(), unterminated))));
-    out
+        count += 1;
+        STDIN_SHAPE.with(|s| s.set(Some((count, !terminated))));
+        Some(String::from_utf8_lossy(&line).into_owned())
+    })
 }
 
 /// `path` reads its operands from stdin when it has none, and takes NUL as the separator
 /// when asked (`-z`) or when the input contains a NUL, newline otherwise.
-fn inputs_detecting_nul(forced: bool) -> Vec<String> {
+pub(super) fn inputs_detecting_nul(forced: bool) -> Vec<String> {
     let mut buf = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut buf);
     let sep = if forced || buf.contains(&0) { 0u8 } else { b'\n' };
@@ -236,36 +288,36 @@ thread_local! {
 /// `get_performer_for_builtin`, builtins/shared/misc.rs `Arguments::new`). The translator
 /// marks such a command with `__fish_stdin=1`; otherwise stdin is not read at all, even
 /// with no operands, so `(count)` with a pipe for stdin does not wait on it.
-fn stdin_redirected() -> bool {
+pub(super) fn stdin_redirected() -> bool {
     crate::ported::params::getsparam("__fish_stdin").as_deref() == Some("1")
 }
 
 /// The strings a `string` subcommand works on. fish reads them from stdin when the
 /// command's stdin is redirected and from the operands otherwise, never both and
 /// regardless of whether there are operands (builtins/shared/misc.rs `Arguments::new`).
-fn string_inputs(operands: &[String]) -> Vec<String> {
+fn string_inputs(operands: &[String]) -> Box<dyn Iterator<Item = String> + '_> {
     if stdin_redirected() {
-        inputs(&[], false)
+        Box::new(stdin_lines())
     } else {
-        operands.to_vec()
+        Box::new(operands.iter().cloned())
     }
 }
 
-struct Out {
+pub(super) struct Out {
     quiet: bool,
     buf: Vec<u8>,
     nul: bool,
 }
 
 impl Out {
-    fn new(quiet: bool, nul: bool) -> Self {
+    pub(super) fn new(quiet: bool, nul: bool) -> Self {
         Out {
             quiet,
             buf: Vec::new(),
             nul,
         }
     }
-    fn line(&mut self, s: &str) {
+    pub(super) fn line(&mut self, s: &str) {
         self.line_bytes(s.as_bytes());
     }
     fn line_bytes(&mut self, s: &[u8]) {
@@ -280,7 +332,7 @@ impl Out {
             self.buf.pop();
         }
     }
-    fn flush(self) {
+    pub(super) fn flush(self) {
         // a reader that has gone is an error of this command (status 1), not a SIGPIPE death
         let old = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         let mut so = std::io::stdout().lock();
@@ -370,6 +422,9 @@ fn string(args: &[String]) -> i32 {
         "length" => {
             let mut any = false;
             for s in string_inputs(&o.rest) {
+                if quiet && any {
+                    break;
+                }
                 if !o.has('V') {
                     let n = s.chars().count();
                     any |= n > 0;
@@ -407,11 +462,11 @@ fn string(args: &[String]) -> i32 {
         "join" | "join0" => {
             let (sep, items): (String, Vec<String>) = if sub == "join" {
                 match o.rest.split_first() {
-                    Some((s, r)) => (s.clone(), string_inputs(r)),
+                    Some((s, r)) => (s.clone(), string_inputs(r).collect::<Vec<_>>()),
                     None => return err("string join", "missing argument"),
                 }
             } else {
-                ("\0".into(), string_inputs(&o.rest))
+                ("\0".into(), string_inputs(&o.rest).collect())
             };
             let items: Vec<String> = if o.has('n') { items.into_iter().filter(|s| !s.is_empty()).collect() } else { items };
             let joined = items.join(&sep);
@@ -547,7 +602,7 @@ fn str_sub(o: &Opts, out: &mut Out) -> i32 {
 }
 
 fn str_pad(o: &Opts, out: &mut Out) -> i32 {
-    let items = string_inputs(&o.rest);
+    let items: Vec<String> = string_inputs(&o.rest).collect();
     let fill = o.val('c').and_then(|c| c.chars().next()).unwrap_or(' ');
     let width = o
         .num('w')
@@ -574,6 +629,9 @@ fn str_trim(o: &Opts, out: &mut Out) -> i32 {
     let (left, right) = (o.has('l') || !o.has('r'), o.has('r') || !o.has('l'));
     let mut trimmed = false;
     for s in string_inputs(&o.rest) {
+        if o.has('q') && trimmed {
+            break;
+        }
         let mut t: &str = &s;
         if left {
             t = t.trim_start_matches(|c| set.contains(&c));
@@ -686,7 +744,7 @@ fn str_split(o: &Opts, out: &mut Out, nul: bool) -> i32 {
         ("\0".to_string(), items)
     } else {
         match o.rest.split_first() {
-            Some((s, r)) => (s.clone(), string_inputs(r)),
+            Some((s, r)) => (s.clone(), string_inputs(r).collect::<Vec<_>>()),
             None => return err("string split", "missing argument"),
         }
     };
@@ -803,7 +861,8 @@ fn str_match(o: &Opts, out: &mut Out) -> i32 {
     let names: Vec<String> = if regex { re.capture_names().flatten().map(str::to_string).collect() } else { Vec::new() };
     let mut first_caps: Option<Vec<Vec<String>>> = None;
     let mut matched = 0usize;
-    for s in &items {
+    for s in items {
+        let s = s.as_str();
         let mut hit = false;
         let caps_iter: Vec<fancy_regex::Captures> = if o.has('a') && regex {
             re.captures_iter(s).flatten().collect()
@@ -866,6 +925,9 @@ fn str_match(o: &Opts, out: &mut Out) -> i32 {
             matched += 1;
         } else if hit && !o.has('v') {
             matched += 1;
+        }
+        if o.has('q') && matched > 0 {
+            break;
         }
     }
     let vals = first_caps.unwrap_or_else(|| vec![Vec::new(); names.len()]);
@@ -1066,7 +1128,8 @@ fn str_replace(o: &Opts, out: &mut Out) -> i32 {
         fancy_regex::RegexBuilder::new(&p).find_not_empty(true).build().ok()
     });
     let mut replace_count = 0usize;
-    for s in &items {
+    for s in items {
+        let s = s.as_str();
         let replaced = match &re {
             // an empty literal pattern replaces nothing
             None if pat.is_empty() => None,
@@ -1244,7 +1307,7 @@ fn str_shorten(o: &Opts, out: &mut Out) -> i32 {
             Err(_) => return err("string shorten", &format!("Invalid max value '{v}'")),
         },
     };
-    let items = string_inputs(&o.rest);
+    let items: Vec<String> = string_inputs(&o.rest).collect();
     if max == Some(0) {
         for s in &items {
             out.line(s);
@@ -1310,12 +1373,13 @@ fn str_shorten(o: &Opts, out: &mut Out) -> i32 {
             }
             continue;
         }
-        // keep the start: as many characters as fit with the ellipsis, or all of them. An
-        // escape sequence at the very end steps past the end, so the line counts as cut
-        // and gets the ellipsis, as in fish.
+        // keep the start: as many characters as fit with the ellipsis, or all of them
         let (mut pos, mut width) = (0usize, 0usize);
         while width <= ourmax && pos < line.len() {
             pos += skip_escapes(&line, pos);
+            if pos >= line.len() {
+                break;
+            }
             let w = visible_char_width(char_at(&line, pos));
             if w <= 0 || width + w as usize + ell_width <= ourmax {
                 width = width.saturating_add_signed(w);
@@ -1326,6 +1390,9 @@ fn str_shorten(o: &Opts, out: &mut Out) -> i32 {
                 let mut pos2 = pos + 1;
                 while pos2 < line.len() {
                     pos2 += skip_escapes(&line, pos2);
+                    if pos2 >= line.len() {
+                        break;
+                    }
                     width2 = width2.saturating_add_signed(visible_char_width(char_at(&line, pos2)));
                     pos2 += 1;
                 }
@@ -2150,190 +2217,6 @@ fn history_delete(args: &[String]) -> i32 {
 
 // ---- path ------------------------------------------------------------------------
 
-/// Lexical normalisation: `//`, `.` and `..` collapsed, no filesystem access.
-fn normalize(p: &str) -> String {
-    let abs = p.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in p.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if stack.last().is_some_and(|l| *l != "..") {
-                    stack.pop();
-                } else if !abs {
-                    stack.push("..");
-                }
-            }
-            s => stack.push(s),
-        }
-    }
-    let joined = stack.join("/");
-    match (abs, joined.is_empty()) {
-        (true, _) => format!("/{joined}"),
-        (false, true) => ".".into(),
-        (false, false) => joined,
-    }
-}
-
-fn base_name(p: &str) -> String {
-    let t = p.trim_end_matches('/');
-    if t.is_empty() {
-        return if p.is_empty() { String::new() } else { "/".into() };
-    }
-    t.rsplit('/').next().unwrap_or(t).to_string()
-}
-
-fn dir_name(p: &str) -> String {
-    let t = p.trim_end_matches('/');
-    if t.is_empty() {
-        return if p.is_empty() { ".".into() } else { "/".into() };
-    }
-    match t.rfind('/') {
-        None => ".".into(),
-        Some(0) => "/".into(),
-        Some(i) => t[..i].trim_end_matches('/').to_string(),
-    }
-}
-
-/// `.ext` of the final component; a leading dot alone is not an extension.
-fn extension(p: &str) -> String {
-    let b = base_name(p);
-    match b.rfind('.') {
-        Some(i) if i > 0 => b[i..].to_string(),
-        _ => String::new(),
-    }
-}
-
-fn path(args: &[String]) -> i32 {
-    let Some(sub) = args.first() else {
-        return err("path", "missing subcommand");
-    };
-    let long = [("quiet", 'q'), ("invert", 'v'), ("reverse", 'r'), ("null-in", 'z'), ("null-out", 'Z'), ("type", 't'), ("perm", 'p'), ("key", 'k'), ("relative", 'R')];
-    let o = match parse_opts(&args[1..], "tpk", &long) {
-        Ok(o) => o,
-        Err(e) => return err(&format!("path {sub}"), &e),
-    };
-    let mut out = Out::new(o.has('q'), o.has('Z'));
-    // path.rs `parse_opts`: with stdin redirected, operands past the subcommand's own one are
-    // too many, and the paths come from stdin
-    let leading = usize::from(sub == "change-extension");
-    if stdin_redirected() && o.rest.len() > leading {
-        return err(&format!("path {sub}"), "too many arguments");
-    }
-    let items = if stdin_redirected() { inputs_detecting_nul(o.has('z')) } else { o.rest.clone() };
-    let status = match sub.as_str() {
-        "basename" | "dirname" | "extension" | "normalize" | "resolve" => {
-            let mut any = false;
-            for p in &items {
-                let r = match sub.as_str() {
-                    "basename" => {
-                        let b = base_name(p);
-                        let ext = extension(p);
-                        if o.has('E') { b[..b.len() - ext.len()].to_string() } else { b }
-                    }
-                    "dirname" => dir_name(p),
-                    "extension" => extension(p),
-                    "normalize" => normalize(p),
-                    _ => std::fs::canonicalize(p)
-                        .map(|c| c.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| normalize(&format!("{}/{p}", std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default()).replace("//", "/"))),
-                };
-                any |= sub != "extension" || !r.is_empty();
-                out.line(&r);
-            }
-            i32::from(!any)
-        }
-        "mtime" => {
-            use std::os::unix::fs::MetadataExt;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            let mut any = false;
-            for p in &items {
-                if let Ok(m) = std::fs::metadata(p) {
-                    let t = m.mtime();
-                    out.line(&(if o.has('R') { now - t } else { t }).to_string());
-                    any = true;
-                }
-            }
-            i32::from(!any)
-        }
-        "change-extension" => {
-            let Some((ext, paths)) = o.rest.split_first() else {
-                return err("path change-extension", "missing argument");
-            };
-            // (path.rs `path_change_extension`: status 1 when there was no path)
-            let paths = if stdin_redirected() { items.clone() } else { paths.to_vec() };
-            for p in &paths {
-                let e = extension(p);
-                let stem = &p[..p.len() - e.len()];
-                let dot = if ext.is_empty() || ext.starts_with('.') { "" } else { "." };
-                out.line(&format!("{stem}{dot}{ext}"));
-            }
-            i32::from(paths.is_empty())
-        }
-        "filter" | "is" => {
-            let mut passed = 0usize;
-            for p in &items {
-                let meta = std::fs::symlink_metadata(p);
-                let full = std::fs::metadata(p);
-                let mut ok = meta.is_ok();
-                if let Some(types) = o.val('t') {
-                    ok = types.split(',').any(|t| match t {
-                        "file" => full.as_ref().is_ok_and(|m| m.is_file()),
-                        "dir" => full.as_ref().is_ok_and(|m| m.is_dir()),
-                        "link" => meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()),
-                        _ => false,
-                    });
-                }
-                if ok {
-                    if let Some(perms) = o.val('p') {
-                        ok = perms.split(',').all(|perm| {
-                            let bit = match perm {
-                                "read" => libc::R_OK,
-                                "write" => libc::W_OK,
-                                "exec" => libc::X_OK,
-                                _ => return false,
-                            };
-                            std::ffi::CString::new(p.as_str()).is_ok_and(|c| unsafe { libc::access(c.as_ptr(), bit) } == 0)
-                        });
-                    }
-                }
-                if ok != o.has('v') {
-                    passed += 1;
-                    if sub == "filter" {
-                        out.line(p);
-                    }
-                }
-            }
-            if sub == "is" {
-                i32::from(passed != items.len() || items.is_empty())
-            } else {
-                i32::from(passed == 0)
-            }
-        }
-        "sort" => {
-            let key = o.val('k').unwrap_or("path");
-            let mut v = items;
-            v.sort_by_key(|p| match key {
-                "basename" => base_name(p),
-                "dirname" => dir_name(p),
-                _ => p.clone(),
-            });
-            if o.has('r') {
-                v.reverse();
-            }
-            for p in &v {
-                out.line(p);
-            }
-            i32::from(v.is_empty())
-        }
-        other => return err("path", &format!("{other}: invalid subcommand")),
-    };
-    out.flush();
-    status
-}
-
 // ---- count / contains ------------------------------------------------------------
 
 /// count.rs: the arguments, plus the lines of a redirected stdin that end in a newline
@@ -2380,52 +2263,30 @@ fn contains(args: &[String]) -> i32 {
 // ---- math ------------------------------------------------------------------------
 
 fn math(args: &[String]) -> i32 {
-    let o = match parse_opts_math(args) {
-        Ok(o) => o,
+    let (o, operands) = match MathOpts::parse(args) {
+        Ok(parsed) => parsed,
         Err(e) => return err("math", &e),
     };
-    // math.rs: a scale is `max` or 0 to 15, a base is hex or octal (16, 8), and a scale
-    // other than 0 only goes with base 10
-    let scale_opt = match o.val('s') {
-        None => None,
-        Some("max") => Some(15),
-        Some(v) => match v.parse::<i64>() {
-            Ok(n) if (0..=15).contains(&n) => Some(n as usize),
-            _ => {
-                eprintln!("math: {v}: invalid scale");
-                return 2;
-            }
-        },
-    };
-    if let Some(b) = o.val('b') {
-        if !matches!(b, "hex" | "16" | "octal" | "8") {
-            eprintln!("math: {b}: invalid base value");
-            return 2;
-        }
-        if scale_opt.is_some_and(|n| n != 0) {
-            eprintln!("math: invalid option combination, non-zero scale value only valid for base 10");
-            return 2;
-        }
-    }
     // math.rs: the operands, or the lines of a redirected stdin instead, joined by spaces
-    let expr = if stdin_redirected() { inputs(&[], false).join(" ") } else { o.rest.join(" ") };
+    let expr = if stdin_redirected() { inputs(&[], false).join(" ") } else { operands.join(" ") };
     if expr.is_empty() {
         eprintln!("math: expected >= 1 arguments; got 0");
         return 1;
     }
     match eval_math(&expr) {
         Ok(v) => {
-            let scale = scale_opt.unwrap_or(6);
-            match format_math(v, scale, o.val('b')) {
-                Some(s) => {
-                    println!("{s}");
-                    0
-                }
-                None => {
-                    eprintln!("math: Error: Result magnitude is too large\n'{expr}'");
-                    1
-                }
-            }
+            let wrong = if v.is_infinite() {
+                "Result is infinite"
+            } else if v.is_nan() {
+                "Result is not a number"
+            } else if v.abs() >= 9_007_199_254_740_992.0 {
+                "Result magnitude is too large"
+            } else {
+                println!("{}", o.format(v));
+                return 0;
+            };
+            eprintln!("math: Error: {wrong}\n'{expr}'\n");
+            1
         }
         Err((e, col, len)) => {
             let carets = if len > 1 { format!("^{}^", "~".repeat(len - 2)) } else { "^".to_string() };
@@ -2435,76 +2296,92 @@ fn math(args: &[String]) -> i32 {
     }
 }
 
-/// `math` takes `-s N`, `-b BASE` and `-m MODE` ahead of the expression, but a leading
-/// `-` in the expression itself (`math -1 \* 3`) must stay part of it.
-fn parse_opts_math(args: &[String]) -> Result<Opts, String> {
-    let mut o = Opts::default();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let take = |i: &mut usize| -> Result<String, String> {
-            *i += 1;
-            args.get(*i).cloned().ok_or(format!("{a}: option requires an argument"))
-        };
-        match a {
-            "-s" | "--scale" => {
-                let v = take(&mut i)?;
-                o.vals.insert('s', v);
-            }
-            "-b" | "--base" => {
-                let v = take(&mut i)?;
-                o.vals.insert('b', v);
-            }
-            "-m" | "--scale-mode" => {
-                let _ = take(&mut i)?;
-            }
-            "--" => {
-                i += 1;
-                break;
-            }
-            s if s.starts_with("--scale=") => {
-                o.vals.insert('s', s["--scale=".len()..].to_string());
-            }
-            s if s.starts_with("--base=") => {
-                o.vals.insert('b', s["--base=".len()..].to_string());
-            }
-            s if s.starts_with("-s") && s[2..].chars().all(|c| c.is_ascii_digit()) && s.len() > 2 => {
-                o.vals.insert('s', s[2..].to_string());
-            }
-            _ => break,
-        }
-        i += 1;
-    }
-    o.rest = args[i..].to_vec();
-    Ok(o)
+/// How `math` prints its result.
+struct MathOpts {
+    /// Digits after the point.
+    scale: usize,
+    /// 10, 16 or 8.
+    base: u32,
+    /// `--scale-mode`: what brings the value to the scale. By default printing rounds
+    /// it, and a scale of 0 truncates.
+    mode: Option<fn(f64) -> f64>,
 }
 
-fn format_math(v: f64, scale: usize, base: Option<&str>) -> Option<String> {
-    if v.is_nan() || v.is_infinite() {
-        return Some(v.to_string().to_lowercase());
-    }
-    if v.abs() >= 9_007_199_254_740_992.0 {
-        return None;
-    }
-    // beyond 2^52 a double has no fraction digits left
-    let v = if v.abs() >= 4_503_599_627_370_496.0 { v.round() } else { v };
-    if let Some(b) = base {
-        let n = v.trunc() as i64;
-        return Some(match b {
-            "hex" | "16" => format!("{}0x{:x}", if n < 0 { "-" } else { "" }, n.unsigned_abs()),
-            "octal" | "8" => format!("{}0{:o}", if n < 0 { "-" } else { "" }, n.unsigned_abs()),
-            _ => n.to_string(),
+impl MathOpts {
+    /// The options and the expression's words. An unknown option is the start of the
+    /// expression, which may begin with a minus sign.
+    fn parse(args: &[String]) -> Result<(MathOpts, Vec<String>), String> {
+        let mut o = MathOpts { scale: 6, base: 10, mode: None };
+        let mut scale_given = false;
+        let long = [("scale", 's', true), ("base", 'b', true), ("help", 'h', false), ("scale-mode", 'm', true)];
+        let parsed = super::getopt::getopt(args, "hs:b:m:", &long, false, |letter, value, _| {
+            match letter {
+                's' => {
+                    scale_given = true;
+                    o.scale = match value.as_str() {
+                        "max" => 15,
+                        v => v.trim().parse().ok().filter(|n| *n <= 15).ok_or(format!("{v}: invalid scale"))?,
+                    }
+                }
+                'm' => {
+                    o.mode = Some(match value.as_str() {
+                        "truncate" | "trunc" => f64::trunc,
+                        "round" => f64::round,
+                        "floor" => f64::floor,
+                        "ceiling" | "ceil" => f64::ceil,
+                        v => return Err(format!("{v}: invalid mode")),
+                    })
+                }
+                'b' => {
+                    o.base = match value.as_str() {
+                        "hex" | "16" => 16,
+                        "octal" | "8" => 8,
+                        v => return Err(format!("{v}: invalid base value")),
+                    }
+                }
+                _ => {}
+            }
+            Ok(true)
         });
+        let operands = match parsed {
+            Ok(operands) => operands,
+            Err(e) => {
+                let unknown = e.strip_suffix(": unknown option");
+                let start = unknown.and_then(|u| args.iter().position(|a| a == u)).ok_or(e)?;
+                args[start..].to_vec()
+            }
+        };
+        if scale_given && o.scale != 0 && o.base != 10 {
+            return Err("invalid option combination, non-zero scale value only valid for base 10".into());
+        }
+        Ok((o, operands))
     }
-    if scale == 0 {
-        return Some((v.trunc() as i64).to_string());
+
+    /// math.rs `format_double`.
+    fn format(&self, v: f64) -> String {
+        let sign = if v.is_sign_negative() { "-" } else { "" };
+        let whole = v.trunc().abs() as u64;
+        match self.base {
+            16 => return format!("{sign}0x{whole:x}"),
+            // (not 00)
+            8 if whole == 0 => return "0".into(),
+            8 => return format!("{sign}0{whole:o}"),
+            _ => {}
+        }
+        let power = 10f64.powi(self.scale as i32);
+        let scaled = v * power;
+        let scaled = match self.mode {
+            Some(mode) => mode(scaled),
+            None if self.scale == 0 => scaled.trunc(),
+            None => scaled,
+        };
+        if self.scale == 0 {
+            return format!("{scaled:.0}");
+        }
+        let digits = self.scale;
+        let s = format!("{:.digits$}", scaled / power);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
-    if v.fract() == 0.0 {
-        return Some((v as i64).to_string());
-    }
-    let s = format!("{v:.scale$}");
-    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    Some(if s == "-0" || s.is_empty() { "0".into() } else { s })
 }
 
 struct MathParser<'a> {
@@ -2772,8 +2649,10 @@ fn math_fn(name: &str, a: &[f64]) -> Result<f64, String> {
 mod tests {
     use super::*;
 
+    const MATH: MathOpts = MathOpts { scale: 6, base: 10, mode: None };
+
     fn m(src: &str) -> String {
-        format_math(eval_math(src).unwrap(), 6, None).unwrap()
+        MATH.format(eval_math(src).unwrap())
     }
 
     #[test]
@@ -2788,8 +2667,8 @@ mod tests {
         assert_eq!(m("max 1,5,3"), "5");
         assert_eq!(m("1 + 2 * 3"), "7");
         assert_eq!(m("10 % 3"), "1");
-        assert_eq!(format_math(3.5, 0, None).unwrap(), "3");
-        assert_eq!(format_math(255.0, 6, Some("hex")).unwrap(), "0xff");
+        assert_eq!(MathOpts { scale: 0, ..MATH }.format(3.5), "3");
+        assert_eq!(MathOpts { base: 16, ..MATH }.format(255.0), "0xff");
         assert!(eval_math("5 / 0").is_err());
     }
 
@@ -2821,212 +2700,6 @@ mod tests {
 fn next_token_len(s: &str) -> usize {
     let word = s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).unwrap_or(s.len());
     if word > 0 { word } else { s.chars().next().map_or(0, char::len_utf8) }
-}
-
-// ---- test --------------------------------------------------------------------------
-
-/// A node of fish's `test` expression.
-enum TestExpr {
-    Str(String),
-    Unary(String, String),
-    Binary(String, String, String),
-    Not(Box<TestExpr>),
-    And(Box<TestExpr>, Box<TestExpr>),
-    Or(Box<TestExpr>, Box<TestExpr>),
-}
-
-struct TestParser<'a> {
-    toks: &'a [String],
-    i: usize,
-}
-
-const TEST_UNARY: &str = "-b -c -d -e -f -G -g -h -k -L -O -p -r -S -s -t -u -w -x -n -z";
-const TEST_BINARY: &str = "= == != -eq -ne -gt -ge -lt -le -nt -ot -ef";
-
-impl TestParser<'_> {
-    fn peek(&self) -> Option<&str> {
-        self.toks.get(self.i).map(String::as_str)
-    }
-    fn or(&mut self) -> Result<TestExpr, String> {
-        let mut l = self.and()?;
-        while self.peek() == Some("-o") {
-            self.i += 1;
-            l = TestExpr::Or(Box::new(l), Box::new(self.and()?));
-        }
-        Ok(l)
-    }
-    fn and(&mut self) -> Result<TestExpr, String> {
-        let mut l = self.not()?;
-        while self.peek() == Some("-a") {
-            self.i += 1;
-            l = TestExpr::And(Box::new(l), Box::new(self.not()?));
-        }
-        Ok(l)
-    }
-    fn not(&mut self) -> Result<TestExpr, String> {
-        if self.peek() == Some("!") && self.toks.len() > self.i + 1 {
-            self.i += 1;
-            return Ok(TestExpr::Not(Box::new(self.not()?)));
-        }
-        self.primary()
-    }
-    fn primary(&mut self) -> Result<TestExpr, String> {
-        let Some(t) = self.peek().map(str::to_string) else {
-            return Err(format!("Missing argument at index {}", self.i + 1));
-        };
-        if t == "(" {
-            self.i += 1;
-            let e = self.or()?;
-            if self.peek() != Some(")") {
-                return Err(format!("Missing argument at index {}", self.i + 1));
-            }
-            self.i += 1;
-            return Ok(e);
-        }
-        let left = self.toks.get(self.i + 1).map(String::as_str);
-        let right = self.toks.get(self.i + 2).map(String::as_str);
-        // a binary operator in the middle wins over everything else: `test = = =`
-        if let Some(op) = left.filter(|o| TEST_BINARY.split(' ').any(|b| b == *o)) {
-            let Some(r) = right else {
-                return Err(format!("Missing argument at index {}", self.i + 3));
-            };
-            let e = TestExpr::Binary(op.to_string(), t, r.to_string());
-            self.i += 3;
-            return Ok(e);
-        }
-        if TEST_UNARY.split(' ').any(|u| u == t) {
-            // `test -n` alone is the string "-n"
-            if let Some(arg) = left {
-                let e = TestExpr::Unary(t, arg.to_string());
-                self.i += 2;
-                return Ok(e);
-            }
-        }
-        self.i += 1;
-        Ok(TestExpr::Str(t))
-    }
-}
-
-fn test_number(s: &str) -> Result<f64, String> {
-    let t = s.trim();
-    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"));
-    let v = match hex {
-        Some(h) => i64::from_str_radix(h, 16).ok().map(|n| n as f64),
-        None => t.parse::<f64>().ok().filter(|v| v.is_finite()),
-    };
-    v.ok_or_else(|| format!("Argument is not a number: '{s}'"))
-}
-
-fn test_file(op: &str, path: &str) -> bool {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-    let meta = std::fs::metadata(path);
-    let lmeta = || std::fs::symlink_metadata(path);
-    let access = |mode| {
-        std::ffi::CString::new(path).is_ok_and(|c| unsafe { libc::access(c.as_ptr(), mode) } == 0)
-    };
-    match op {
-        "-e" => meta.is_ok(),
-        "-f" => meta.is_ok_and(|m| m.is_file()),
-        "-d" => meta.is_ok_and(|m| m.is_dir()),
-        "-L" | "-h" => lmeta().is_ok_and(|m| m.file_type().is_symlink()),
-        "-p" => meta.is_ok_and(|m| m.file_type().is_fifo()),
-        "-S" => meta.is_ok_and(|m| m.file_type().is_socket()),
-        "-b" => meta.is_ok_and(|m| m.file_type().is_block_device()),
-        "-c" => meta.is_ok_and(|m| m.file_type().is_char_device()),
-        "-s" => meta.is_ok_and(|m| m.len() > 0),
-        "-r" => access(libc::R_OK),
-        "-w" => access(libc::W_OK),
-        "-x" => access(libc::X_OK),
-        "-u" => meta.is_ok_and(|m| m.permissions().mode() & 0o4000 != 0),
-        "-g" => meta.is_ok_and(|m| m.permissions().mode() & 0o2000 != 0),
-        "-k" => meta.is_ok_and(|m| m.permissions().mode() & 0o1000 != 0),
-        "-O" => meta.is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }),
-        "-G" => meta.is_ok_and(|m| m.gid() == unsafe { libc::getegid() }),
-        "-t" => path.parse::<i32>().is_ok_and(|fd| unsafe { libc::isatty(fd) } == 1),
-        _ => false,
-    }
-}
-
-fn test_eval(e: &TestExpr) -> Result<bool, String> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(match e {
-        TestExpr::Str(s) => !s.is_empty(),
-        TestExpr::Not(x) => !test_eval(x)?,
-        TestExpr::And(a, b) => test_eval(a)? && test_eval(b)?,
-        TestExpr::Or(a, b) => test_eval(a)? || test_eval(b)?,
-        TestExpr::Unary(op, arg) => match op.as_str() {
-            "-n" => !arg.is_empty(),
-            "-z" => arg.is_empty(),
-            _ => test_file(op, arg),
-        },
-        TestExpr::Binary(op, a, b) => match op.as_str() {
-            "=" | "==" => a == b,
-            "!=" => a != b,
-            "-nt" | "-ot" => {
-                let (ma, mb) = (std::fs::metadata(a), std::fs::metadata(b));
-                match (ma, mb) {
-                    (Ok(x), Ok(y)) if op == "-nt" => x.mtime() > y.mtime() || (x.mtime() == y.mtime() && x.mtime_nsec() > y.mtime_nsec()),
-                    (Ok(x), Ok(y)) => x.mtime() < y.mtime() || (x.mtime() == y.mtime() && x.mtime_nsec() < y.mtime_nsec()),
-                    (Ok(_), Err(_)) => op == "-nt",
-                    (Err(_), Ok(_)) => op == "-ot",
-                    _ => false,
-                }
-            }
-            "-ef" => match (std::fs::metadata(a), std::fs::metadata(b)) {
-                (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-                _ => false,
-            },
-            _ => {
-                let (x, y) = (test_number(a)?, test_number(b)?);
-                match op.as_str() {
-                    "-eq" => x == y,
-                    "-ne" => x != y,
-                    "-gt" => x > y,
-                    "-ge" => x >= y,
-                    "-lt" => x < y,
-                    _ => x <= y,
-                }
-            }
-        },
-    })
-}
-
-/// fish's `test` / `[`: its own grammar (numbers may be floats or hex, `-n` alone is a
-/// string, errors are status 2), not zsh's.
-fn test(args: &[String]) -> i32 {
-    let mut toks = args;
-    if toks.first().is_some_and(|a| a == "--bracket") {
-        toks = &toks[1..];
-        if toks.last().map(String::as_str) != Some("]") {
-            eprintln!("[: the last argument must be ']'");
-            return 2;
-        }
-        toks = &toks[..toks.len() - 1];
-    }
-    if toks.is_empty() {
-        return 2;
-    }
-    let mut p = TestParser { toks, i: 0 };
-    // a malformed expression is status 1, a value that is no number status 2
-    let expr = match p.or() {
-        Ok(e) if p.i < toks.len() => Err(format!("unexpected argument at index {}: '{}'", p.i + 1, toks[p.i])),
-        other => other,
-    };
-    let expr = match expr {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("test: {e}");
-            return 1;
-        }
-    };
-    match test_eval(&expr) {
-        Ok(true) => 0,
-        Ok(false) => 1,
-        Err(e) => {
-            eprintln!("test: {e}");
-            2
-        }
-    }
 }
 
 /// fish `expand_escape_variable` (expand.rs:229): a variable's elements as `set`
