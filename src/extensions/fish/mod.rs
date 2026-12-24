@@ -16,8 +16,11 @@
 //! A script is parsed whole before anything runs, as fish does: a syntax error
 //! anywhere prevents the first command from executing.
 
+pub mod abbr;
+mod argparse;
 pub mod builtins;
 pub mod cli;
+mod commandline;
 pub mod complete;
 pub mod emit;
 pub mod expand;
@@ -26,15 +29,20 @@ pub mod pager;
 mod path;
 pub mod parse;
 mod random;
+mod read;
+mod string_args;
 pub mod jobs;
 mod function;
 pub mod report;
 pub mod highlight;
+mod math;
 mod history;
+mod indent;
 pub mod set_color;
 pub mod setcmd;
 pub mod syntax;
 pub mod term;
+mod ulimit;
 mod test;
 
 /// The platform this shell was built for, as `status build-info` names it.
@@ -88,7 +96,9 @@ pub fn with_source_name<T>(name: &str, f: impl FnOnce() -> T) -> T {
 pub fn translate(src: &str) -> Result<String, String> {
     UNFINISHED.with(|u| u.set(false));
     let chars: Vec<char> = src.chars().collect();
-    if let Err(e) = syntax::check(&chars) {
+    let evaluated = EVAL.with(std::cell::Cell::get).is_some();
+    // (whether a loop is around an `eval` is known when it runs)
+    if let Err(e) = syntax::check_in(&chars, evaluated) {
         UNFINISHED.with(|u| u.set(e.incomplete));
         let prefix = match (SOURCE_NAME.with(|n| n.borrow().clone()), e.at) {
             (Some(file), Some((at, _))) => {
@@ -108,7 +118,9 @@ pub fn translate(src: &str) -> Result<String, String> {
     emitter.events = emit::has_deferred_events(src);
     emitter.eval = EVAL.with(std::cell::Cell::take);
     emitter.plain_top |= emitter.eval.is_some();
+    emitter.loops = usize::from(LOOP.with(std::cell::Cell::take));
     emit::note_path_flags(src);
+    emit::note_ifs(src);
     // `eval` text sees the locals of the code that runs it
     let pairs = LOCALS.with(|l| l.borrow().clone());
     if !pairs.is_empty() {
@@ -157,6 +169,8 @@ pub fn is_incomplete() -> bool {
 fn run_translate(argv: &[String]) -> i32 {
     let arg = |i: usize| argv.get(i).cloned().unwrap_or_default();
     let (from_file, operand) = (arg(1) == "source", arg(2));
+    // (`source`, or `.`)
+    let cmd = report::var("__fish_srccmd");
     let src = if !from_file {
         operand.clone()
     } else {
@@ -173,16 +187,24 @@ fn run_translate(argv: &[String]) -> i32 {
             Err(e) => {
                 let why = e.to_string();
                 let why = why.split(" (os error").next().unwrap_or("");
-                eprintln!("source: Error encountered while sourcing file '{operand}':\nsource: {why}");
+                if e.kind() == std::io::ErrorKind::IsADirectory {
+                    eprintln!("error: Unable to read input file: {why}\n{cmd}: Error while reading file '{operand}'");
+                } else {
+                    eprintln!("{cmd}: Error encountered while sourcing file '{operand}':\n{cmd}: {why}\n");
+                }
                 return 1;
             }
         }
     };
+    if from_file {
+        report::note_read(&operand);
+    }
     let outer_mode = SOURCE_MODE.swap(from_file, std::sync::atomic::Ordering::Relaxed);
     let locals = arg(3);
     if !from_file {
         let n = EVALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         EVAL.with(|e| e.set(Some(n)));
+        LOOP.with(|l| l.set(arg(4) == "1"));
     }
     LOCALS.with(|l| *l.borrow_mut() = locals);
     let file = if from_file { operand.clone() } else { report::var("__fish_file") };
@@ -191,7 +213,8 @@ fn run_translate(argv: &[String]) -> i32 {
     set_source_mode(outer_mode);
     match result {
         Ok(text) => {
-            // (a local the text declares belongs to the code that runs the `eval`)
+            // (a local the text declares belongs to the code that runs the `eval`, and its
+            // `return` or `break` leaves that code's function or loop)
             let inline = !from_file && EVAL_LOCALS.with(std::cell::Cell::take);
             crate::ported::params::setsparam(if inline { "__fish_evi" } else { "__fish_tr" }, &text);
             0
@@ -199,7 +222,7 @@ fn run_translate(argv: &[String]) -> i32 {
         Err(msg) if from_file => {
             report::shell_stderr(&format!("{msg}\n{}", report::stack_trace()));
             let name = if operand == "-" { "<stdin>" } else { &operand };
-            eprintln!("source: Error while reading file '{name}'");
+            eprintln!("{cmd}: Error while reading file '{name}'");
             1
         }
         Err(msg) => {
@@ -215,6 +238,8 @@ static EVALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 thread_local! {
     /// The number of the `eval` whose text is translated next.
     static EVAL: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether that `eval` is in a loop.
+    static LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the last text translated declares a local at its top level.
     static EVAL_LOCALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The caller's local variables, which `eval`'s text may name: `NAME PARAM …`.
@@ -223,7 +248,9 @@ thread_local! {
 
 pub fn register_all() {
     crate::native_cmds::register("__fish_translate", |argv| run_translate(argv));
+    abbr::register_all();
     expand::register_all();
+    crate::native_cmds::register("__fish_readn", |argv| read::run(argv));
     crate::native_cmds::register("__fish_free", |argv| free_params(&argv[1..]));
 }
 
@@ -348,7 +375,7 @@ fn env_fixups() -> String {
         for (k, _) in env.iter() {
             if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && emit::is_imported_pathvar(k) {
                 out.push_str(&format!(
-                    "__fish_v=\"${{{k}}}\"; unset {k}; typeset -gxT {k} __fx_{k} ':'; __fx_{k}=(\"${{(@s.:.)__fish_v}}\"); unset __fish_v\n"
+                    "__fish_v=\"${{{k}}}\"; builtin unset {k}; typeset -gxT {k} __fx_{k} ':'; __fx_{k}=(\"${{(@s.:.)__fish_v}}\"); builtin unset __fish_v\n"
                 ));
             }
         }
@@ -359,7 +386,7 @@ fn env_fixups() -> String {
         if let Some(v) = inherited_value(k) {
             let (sep, value) = if emit::is_auto_pathvar(k) { (':', "(@s.:.)") } else { (' ', "") };
             out.push_str(&format!(
-                "__fish_v='{}'; __fish_free {k}; typeset -gxT {k} __fx_{k} '{sep}'; __fx_{k}=(\"${{{value}__fish_v}}\"); unset __fish_v\n",
+                "__fish_v='{}'; __fish_free {k}; typeset -gxT {k} __fx_{k} '{sep}'; __fx_{k}=(\"${{{value}__fish_v}}\"); builtin unset __fish_v\n",
                 v.replace('\'', "'\\''")
             ));
         }
@@ -375,7 +402,7 @@ fn env_fixups() -> String {
     // (zsh always has these two lists)
     for (list, k) in [("cdpath", "CDPATH"), ("manpath", "MANPATH")] {
         if inherited_value(k).is_none() {
-            out.push_str(&format!("unset {list}\n"));
+            out.push_str(&format!("builtin unset {list}\n"));
         }
     }
     out.push_str(&format!("__fish_virt_hostname=('{}')\n", system_hostname().replace('\'', "'\\''")));
@@ -392,7 +419,7 @@ fn env_fixups() -> String {
         .and_then(|env| env.iter().find(|(k, _)| k == "SHLVL").map(|(_, v)| v.clone()));
     match shlvl {
         Some(v) => out.push_str(&format!("[[ -o interactive ]] || SHLVL='{}'\n", v.replace('\'', "'\\''"))),
-        None => out.push_str("[[ -o interactive ]] || unset SHLVL\n"),
+        None => out.push_str("[[ -o interactive ]] || builtin unset SHLVL\n"),
     }
     out.push_str("[[ -n ${USER-} ]] && typeset -gx USER\n:\n"); // (ends with status 0)
     out
@@ -435,8 +462,8 @@ mod tests {
         let entry = "__fish_frame function f \"${(j: :)pipestatus}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn=f __fish_xerr=0\n__fish_ret $__fish_fs\n";
         assert_eq!(t("function f\nset -l z 1\nset -g w 2\nend"), format!("function f {{\n{entry}{{ __fish_ss=$?; local -a _fl1_z=(1) && __fish_ret $__fish_ss; }}\n{{ __fish_ss=$?; typeset -ga w=(2) && __fish_ret $__fish_ss; }}\n}}\n__fish_gset[f]=1\n__fish_fnsrc[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnlines[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnline[f]=1; __fish_fnfile[f]=\"${{__fish_srcfile:-$__fish_file}}\"\n__fish_fndesc[f]=''\n__fish_fnshadow[f]=''\n__fish_forget_events f"));
         // an exported list stays a list: the exported scalar is tied to the array __fx_NAME
-        assert_eq!(t("set -gx E vim"), kept(&format!("{{ {}; }}", "{ _fish_x=(vim); if (( ! ${+__fx_E} )); then unset E 2>/dev/null; typeset -gxT E __fx_E ' '; fi; __fx_E=(\"${_fish_x[@]}\"); }")));
-        assert_eq!(t("set -x GOPATH a b"), kept(&format!("{{ {}; }}", "{ _fish_x=(a b); if (( ! ${+__fx_GOPATH} )); then unset GOPATH 2>/dev/null; typeset -gxT GOPATH __fx_GOPATH ':'; fi; __fx_GOPATH=(\"${_fish_x[@]}\"); }")));
+        assert_eq!(t("set -gx E vim"), kept(&format!("{{ {}; }}", "{ _fish_x=(vim); if (( ! ${+__fx_E} )); then builtin unset E 2>/dev/null; typeset -gxT E __fx_E ' '; fi; __fx_E=(\"${_fish_x[@]}\"); }")));
+        assert_eq!(t("set -x GOPATH a b"), kept(&format!("{{ {}; }}", "{ _fish_x=(a b); if (( ! ${+__fx_GOPATH} )); then builtin unset GOPATH 2>/dev/null; typeset -gxT GOPATH __fx_GOPATH ':'; fi; __fx_GOPATH=(\"${_fish_x[@]}\"); }")));
     }
 
     #[test]
@@ -450,7 +477,7 @@ mod tests {
     #[test]
     fn control_flow() {
         assert_eq!(t("if test -f a\necho y\nelse if true\necho z\nelse\necho n\nend"),
-                   "if __fish_test ${${__fish_at::=1 3 4}:+} -f a\nthen\necho y\nelif true\nthen\necho z\nelse\necho n\nfi");
+                   "if __fish_test ${${__fish_at::=1 3 0}:+} -f a\nthen\necho y\nelif true\nthen\necho z\nelse\necho n\nfi");
         // a command that may be a function or unknown carries its place in the source
         // (`__fish_at`, a word that expands to nothing; fish/report.rs)
         let at = |l: usize, c: usize, n: usize| format!("${{${{__fish_at::={l} {c} {n}}}:+}}");
@@ -465,7 +492,7 @@ mod tests {
         // marker `status is-command-substitution` reads, the block fish's errors list,
         // its source); a failed last command is carried out to the command around it,
         // which reports it and does not run
-        let run = "__fc1=${ local __fish_incs=$? __fish_npa=(\"${pipestatus[@]}\") __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'1${__fish_bt:+$'\\x1d'$__fish_bt} __fish_srcfn= __fish_src='ls' __fish_xerr=0; __fish_ret_pipeline \"${__fish_npa[@]}\"\nls ${${__fish_at::=1 0 2}:+}\n__fish_cs=$?; (( __fish_xerr && __fish_cs == __fish_xerr )) && { __fish_xe=$__fish_cs; __fish_xa='1 COL 4'; __fish_xt='TEXT'; }; print -rn x; __fish_ret $__fish_cs }";
+        let run = "__fc1=${ local __fish_incs=$? __fish_npa=(\"${pipestatus[@]}\") __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'1${__fish_bt:+$'\\x1d'$__fish_bt} __fish_srcfn= __fish_src='ls' __fish_xerr=0; __fish_ret_pipeline \"${__fish_npa[@]}\"\nls ${${__fish_at::=1 0 2}:+}\n__fish_cs=$?; (( __fish_xerr && __fish_cs == __fish_xerr )) && { __fish_xe=$__fish_cs; __fish_xa='1 COL 4'; __fish_xt='TEXT'; }; builtin print -rn x; __fish_ret $__fish_cs }";
         let run = |col: usize, text: &str| run.replace("COL", &col.to_string()).replace("TEXT", text);
         let gated = |cmd: &str| format!("{{ __fish_hs=$?; if (( __fish_xe )); then __fish_error cmdsub $__fish_xe ${{=__fish_xa}} \"$__fish_xt\"; __fish_hs=$__fish_xe; __fish_xe=0; __fish_ret $__fish_hs; else __fish_ret $__fish_hs; {cmd}\nfi; }}");
         assert_eq!(
@@ -499,7 +526,7 @@ mod tests {
         let out = t("echo *.txt ?x");
         assert_eq!(
             out,
-            "{ __fish_gs=$?; if () { setopt localoptions nullglob; set -- *.txt; (( ! $# )) } \"$@\" && () { set -- '*'.txt; (( $# )) } \"$@\"; then __fish_xerr=124; __fish_error wildcard 1 5 5 'echo *.txt ?x'; __fish_ret 124; else __fish_ret $__fish_gs; echo *.txt '?x'\nfi; }"
+            "{ __fish_gs=$?; if () { builtin setopt localoptions nullglob; set -- *.txt; (( ! $# )) } \"$@\" && () { set -- '*'.txt; (( $# )) } \"$@\"; then __fish_xerr=124; __fish_error wildcard 1 5 5 'echo *.txt ?x'; __fish_ret 124; else __fish_ret $__fish_gs; echo *.txt '?x'\nfi; }"
         );
     }
 

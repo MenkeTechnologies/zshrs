@@ -107,44 +107,62 @@ fn header(name: &str, args: &[String]) -> Result<Header, String> {
         return Err(format!("{name}: cannot use reserved keyword as function name"));
     }
     let mut h = Header { name: name.to_string(), ..Header::default() };
-    let operands = getopt(args, "a:d:e:hj:p:s:v:w:SV:", OPTIONS, true, |letter, value, _| {
-        match letter {
-            'a' => {
-                check_variable(&value, false)?;
-                h.argnames.push(value);
-            }
-            'd' => h.description = value,
-            'e' => h.events.push((Kind::Event, value)),
-            'v' => {
-                check_variable(&value, true)?;
-                h.events.push((Kind::Variable, value));
-            }
-            's' => {
-                let signal = signal_name(&value).ok_or_else(|| format!("Unknown signal '{value}'"))?;
-                h.events.push((Kind::Signal, signal));
-            }
-            'j' if value == "caller" => h.events.push((Kind::JobExit, value)),
-            'p' if value == "%self" => h.events.push((Kind::ProcessExit, std::process::id().to_string())),
-            'j' | 'p' => {
-                let pid = value.trim().parse::<i32>().ok().filter(|p| *p >= 0).ok_or_else(|| format!("'{value}' is not a valid process ID"))?;
-                h.events.push((if letter == 'j' { Kind::JobExit } else { Kind::ProcessExit }, pid.to_string()));
-            }
-            'w' => h.wraps.push(value),
-            'S' => h.no_shadow = true,
-            'V' => {
-                check_variable(&value, false)?;
-                h.inherit.push(value);
-            }
-            _ => {}
-        }
-        Ok(true)
-    })?;
-    for arg in operands {
-        if h.argnames.is_empty() {
+    // Options and words come in order: words after `--argument-names NAME` name more
+    // arguments, until another option.
+    let (mut rest, after) = match args.iter().position(|a| a == "--") {
+        Some(at) => (args[..at].to_vec(), args[at + 1..].to_vec()),
+        None => (args.to_vec(), Vec::new()),
+    };
+    let mut naming = false;
+    let mut word = |h: &mut Header, arg: String, naming: bool| {
+        if !naming {
             return Err(format!("{arg}: unexpected positional argument"));
         }
         check_variable(&arg, false)?;
         h.argnames.push(arg);
+        Ok(())
+    };
+    loop {
+        let mut operands = getopt(&rest, "a:d:e:hj:p:s:v:w:SV:", OPTIONS, false, |letter, value, _| {
+            naming = letter == 'a';
+            match letter {
+                'a' => {
+                    check_variable(&value, false)?;
+                    h.argnames.push(value);
+                }
+                'd' => h.description = value,
+                'e' => h.events.push((Kind::Event, value)),
+                'v' => {
+                    check_variable(&value, true)?;
+                    h.events.push((Kind::Variable, value));
+                }
+                's' => {
+                    let signal = signal_name(&value).ok_or_else(|| format!("Unknown signal '{value}'"))?;
+                    h.events.push((Kind::Signal, signal));
+                }
+                'j' if value == "caller" => h.events.push((Kind::JobExit, value)),
+                'p' if value == "%self" => h.events.push((Kind::ProcessExit, std::process::id().to_string())),
+                'j' | 'p' => {
+                    let pid = value.trim().parse::<i32>().ok().filter(|p| *p >= 0).ok_or_else(|| format!("'{value}' is not a valid process ID"))?;
+                    h.events.push((if letter == 'j' { Kind::JobExit } else { Kind::ProcessExit }, pid.to_string()));
+                }
+                'w' => h.wraps.push(value),
+                'S' => h.no_shadow = true,
+                'V' => {
+                    check_variable(&value, false)?;
+                    h.inherit.push(value);
+                }
+                _ => {}
+            }
+            Ok(true)
+        })?
+        .into_iter();
+        let Some(arg) = operands.next() else { break };
+        word(&mut h, arg, naming)?;
+        rest = operands.collect();
+    }
+    for arg in after {
+        word(&mut h, arg, naming)?;
     }
     Ok(h)
 }
@@ -229,6 +247,7 @@ mod tests {
             ("f -a status", "variable 'status' is read-only\n"),
             ("f -a x-y", "x-y: invalid variable name. See `help language#shell-variable-and-function-names`\n"),
             ("f x", "x: unexpected positional argument\n"),
+            ("f -a x -d q y", "y: unexpected positional argument\n"),
         ] {
             assert_eq!(read(given).unwrap_err(), msg, "{given}");
         }

@@ -55,7 +55,7 @@ pub(super) const ENGINE_SCALARS: &[&str] = &[
 
 /// Words that start a compound command in zsh but are plain command names in fish.
 const ZSH_ONLY_RESERVED: &[&str] = &[
-    "repeat", "select", "until", "foreach", "coproc", "nocorrect", "always", "[[", "((", "{", "}",
+    "repeat", "select", "until", "foreach", "coproc", "nocorrect", "always", "[[", "((", "{", "}", "then", "elif", "fi", "do", "done", "esac",
 ];
 
 /// Variables fish computes and no `for` or `set` can write (`ELECTRIC_VARIABLES`,
@@ -90,6 +90,10 @@ pub struct Emitter {
     pub(super) events: bool,
     /// The compound commands around the one being emitted, within its function.
     block_depth: usize,
+    /// Where the `set` being emitted is.
+    pub(super) set_at: String,
+    /// Where the job being emitted starts.
+    job_at: Loc,
     /// Function nesting; `set -l` is `local` only inside one.
     pub(super) fn_depth: usize,
     /// `__fcN="$(…)"` assignments the command being emitted needs ahead of it.
@@ -146,6 +150,8 @@ pub struct Emitter {
     pub(super) eval: Option<usize>,
     /// That text declares such a local.
     pub(super) eval_locals: bool,
+    /// The loops around, up to the function's body.
+    pub(super) loops: usize,
     /// How many of the open scopes are substitutions', which are no blocks.
     subst_frames: usize,
     /// An `eval` was emitted: a name that is no local here may be one it made.
@@ -202,6 +208,8 @@ pub fn zname(name: &str) -> String {
         // variables fish always has that no zsh parameter stands for
         "fish_bind_mode" | "fish_private_mode" | "fish_killring" | "fish_history" | "status_generation" | "IFS"
         | "history" | "hostname" => format!("__fish_virt_{name}"),
+        // (fish's names may start with a digit)
+        n if n.starts_with(|c: char| c.is_ascii_digit()) => format!("_fish_v_{n}"),
         n if ZSH_SPECIAL_LOWER.contains(&n) && n != "pipestatus" || ZSH_SPECIAL_UPPER.contains(&n) => format!("_fish_v_{n}"),
         n => n.into(),
     }
@@ -230,6 +238,15 @@ thread_local! {
     /// Some script translated in this process uses `set --path` / `--unpath`: whether a
     /// variable is a path variable is then known only at run time (`__fish_is_pathvar`).
     static PATH_FLAGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Some script translated in this process names `IFS`, without which a command
+    /// substitution's output always splits at newlines.
+    static IFS_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn note_ifs(src: &str) {
+    if src.contains("IFS") {
+        IFS_NAMED.with(|p| p.set(true));
+    }
 }
 
 /// Note a script that uses `set --path` / `--unpath`.
@@ -272,9 +289,9 @@ fn leaves_shell(text: &str) -> bool {
         .any(|w| w == "exit" || w == "return")
 }
 
-/// A name usable as a zsh parameter, or `None` for things like `$1`.
+/// A name fish can have a variable of. (One starting with a digit has another here: [`zname`].)
 fn valid_param(name: &str) -> bool {
-    !name.is_empty() && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+    !name.is_empty()
 }
 
 /// `'…'` for zsh.
@@ -339,6 +356,13 @@ impl Emitter {
             return self.seeded.get(name).cloned();
         }
         TOP_LOCALS.with(|t| t.borrow().contains(name)).then(|| format!("_fl_top_{name}"))
+    }
+
+    /// The locals in view that `argparse` may set: what sets them when it has.
+    fn flag_locals(&self) -> String {
+        let mut names: Vec<(&String, &String)> = self.scopes.iter().flat_map(|s| s.vars.iter()).filter(|(n, z)| n.starts_with("_flag_") && n != z).collect();
+        names.sort();
+        names.iter().map(|(n, z)| format!("(( ${{__fish_argflags[(Ie){n}]}} )) && {z}=(\"${{{n}[@]}}\"); ")).collect()
     }
 
     /// The zsh parameter of the fish global `name`.
@@ -430,7 +454,7 @@ impl Emitter {
         let f = &mut self.scopes[at];
         f.vars.insert(name.to_string(), m.clone());
         // (a global that exists when the function starts is what `$x` shows until then)
-        f.entry.push(format!("if (( ${{+{global}}} )); then local -n {m}={global}; else local -a {m}; unset {m}; fi"));
+        f.entry.push(format!("if (( ${{+{global}}} )); then local -n {m}={global}; else local -a {m}; builtin unset {m}; fi"));
         if dynamic {
             f.entry.push(format!("__fish_lm[{name}]={m}"));
         }
@@ -506,7 +530,7 @@ impl Emitter {
     pub(super) fn reregister(&self, name: &str) -> String {
         match self.local_of(name) {
             Some(z) => format!("__fish_lm[{name}]={z}"),
-            None => format!("unset '__fish_lm[{name}]'"),
+            None => format!("builtin unset '__fish_lm[{name}]'"),
         }
     }
 
@@ -642,7 +666,11 @@ impl Emitter {
         }) {
             return err;
         }
+        if j.at.line > 0 {
+            self.job_at = j.at.clone();
+        }
         let mut out = String::new();
+        let mut stages = Vec::new();
         // `not` inverts a status, but 127 (command not found) stays 127 in fish
         let wrap_not = j.negate && !j.bg;
         if j.negate && !wrap_not {
@@ -651,8 +679,9 @@ impl Emitter {
         for (n, (cmd, pipe)) in j.cmds.iter().enumerate() {
             self.piped_in = n > 0;
             let text = self.cmd(cmd);
-            out.push_str(&if n + 1 < j.cmds.len() { stage(&text, *pipe) } else { text });
+            stages.push(if n + 1 < j.cmds.len() { stage(&text, *pipe) } else { text });
         }
+        out.push_str(&stages.concat());
         // (where `N>|` sends what the pipe does not take: see `stage`)
         let split = j.cmds[..j.cmds.len() - 1].iter().any(|(_, p)| matches!(p, Pipe::Fd(_)));
         if split {
@@ -679,16 +708,40 @@ impl Emitter {
                 // (an `if` leaves one status, so the list is kept in `__fish_ipp` and replayed
                 // as a pipeline of `exit`s, which is what sets `$pipestatus`)
                 let replay = (1..=j.cmds.len()).map(|i| format!("(exit $__fish_ipp[{i}])")).collect::<Vec<_>>().join(" | ");
+                // (names of this function's own: what it runs may do the same)
+                self.hoist_id += 2;
+                let (file, st) = (format!("__fc{}", self.hoist_id - 1), format!("__fc{}", self.hoist_id));
                 out = format!(
-                    "if __fish_inproc {q}; then __fish_ipf=$(mktemp \"${{TMPDIR:-/tmp}}/.zrp.XXXXXX\"); {{ {head}\n}} >$__fish_ipf; __fish_iph=$?; {{ {rest}\n__fish_ipp=($__fish_iph $pipestatus); }} <$__fish_ipf; command rm -f $__fish_ipf; else {out}\n__fish_ipp=($pipestatus); fi; {replay}",
+                    "if __fish_inproc {q}; then {file}=$(mktemp \"${{TMPDIR:-/tmp}}/.zrp.XXXXXX\"); {{ {head}\n}} >${file}; {st}=$?; {{ {rest}\n__fish_ipp=(${st} $pipestatus); }} <${file}; command rm -f ${file}; else {out}\n__fish_ipp=($pipestatus); fi; {replay}",
                     q = quote_lit(name)
                 );
+            }
+        }
+        // a builtin that writes to a pipe nobody reads any more is not ended by it, as a
+        // command is, and gives 0
+        if self.pipes && !j.bg {
+            let builtin = |c: &Cmd| super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == command_name(c));
+            let fix: String = (1..j.cmds.len()).filter(|n| builtin(&j.cmds[n - 1].0)).map(|n| format!("__fish_np[{n}]=${{__fish_np[{n}]/#%141/1}}; ")).collect();
+            if !fix.is_empty() {
+                out = format!("{{ {out}; __fish_nrc=$? __fish_np=(\"${{pipestatus[@]}}\"); {fix}__fish_ret_pipeline -s $__fish_nrc \"${{__fish_np[@]}}\"; }}");
             }
         }
         if j.bg {
             // (jobs.rs keeps the job: the engine's own table is not visible in a subshell)
             let names: Vec<String> = j.cmds.iter().map(|(c, _)| squote(&command_name(c))).collect();
             out.push_str(&format!(" & __fish_jobreg $! {} {}", squote(&j.src), names.join(" ")));
+        }
+        if let Some((at, test)) = self.launch_check(j) {
+            // (the commands after the one that cannot start do not start either)
+            let failed = " 1".repeat(j.cmds.len() - at);
+            let failed = match at {
+                _ if j.bg => "__fish_ret 1".to_string(),
+                0 => format!("__fish_ret_pipeline -s 1{failed}"),
+                // (the pipe has no reader, which ends a command and not a builtin)
+                _ => format!("{}:; __fish_ret_pipeline -s 1 ${{pipestatus[1,{at}]/#%141/0}}{failed}", stages[..at].concat()),
+            };
+            out = format!("if {test}; then {out}\nelse {failed}; fi");
+            out = format!("{{ {out}; }}");
         }
         // (a command that was not found keeps 127: its handler sets `__fish_xerr`, while
         // one that ran and returned 127, `command -q NAME`, is inverted like any other)
@@ -713,6 +766,32 @@ impl Emitter {
             return format!("{{ __fish_time_begin; {out}; __fish_time_end $?; }}");
         }
         out
+    }
+
+    /// The first external command of a job whose redirections may not open, with the test
+    /// that they do: the job stops there. (The last command of a job in front has nothing
+    /// after it and fails by itself. A builtin or function that cannot start is only a
+    /// status in the pipeline.)
+    fn launch_check(&mut self, j: &Job) -> Option<(usize, String)> {
+        let last = j.cmds.len() - usize::from(!j.bg);
+        for (at, (c, _)) in j.cmds.iter().enumerate().take(last) {
+            let Cmd::Simple { words, redirs } = c else { continue };
+            let Some(name) = words.first().and_then(Word::text) else { continue };
+            if super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == name) {
+                continue;
+            }
+            let files: Vec<String> = redirs
+                .iter()
+                .filter(|r| matches!(r.op.as_str(), "<" | ">" | ">>" | "&>" | "&>>"))
+                .filter(|r| r.target.text().is_none_or(|t| t != "/dev/null"))
+                .filter(|r| r.target.parts.iter().all(is_plain_part))
+                .map(|r| format!("{} {}", squote(&r.op), self.word_scalar(&r.target)))
+                .collect();
+            if !files.is_empty() {
+                return Some((at, format!("(( ${{+functions[{name}]}} )) || __fish_opens {}", files.join(" "), name = quote_lit(&name))));
+            }
+        }
+        None
     }
 
     /// One command. A command substitution in its words is run first, into a
@@ -828,7 +907,9 @@ impl Emitter {
             }
             Cmd::While { cond, body, redirs } => {
                 let release = self.loop_release(body);
+                self.loops += 1;
                 let text = format!("while {}\ndo\n{release}{}\ndone", self.cond(cond), self.body(body));
+                self.loops -= 1;
                 self.with_redirs(&text, redirs)
             }
             Cmd::For {
@@ -876,7 +957,9 @@ impl Emitter {
                 // no commands (parse_execution.rs `run_for_statement` sets none itself).
                 // zsh's `for` would be 0 there, so an empty list skips the loop, and the
                 // list is tested before the body can run another loop over the same name.
+                self.loops += 1;
                 let body = self.body(body);
+                self.loops -= 1;
                 let body = if body == ":" { "__fish_ret $?".to_string() } else { body };
                 // (the list reads the status and the variables from before the loop; the
                 // loop runs over a scalar of its own, since zsh's `for` would make the
@@ -917,7 +1000,7 @@ impl Emitter {
                 if has_glob(std::slice::from_ref(subject)) {
                     let words = self.word_list(&literal_wildcards(subject));
                     out.push_str(&format!(
-                        "() {{ setopt localoptions nullglob; __fish_swv=({list}) }} \"$@\"\n\
+                        "() {{ builtin setopt localoptions nullglob; __fish_swv=({list}) }} \"$@\"\n\
                          if (( ! ${{#__fish_swv}} )) && () {{ set -- {words}; (( $# )) }} \"$@\"; then \
                          __fish_xerr=124; __fish_error wildcard {place}; __fish_ret 124; el"
                     ));
@@ -955,7 +1038,7 @@ impl Emitter {
                 out.push_str("(*) __fish_ret $? ;;\nesac\nfi; }");
                 self.with_redirs(&out, redirs)
             }
-            Cmd::Function { header, body, src, body_src, lines, line, loc } => self.function(header, body, [src, body_src, lines], *line, loc),
+            Cmd::Function { header, body, src, body_src, lines, line, loc, recursion, .. } => self.function(header, body, [src, body_src, lines], *line, loc, recursion.as_ref()),
             Cmd::WithEnv { assigns, inner } => {
                 // the assignments live for the duration of the compound command
                 let vars: Vec<String> = assigns.iter().filter_map(|w| self.assignment(w)).collect();
@@ -1031,7 +1114,7 @@ impl Emitter {
         }
     }
 
-    fn function(&mut self, header: &[Word], body: &Script, [src, body_src, lines]: [&str; 3], line: usize, loc: &Loc) -> String {
+    fn function(&mut self, header: &[Word], body: &Script, [src, body_src, lines]: [&str; 3], line: usize, loc: &Loc, recursion: Option<&Loc>) -> String {
         // (a word to expand first stands for itself here, and the whole header is read again
         // when the definition runs)
         let computed = header.iter().any(|w| w.text().is_none());
@@ -1039,7 +1122,11 @@ impl Emitter {
         let head = match super::function::parse(&words) {
             Ok(h) => h,
             Err(msg) if !computed => return Self::fail(2, loc, &format!("function: {msg}")),
-            Err(_) => super::function::Header { name: words[0].clone(), ..Default::default() },
+            // (`function f (…) -V x`: a word may be none, or an option and its value)
+            Err(_) => {
+                let known: Vec<String> = words.iter().enumerate().filter(|(n, w)| *n == 0 || !w.starts_with("__fish_dyn")).map(|(_, w)| w.clone()).collect();
+                super::function::parse(&known).unwrap_or_else(|_| super::function::Header { name: words[0].clone(), ..Default::default() })
+            }
         };
         let shown_header = head.canonical();
         let super::function::Header { name, argnames, description, inherit, wraps, no_shadow, events } = head;
@@ -1064,6 +1151,7 @@ impl Emitter {
             .collect();
         self.fn_depth += 1;
         let outer_eval = std::mem::take(&mut self.after_eval);
+        let outer_loops = std::mem::take(&mut self.loops);
         // the body is the function's own scope: its locals are `local`, under names no
         // function it calls can see
         // (`--no-scope-shadowing` keeps the locals of where it is defined in view)
@@ -1103,7 +1191,10 @@ impl Emitter {
         let tracked = self.track_ran;
         self.entry_pending = true;
         let outer_depth = std::mem::take(&mut self.block_depth);
-        let text = self.script(body);
+        let text = match recursion {
+            Some(at) => format!("__fish_error recursion {own} {}\n__fish_ret 1", Self::place(at, "")),
+            None => self.script(body),
+        };
         self.block_depth = outer_depth;
         self.entry_pending = false;
         self.track_ran = track;
@@ -1142,6 +1233,7 @@ impl Emitter {
         }
         self.fn_depth -= 1;
         self.after_eval = outer_eval;
+        self.loops = outer_loops;
         let mut out = format!("function {q} {{\n{inner}\n}}");
         // what `functions NAME`, `type` and `funcsave` show: the definition as written, with
         // the header line in fish's canonical spelling
@@ -1152,10 +1244,10 @@ impl Emitter {
         }
         for (v, z, key) in &inherited {
             if computed {
-                out.push_str(&format!("\n__fish_ik=__fish_inh_${{__fish_dn//[^A-Za-z0-9_]/_}}_{v}; unset $__fish_ik; (( ${{+{z}}} )) && : ${{(PA)__fish_ik::=\"${{(@){z}[@]}}\"}}"));
+                out.push_str(&format!("\n__fish_ik=__fish_inh_${{__fish_dn//[^A-Za-z0-9_]/_}}_{v}; builtin unset $__fish_ik; (( ${{+{z}}} )) && : ${{(PA)__fish_ik::=\"${{(@){z}[@]}}\"}}"));
                 continue;
             }
-            out.push_str(&format!("\nunset {key}; (( ${{+{z}}} )) && typeset -ga {key}=(\"${{(@){z}[@]}}\")"));
+            out.push_str(&format!("\nbuiltin unset {key}; (( ${{+{z}}} )) && typeset -ga {key}=(\"${{(@){z}[@]}}\")"));
         }
         out.push_str(&format!(
             "\n__fish_fnsrc[{q}]={}; __fish_fnlines[{q}]={}; __fish_fnline[{q}]={line}; __fish_fnfile[{q}]=\"${{__fish_srcfile:-$__fish_file}}\"",
@@ -1249,7 +1341,7 @@ impl Emitter {
             let words = self.word_list(&literal_wildcards(w));
             out.push_str(&format!(
                 // (a word whose variables are empty is no word, and no wildcard to match)
-                "if () {{ setopt localoptions nullglob; set -- {word}; (( ! $# )) }} \"$@\" && () {{ set -- {words}; (( $# )) }} \"$@\"; then __fish_xerr=124; {}; __fish_ret 124; el",
+                "if () {{ builtin setopt localoptions nullglob; set -- {word}; (( ! $# )) }} \"$@\" && () {{ set -- {words}; (( $# )) }} \"$@\"; then __fish_xerr=124; {}; __fish_ret 124; el",
                 report(at)
             ));
         }
@@ -1320,7 +1412,14 @@ impl Emitter {
         let decorated = spelled.len() > 1 && spelled[0].loc.is_none() && spelled[1].loc.is_some();
         let decoration = if decorated { spelled[0].bare().unwrap_or("").to_string() } else { String::new() };
         let command = usize::from(decorated);
-        let at = spelled.get(command).and_then(|w| w.loc.as_deref()).cloned().unwrap_or_default();
+        let mut at = spelled.get(command).and_then(|w| w.loc.as_deref()).cloned().unwrap_or_default();
+        // (a builtin's errors are placed at the start of its job, those of a function call
+        // or an unknown command at the command)
+        if at.line > 0 && self.job_at.line > 0 && !matches!(decoration.as_str(), "command" | "exec") && spelled[command].text().is_some_and(|n| super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n)) {
+            at = self.job_at.clone();
+        } else if at.line > 0 && self.job_at.line > 0 && spelled[command].text().is_some_and(|n| n.starts_with("__fish_builtin_")) {
+            at = self.job_at.clone();
+        }
         // `builtin NAME …` is fish's builtin NAME, which is this translation's NAME (the
         // translated `set`/`read`, the preamble's `type`/`functions`/`echo`, a native
         // command), not zsh's builtin of that name; `history` is the builtin under the
@@ -1329,7 +1428,7 @@ impl Emitter {
             if let Some(n) = spelled[1].bare() {
                 if super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n) {
                     // (fish wraps these in functions)
-                    if matches!(n, "history" | "realpath" | "bg" | "fg" | "disown" | "wait") {
+                    if matches!(n, "history" | "realpath" | "bg" | "fg" | "disown" | "wait" | "cd") {
                         spelled[1].parts = vec![Part::Lit(format!("__fish_builtin_{n}"))];
                     }
                     spelled.remove(0);
@@ -1344,6 +1443,25 @@ impl Emitter {
         }
         let rest = &spelled[..];
         let name = rest.first().and_then(|w| w.bare()).map(str::to_string);
+        if let (Some(n @ ("break" | "continue")), Some(operand)) = (name.as_deref(), rest.get(1).and_then(Word::text)) {
+            if matches!(operand.as_str(), "-h" | "--help") {
+                return format!("__fish_print_help {n}");
+            }
+            return format!("{{ builtin print -u2 -r -- {}; __fish_ret 2; }}", squote(&format!("{n}: {operand}: unknown option")));
+        }
+        // what leaves the code around an `eval` is run by that code
+        if self.eval.is_some() && self.fn_depth == 0 {
+            match name.as_deref() {
+                Some("return") => self.eval_locals = true,
+                Some(n @ ("break" | "continue")) if rest.len() == 1 => {
+                    if self.loops == 0 {
+                        return format!("{{ builtin print -u2 -r -- '{n}: Not inside of loop'; __fish_ret 1; }}");
+                    }
+                    self.eval_locals = true;
+                }
+                _ => {}
+            }
+        }
         // `""`: nothing to run
         if rest.get(command).is_some_and(|w| w.loc.is_some() && w.text().is_some_and(|t| t.is_empty())) {
             return Self::fail(123, &at, "The expanded command was empty.");
@@ -1378,7 +1496,7 @@ impl Emitter {
                     Some("line-number" | "current-line-number" | "-n")
                 ) =>
             {
-                format!("print -r -- {}", self.cur_line)
+                format!("builtin print -r -- {}", self.cur_line)
             }
             Some(n) if !decorated && (GRAMMAR_BUILTINS.contains(&n) || rest.len() == 1 && matches!(n, "command" | "builtin" | "exec")) => {
                 let (help, status) = match rest.get(1).and_then(Word::text).as_deref() {
@@ -1397,8 +1515,42 @@ impl Emitter {
                     _ => format!("{{ {}__fish_ret {status}; }}", if help { format!("__fish_print_help {n}; ") } else { String::new() }),
                 }
             }
-            Some("set") => self.set_cmd(&rest[1..]),
-            Some("read") => self.read_cmd(&rest[1..]),
+            // options of its own, and none to run without
+            Some("exec") if rest.get(1).and_then(Word::text).is_some_and(|t| t.len() > 1 && t.starts_with('-') && (t != "--" || rest.len() == 2)) => {
+                let option = rest[1].text().unwrap_or_default();
+                if option == "--" {
+                    "__fish_ret 1".to_string()
+                } else if option == "-h" || option.len() > 2 && "--help".starts_with(&option) {
+                    "__fish_print_help exec".to_string()
+                } else {
+                    format!("{{ __fish_at='{} {} {}'; __fish_error usage exec {}; __fish_ret 2; }}", at.line, at.col, at.len, squote(&format!("{option}: unknown option")))
+                }
+            }
+            Some(n @ ("command" | "builtin")) if rest.len() == 2 && rest[1].text().as_deref() == Some("--") => format!("{{ __fish_print_help {n}; __fish_ret 2; }}"),
+            Some("pwd") if rest.len() > 1 => {
+                let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
+                format!("__fish_pwd {}", all.join(" "))
+            }
+            Some("set") => {
+                self.set_at = format!("{} {} {}", at.line, at.col, at.len);
+                self.set_cmd(&rest[1..])
+            }
+            // (a name that zsh would match files or assign with)
+            Some(n) if !decorated && !n.starts_with("__fish_") && !n.contains('/') && n.len() > 1 && n.contains(['=', '*', '?', '[', ']']) => {
+                let all: Vec<String> = rest.iter().map(|w| self.word_list(w)).collect();
+                format!("__fish_odd {} {}", place_marker(&at), all.join(" "))
+            }
+            Some(".") => {
+                let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
+                format!("__fish_dot {} {}", place_marker(&at), all.join(" "))
+            }
+            Some("read") if redirs.iter().any(|r| r.op == "<&" && r.fd.is_none_or(|fd| fd == 0) && r.target.bare() == Some("-")) => {
+                "{ builtin print -u2 -r -- 'read: stdin is closed'; __fish_ret 1; }".to_string()
+            }
+            Some("read") => {
+                self.set_at = format!("{} {} {}", at.line, at.col, at.len);
+                self.read_cmd(&rest[1..])
+            }
             Some("eval") => self.eval_cmd(&rest[1..]),
             // an argument that is no plain number is looked at when it is known
             Some(t @ ("return" | "exit")) if !(rest.len() == 1 || rest.len() == 2 && rest[1].text().is_some_and(|a| a.parse::<u8>().is_ok())) => {
@@ -1415,7 +1567,7 @@ impl Emitter {
             Some("alias") => self.alias_cmd(&rest[1..]),
             Some("abbr") => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
-                format!("__fish_abbr {}", all.join(" "))
+                format!("__fish_abbr {} {}", place_marker(&at), all.join(" "))
             }
             // inside a function or any block, `status is-block` is true
             Some("status") if rest.len() == 2 && matches!(rest[1].text().as_deref(), Some("is-block" | "-b")) => {
@@ -1437,15 +1589,16 @@ impl Emitter {
             Some("argparse") => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
                 format!(
-                    "{{ __fish_argparse {} {}; __fish_cs=$?; (( __fish_cs )) || {{ set -- \"${{__fish_argv[@]}}\"; argv_opts=(\"${{__fish_argv_opts[@]}}\"); }}; {}__fish_ret $__fish_cs; }}",
+                    "{{ __fish_argparse {} {}; __fish_cs=$?; if (( ! __fish_cs )); then set -- \"${{__fish_argv[@]}}\"; argv_opts=(\"${{__fish_argv_opts[@]}}\"); {}{}fi; (( __fish_cs != 250 )) || __fish_cs=0; __fish_ret $__fish_cs; }}",
                     place_marker(&at),
                     all.join(" "),
-                    if self.fn_depth > 0 { "for __fn in \"${__fish_argflags[@]}\"; do __fv=(\"${(@P)__fn}\"); unset $__fn; builtin eval \"local -a $__fn=(\\\"\\${__fv[@]}\\\")\"; done; " } else { "" }
+                    if self.fn_depth > 0 { "for __fn in \"${__fish_argflags[@]}\"; do __fv=(\"${(@P)__fn}\"); builtin unset $__fn; builtin eval \"local -a $__fn=(\\\"\\${__fv[@]}\\\")\"; done; " } else { "" },
+                    self.flag_locals()
                 )
             }
             Some(n) if ZSH_ONLY_RESERVED.contains(&n) => {
                 let tail: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
-                format!("{} {}", squote(n), tail.join(" "))
+                format!("{} {} {}", squote(n), place_marker(&at), tail.join(" "))
             }
             _ => {
                 let mut all: Vec<String> = rest.iter().map(|w| self.word_list(w)).collect();
@@ -1456,9 +1609,7 @@ impl Emitter {
                 }
                 // `command -s NAME` / `-q` / `-v` / `-a` look commands up; zsh's `command` has no -s
                 if name.as_deref() == Some("command")
-                    && rest.get(1).and_then(|w| w.bare()).is_some_and(|t| {
-                        t.len() > 1 && t.starts_with('-') && !t.starts_with("--") && t[1..].chars().all(|c| "sqva".contains(c))
-                    })
+                    && rest.get(1).and_then(Word::text).is_some_and(|t| t.len() > 1 && t.starts_with('-') && t != "--")
                 {
                     all[0] = "__fish_command_query".into();
                 }
@@ -1471,7 +1622,7 @@ impl Emitter {
                     all[0] = "__fish_printf".into();
                 }
                 // zshrs resolves these names before a function of the same name
-                if let Some(n @ ("bind" | "commandline" | "complete" | "eval")) = name.as_deref() {
+                if let Some(n @ ("bind" | "commandline" | "complete" | "eval" | "ulimit")) = name.as_deref() {
                     all[0] = format!("__fish_{n}");
                 }
                 // where the command is, for an unknown command's error and for the block a
@@ -1480,20 +1631,22 @@ impl Emitter {
                 // (only for a name that can be a function or an unknown command: a builtin
                 // is neither, and zsh's `continue` and the like take no such word; `source`
                 // is the preamble's function, whose block records where it was called)
-                let builtin = name.as_deref().is_some_and(|n| !matches!(n, "source" | "set_color" | "string" | "math" | "path" | "random" | "count" | "contains" | "functions" | "status") && {
-                    super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n)
-                        || crate::ported::builtin::BUILTINS.iter().any(|b| b.node.nam == n)
-                });
+                let builtin = name.as_deref().is_some_and(|n| !PLACED_BUILTINS.contains(&n) && !matches!(n, "source" | "set_color" | "string" | "math" | "path" | "random" | "count" | "contains" | "functions" | "status") && super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n));
                 if (!builtin || decorated) && at.line > 0 {
                     all.insert((command + 1).min(all.len()), place_marker(&at));
                 }
-                let text = all.join(" ");
+                let mut text = all.join(" ");
+                // a directory alone is a `cd` to it (`path_as_implicit_cd`)
+                let word = all[0].trim_start_matches(['\'', '"']);
+                if rest.len() == 1 && redirs.is_empty() && (["/", "./", "../", "~"].iter().any(|p| word.starts_with(p)) || rest[0].text().is_some_and(|t| t.ends_with('/') || t == "..")) {
+                    text = format!("if __fish_is_dir {w}; then cd {} -- {w}; else {text}; fi", place_marker(&at), w = all[0]);
+                }
                 match rest.get(command).and_then(Word::bare) {
                     // (a name starting with `-` would be an option of zsh's `command`)
                     Some(n) if decoration == "command" && n.starts_with('-') => text.replacen("command ", "command -- ", 1),
                     // zsh leaves the shell when `exec` finds no command
                     Some(n) if decoration == "exec" && !n.contains('/') => format!(
-                        "{{ __fish_st __fish_es; if whence -- {q} >/dev/null; then __fish_ret $__fish_es; {text}; else __fish_ret $__fish_es; {}; fi; }}",
+                        "{{ __fish_st __fish_es; if builtin whence -- {q} >/dev/null; then __fish_ret $__fish_es; {text}; else __fish_ret $__fish_es; {}; fi; }}",
                         &text["exec ".len()..],
                         q = quote_lit(n)
                     ),
@@ -1523,12 +1676,19 @@ impl Emitter {
         if !prefix.is_empty() {
             out = format!("{} {out}", prefix.join(" "));
         }
-        out = self.with_redirs(&out, redirs);
+        let plain = out;
+        let mut out = self.with_redirs(&plain, redirs);
         // A wildcard with no match is an error in both shells, but zsh ends the whole
         // script on it and fish only skips the command. `eval` confines the abort.
         if !lenient_glob && has_glob(rest) {
             let globs: Vec<&Word> = rest.iter().filter(|w| has_glob(std::slice::from_ref(*w))).collect();
             out = self.guard_globs(&out, &globs);
+        }
+        // a builtin of the engine's that fish does not have is a function of the user's or a
+        // program
+        if let Some(n) = name.as_deref().filter(|n| !decorated && prefix.is_empty() && plain.starts_with(*n) && is_engine_builtin(n)) {
+            let program = out.replacen(&plain, &format!("command {plain}"), 1);
+            out = format!("{{ __fish_st __fish_xs; if (( ${{+functions[{n}]}} )); then __fish_ret $__fish_xs; {out}\nelse __fish_ret $__fish_xs; {program}\nfi; }}");
         }
         out
     }
@@ -1851,7 +2011,7 @@ impl Emitter {
             None => String::new(),
         };
         self.hoists.push(format!(
-            "{v}=${{ local __fish_incs=$? __fish_npa=(\"${{pipestatus[@]}}\") __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'{line}${{__fish_bt:+$'\\x1d'$__fish_bt}} __fish_srcfn= __fish_src={} __fish_xerr=0; __fish_ret_pipeline \"${{__fish_npa[@]}}\"\n{inner}\n__fish_cs=$?; {fail}print -rn x; __fish_ret $__fish_cs }}",
+            "{v}=${{ local __fish_incs=$? __fish_npa=(\"${{pipestatus[@]}}\") __fish_bt=\"subst\"$'\\x1e'\"$__fish_file\"$'\\x1e'{line}${{__fish_bt:+$'\\x1d'$__fish_bt}} __fish_srcfn= __fish_src={} __fish_xerr=0; __fish_ret_pipeline \"${{__fish_npa[@]}}\"\n{inner}\n__fish_cs=$?; {fail}builtin print -rn x; __fish_ret $__fish_cs }}",
             squote(src)
         ));
         v
@@ -1878,14 +2038,25 @@ impl Emitter {
             return format!("\"{out}\"");
         }
         let list = format!("${{{out}:+\"${{(@f)${{{out}%$'\\n'}}}}\"}}");
-        if idx.is_none() {
+        let by_ifs = IFS_NAMED.with(|p| p.get());
+        if idx.is_none() && !by_ifs {
             return list;
         }
         // an index counts elements, so the list is made an array first
         self.hoist_id += 1;
         let arr = format!("__fa{}", self.hoist_id);
         // (keeping the substitution's status, which `set` gives)
-        self.hoists.push(format!("{{ __fish_cs=$?; {arr}=({list}); __fish_ret $__fish_cs; }}"));
+        let ifs = self.zn("IFS");
+        let fill = if by_ifs {
+            // (an empty or erased IFS keeps the output whole, but for the last newline)
+            format!("if [[ -n ${{{ifs}[1]-}} ]]; then {arr}=({list}); else {arr}=(${{{out}:+\"${{{out}%$'\\n'}}\"}}); fi")
+        } else {
+            format!("{arr}=({list})")
+        };
+        self.hoists.push(format!("{{ __fish_cs=$?; {fill}; __fish_ret $__fish_cs; }}"));
+        if idx.is_none() {
+            return format!("\"${{{arr}[@]}}\"");
+        }
         let slice = sub.slice.clone().unwrap_or_else(|| Slice { word: Word::default(), at: sub.at.clone(), start: 0 });
         format!("\"${{{}[@]}}\"", self.index_array(&format!("\"${{{arr}[@]}}\""), &slice))
     }
@@ -1901,7 +2072,8 @@ impl Emitter {
         let all: Vec<String> = words.iter().map(|w| self.word_list(w)).collect();
         self.after_eval = true;
         format!(
-            "{{ __fish_ret $? ${{${{__fish_evi::=}}:+}}; __fish_eval {}; __fish_evs=$?; if [[ -n $__fish_evi ]]; then __fish_ret $__fish_evs; builtin eval \"$__fish_evi\"; else __fish_ret $__fish_evs; fi; }}",
+            "{{ __fish_eve=$?; __fish_ret $__fish_eve ${{${{__fish_evi::=}}:+}}; {} {}; __fish_evs=$?; if [[ -n $__fish_evi ]]; then __fish_ret $__fish_eve; builtin eval \"$__fish_evi\"; else __fish_ret $__fish_evs; fi; }}",
+            if self.loops > 0 { "__fish_eval_in_loop" } else { "__fish_eval" },
             all.join(" ")
         )
     }
@@ -2119,7 +2291,7 @@ fn isolate_glob(text: &str, report: &str) -> String {
 
 /// A `for` list whose wildcard matches nothing is an empty list in fish, not an error.
 fn null_glob_loop(text: &str) -> String {
-    format!("() {{ setopt local_options null_glob; {text}\n}} \"$@\"")
+    format!("() {{ builtin setopt local_options null_glob; {text}\n}} \"$@\"")
 }
 
 /// Is the last command of the script `string collect`?
@@ -2279,7 +2451,32 @@ fn is_block(j: &Job) -> bool {
     !j.bg && matches!(&j.cmds[..], [(Cmd::Begin { .. } | Cmd::If { .. } | Cmd::While { .. } | Cmd::For { .. } | Cmd::Switch { .. }, _)])
 }
 
-/// The first word of a command as `jobs --command` and `wait NAME` know it.
+/// Is `name` a builtin here and not in fish?
+fn is_engine_builtin(name: &str) -> bool {
+    !name.starts_with("__fish_")
+        && !super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == name)
+        && (name == "compdef"
+            || crate::ported::builtin::BUILTINS.iter().any(|b| b.node.nam == name)
+            || crate::extensions::ext_builtins::is_extension_builtin(name)
+            || crate::daemon::builtins::is_zshrs_builtin(name))
+}
+
+/// Text and whole variables: a part that can be expanded twice and gives the same.
+fn is_plain_part(p: &Part) -> bool {
+    let plain = |v: &VarRef| !v.deref && v.index.is_none();
+    match p {
+        Part::Lit(_) | Part::Single(_) => true,
+        Part::Raw(r) => r == "~",
+        Part::Var(v) => plain(v),
+        Part::Double(ds) => ds.iter().all(|d| match d {
+            DPart::Lit(_) => true,
+            DPart::Var(v) => plain(v),
+            DPart::Cmd(..) => false,
+        }),
+        Part::Cmd(..) => false,
+    }
+}
+
 /// Does the command, or one inside it, hold events back with `block`?
 fn holds_block(c: &Cmd) -> bool {
     match c {
@@ -2296,6 +2493,7 @@ fn script_holds_block(script: &[Stmt]) -> bool {
     script.iter().any(|st| st.job.cmds.iter().any(|(c, _)| holds_block(c)))
 }
 
+/// The first word of a command as `jobs --command` and `wait NAME` know it.
 fn command_name(c: &Cmd) -> String {
     match c {
         Cmd::Simple { words, .. } => {
@@ -2327,6 +2525,12 @@ fn is_dynamic_command(w: &Word) -> bool {
     });
     expands && !w.parts.iter().any(|p| matches!(p, Part::Lit(t) if t.contains('/')))
 }
+
+/// fish's builtins that are functions here and place their errors themselves.
+const PLACED_BUILTINS: &[&str] = &[
+    "bg", "bind", "block", "breakpoint", "builtin", "cd", "command", "commandline", "complete", "disown", "emit", "fg",
+    "history", "jobs", "printf", "pwd", "realpath", "type", "ulimit", "wait",
+];
 
 /// Commands that start pipelines and never are functions that set a global.
 const PLAIN_PIPE_HEADS: &[&str] = &[

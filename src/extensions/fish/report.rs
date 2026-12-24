@@ -44,6 +44,11 @@ fn run(argv: &[String]) -> i32 {
         // `run_switch_statement`; the message ends in a newline, so a blank line
         // comes before the source line)
         "switch" => backtrace(&format!("switch: Expected at most one argument, got {}\n", num(2)), num(3), num(4), num(5), &arg(6)),
+        // the first thing the function being entered does is call itself
+        "recursion" => {
+            let msg = format!("The function '{}' calls itself immediately, which would result in an infinite loop.", arg(2));
+            backtrace(&msg, num(3), num(4), num(5), &arg(6))
+        }
         // `at LINE COL LEN TEXT MESSAGE`: a message where it says
         "at" => backtrace(&arg(6), num(2), num(3), num(4), &arg(5)),
         // `redir OP LINE COL LEN TEXT '' TARGET…`: is what a redirection's target expanded
@@ -233,6 +238,11 @@ fn frames() -> Vec<String> {
     var("__fish_bt").split('\x1d').filter(|f| !f.is_empty()).map(str::to_string).collect()
 }
 
+/// The user function being run (`Parser::get_function_name`).
+pub(super) fn current_function() -> Option<String> {
+    frames().iter().find(|f| f.starts_with("function")).and_then(|f| f.split(SEP).nth(3).map(str::to_string))
+}
+
 /// `$HOME/x` as `~/x` (`user_presentable_path`).
 pub(super) fn presentable(path: &str) -> String {
     let home = var("HOME");
@@ -242,9 +252,63 @@ pub(super) fn presentable(path: &str) -> String {
     }
 }
 
+/// Where the shell started, and the relative files read since, for after a `cd`.
+static START_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+static SOURCED: std::sync::Mutex<Vec<(String, std::path::PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+/// Note that `file` was read from the current directory.
+pub(super) fn note_read(file: &str) {
+    if file.starts_with('/') || file == "-" {
+        return;
+    }
+    if let (Ok(dir), Ok(mut files)) = (std::env::current_dir(), SOURCED.lock()) {
+        files.retain(|(f, _)| f != file);
+        files.push((file.to_string(), dir.join(file)));
+    }
+}
+
+/// The path of `file`, named where it was read.
+fn where_read(file: &str) -> std::path::PathBuf {
+    let noted = SOURCED.lock().ok().and_then(|files| files.iter().find(|(f, _)| f == file).map(|(_, p)| p.clone()));
+    noted.unwrap_or_else(|| START_DIR.get().map_or_else(|| file.into(), |d| d.join(file)))
+}
+
+/// `cd`'s error for a directory it could not change to (src/builtins/cd.rs), status 1.
+fn cd_error(argv: &[String]) -> i32 {
+    let dir = argv.get(1).map(String::as_str).unwrap_or("");
+    let missing = format!("The directory '{dir}' does not exist");
+    let msg = if dir.is_empty() {
+        "Empty directory '' does not exist".to_string()
+    } else {
+        match std::fs::read_dir(dir).err().and_then(|e| e.raw_os_error()) {
+            Some(libc::ENOTDIR) => format!("'{dir}' is not a directory"),
+            Some(libc::ELOOP) => format!("Too many levels of symbolic links: '{dir}'"),
+            Some(libc::ENOENT) => match std::fs::read_link(dir) {
+                Ok(to) => {
+                    let link = std::path::PathBuf::from(var("PWD")).join(dir);
+                    format!("'{}' is a broken symbolic link to '{}'", link.display(), to.display())
+                }
+                Err(_) => missing,
+            },
+            _ => format!("Permission denied: '{dir}'"),
+        }
+    };
+    if crate::ported::zsh_h::interact() {
+        eprintln!("cd: {msg}");
+    } else {
+        eprintln!("cd: {msg}\n\n{}", current_line());
+    }
+    1
+}
+
 /// The text of line `line` of the source the running code was parsed from.
 fn source_line(line: usize) -> String {
     let nth = |src: &str, n: usize| src.split('\n').nth(n.saturating_sub(1)).unwrap_or("").to_string();
+    // (a stand-in for a function of fish's says what the line is)
+    let quoted = var("__fish_quoted");
+    if !quoted.is_empty() {
+        return quoted;
+    }
     let func = var("__fish_srcfn");
     if !func.is_empty() {
         // (the lines the definition is on as written: `functions` shows `__fish_fnsrc`,
@@ -261,7 +325,7 @@ fn source_line(line: usize) -> String {
     }
     let file = var("__fish_file");
     if !file.is_empty() {
-        return std::fs::read_to_string(&file).map(|s| nth(&s, line)).unwrap_or_default();
+        return std::fs::read_to_string(where_read(&file)).map(|s| nth(&s, line)).unwrap_or_default();
     }
     if crate::ported::zsh_h::interact() {
         let typed = crate::extensions::emulation_startup::FISH_MARK_CMDLINE.lock().map(|l| l.clone()).unwrap_or_default();
@@ -350,6 +414,75 @@ pub(super) fn stack_trace() -> String {
     out
 }
 
+/// Functions of the user's that may run inside one another (`FISH_MAX_STACK_DEPTH`,
+/// src/parser.rs).
+const MAX_CALLS: usize = 129;
+
+/// Is `name`, about to be called at nesting `level` of the engine, one call too many? Says
+/// so if it is; the call then only fails, with status 1.
+pub fn too_deep(level: usize, name: &str, args: &[String]) -> bool {
+    use crate::ported::params::setsparam;
+    // (the engine's levels include the translation's own functions, so they are never fewer)
+    if level + 1 < MAX_CALLS {
+        return false;
+    }
+    let Some(lines) = element("__fish_fnlines", name) else { return false };
+    let frames = frames();
+    // (a substitution, an `eval` or an event on the way takes a place)
+    let inside = frames.iter().any(|f| f.starts_with("subst"))
+        || crate::ported::modules::parameter::FUNCSTACK.lock().is_ok_and(|s| s.iter().any(|f| matches!(f.name.as_str(), "__fish_eval" | "__fish_fire")));
+    let allowed = MAX_CALLS - usize::from(inside);
+    if frames.iter().filter(|f| f.starts_with("function")).count() < allowed {
+        return false;
+    }
+    // the error is the function's own: in its file, at its body, with this call on the stack
+    let mut argv = vec![String::new(), "function".to_string(), name.to_string(), String::new()];
+    argv.extend(args.iter().cloned());
+    let (stack, file) = (var("__fish_bt"), var("__fish_file"));
+    frame(&argv);
+    setsparam("__fish_bt", &var("__fish_nf"));
+    setsparam("__fish_file", &var("__fish_nfile"));
+    let at = body_of(name, &lines).unwrap_or_default();
+    let line = element("__fish_fnline", name).and_then(|n| n.parse().ok()).unwrap_or(1) + at.line.max(1) - 1;
+    let msg = "The call stack limit has been exceeded. Do you have an accidental infinite loop?";
+    shell_stderr(&backtrace(msg, line, at.col, at.len, &at.text));
+    setsparam("__fish_bt", &stack);
+    setsparam("__fish_file", &file);
+    true
+}
+
+/// Where the body of `name` is in `lines`, the lines its definition is on.
+fn body_of(name: &str, lines: &str) -> Option<super::parse::Loc> {
+    use super::parse::{Cmd, Script};
+    fn find(script: &Script, name: &str) -> Option<super::parse::Loc> {
+        script.iter().flat_map(|st| &st.job.cmds).find_map(|(c, _)| match c {
+            Cmd::Function { header, body, body_loc, .. } => {
+                if header.first().and_then(|w| w.text()).as_deref() == Some(name) { Some(body_loc.clone()) } else { find(body, name) }
+            }
+            Cmd::If { arms, els, .. } => arms.iter().map(|(_, b)| b).chain(els).find_map(|b| find(b, name)),
+            Cmd::While { body, .. } | Cmd::For { body, .. } | Cmd::Begin { body, .. } => find(body, name),
+            _ => None,
+        })
+    }
+    find(&super::parse::parse(lines).ok()?, name)
+}
+
+/// `__fish_opens OP FILE …`: can the files of these redirections be opened? Says why the
+/// first that cannot be is not.
+fn opens(argv: &[String]) -> i32 {
+    for pair in argv[1..].chunks_exact(2) {
+        let (op, file) = (&pair[0], &pair[1]);
+        let mut how = std::fs::OpenOptions::new();
+        // (the redirection itself truncates)
+        let how = if op == "<" { how.read(true) } else { how.append(true).create(true) };
+        if let Err(e) = how.open(file) {
+            redirect_failed(&e, file);
+            return 1;
+        }
+    }
+    0
+}
+
 /// `__fish_frame function NAME PIPESTATUS ARG…`: the value `__fish_bt` takes in the function
 /// being entered (its block, entered at `__fish_at`'s line, then the enclosing ones)
 /// in `__fish_nf`,
@@ -424,8 +557,11 @@ pub(super) fn current_line() -> String {
 pub fn register_all() {
     // SAFETY: fcntl on the process's own fd 2; a failure leaves -1, and reports go to fd 2
     SHELL_STDERR.get_or_init(|| unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 10) });
+    START_DIR.get_or_init(|| std::env::current_dir().unwrap_or_default());
+    crate::native_cmds::register("__fish_cd_error", |argv| cd_error(argv));
     crate::native_cmds::register("__fish_frame", |argv| frame(argv));
     crate::native_cmds::register("__fish_error", |argv| run(argv));
+    crate::native_cmds::register("__fish_opens", |argv| opens(argv));
 }
 
 #[cfg(test)]

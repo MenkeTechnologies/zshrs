@@ -195,6 +195,11 @@ pub enum Cmd {
         line: usize,
         /// The header, for an error about its options.
         loc: Loc,
+        /// The statement by which the function calls itself before anything else, which
+        /// fish refuses to run.
+        recursion: Option<Loc>,
+        /// The commands in it, for the error about too many calls.
+        body_loc: Loc,
     },
     Begin {
         body: Script,
@@ -232,6 +237,8 @@ pub enum Pipe {
 pub struct Job {
     /// Source line the job starts on (1-based, within the file or `eval` string).
     pub line: usize,
+    /// Where the job starts, which is the place a builtin's usage error names.
+    pub at: Loc,
     pub negate: bool,
     /// Prefixed with `time`.
     pub timed: bool,
@@ -352,11 +359,11 @@ impl Parser {
         }
         let line = self.line_at(c.job.span.start);
         let group = Cmd::Begin { body: out, redirs: Vec::new() };
-        Ok(vec![Stmt { conn, job: Job { line, negate: false, timed: false, cmds: vec![(group, Pipe::Out)], bg: false, src: String::new() } }])
+        Ok(vec![Stmt { conn, job: Job { line, at: Loc::default(), negate: false, timed: false, cmds: vec![(group, Pipe::Out)], bg: false, src: String::new() } }])
     }
 
     fn job(&mut self, j: &syntax::Job) -> PResult<Job> {
-        let mut job = Job { line: self.line_at(j.span.start), negate: false, timed: j.timed, cmds: Vec::new(), bg: j.background, src: if j.background { self.text(j.span) } else { String::new() } };
+        let mut job = Job { line: self.line_at(j.span.start), at: self.loc(j.span.start, j.span.start), negate: false, timed: j.timed, cmds: Vec::new(), bg: j.background, src: if j.background { self.text(j.span) } else { String::new() } };
         for stage in &j.stages {
             // `not` in front of any statement of a pipeline turns the status of the job
             // around, a second one turns it back (`populate_not_process`)
@@ -391,7 +398,7 @@ impl Parser {
             // (an unknown command's error points at its name, one about a wildcard in it at
             // the whole statement: `report_wildcard_error`)
             let mut name = self.located(*command)?;
-            if name.parts.iter().any(|p| matches!(p, Part::Raw(r) if r.starts_with('*'))) {
+            if name.parts.iter().any(|p| matches!(p, Part::Raw(r) if r.starts_with('*'))) || name.bare() == Some("[[") {
                 name.loc = Some(Box::new(self.loc(span.start, span.end)));
             }
             words.push(name);
@@ -452,6 +459,14 @@ impl Parser {
             }
             Form::Switch => Cmd::Switch { subject: self.located(header[0])?, cases: patterns.into_iter().zip(bodies).collect(), redirs },
             Form::Function => {
+                let jobs = match parts.first() {
+                    Some(syntax::Part::Jobs(j)) => j.as_slice(),
+                    _ => &[],
+                };
+                let recursion = match header.first() {
+                    Some(name) => self.recursion(&self.text(*name), jobs)?,
+                    None => None,
+                };
                 let first = self.s[..span.start].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1);
                 let last = self.s[span.end..].iter().position(|&c| c == '\n').map_or(self.s.len(), |n| span.end + n);
                 Cmd::Function {
@@ -462,9 +477,46 @@ impl Parser {
                     lines: self.text(Span { start: first, end: last }),
                     line: self.line_at(span.start),
                     loc: self.loc(span.start, header.last().map_or(span.end, |h| h.end + 1)),
+                    recursion,
+                    body_loc: self.body_loc(jobs),
                 }
             }
         })
+    }
+
+    /// The statement of the body's first job that runs `name` itself, undecorated
+    /// (`infinite_recursive_statement_in_job_list`, src/parse_execution.rs).
+    fn recursion(&mut self, name: &str, jobs: &[Conjunction]) -> PResult<Option<Loc>> {
+        let Some(first) = jobs.first() else { return Ok(None) };
+        for stage in &first.job.stages {
+            if let Statement::Command { decoration: None, span, command, .. } = &stage.statement {
+                if self.word_at(*command)?.text().as_deref() == Some(name) {
+                    return Ok(Some(self.lines_loc(span.start, span.end)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where the commands of a body are, the separator after the last one included.
+    fn body_loc(&self, jobs: &[Conjunction]) -> Loc {
+        let (Some(first), Some(last)) = (jobs.first(), jobs.last()) else { return Loc::default() };
+        let start = first.decorator.as_ref().map_or(first.job.span.start, |(_, at)| at.start);
+        let end = last.rest.last().map_or(last.job.span.end, |(_, _, job)| job.span.end);
+        let end = if self.s.get(end) == Some(&';') { end + 1 } else { end };
+        self.lines_loc(start, end)
+    }
+
+    /// `start..end` with every line it is on. Fish marks only the start of more than one.
+    fn lines_loc(&self, start: usize, end: usize) -> Loc {
+        let mut at = self.loc(start, end);
+        let from = start - at.col;
+        let to = self.s[end..].iter().position(|&c| c == '\n').map_or(self.s.len(), |n| end + n);
+        at.text = self.s[from..to].iter().collect();
+        if at.text.contains('\n') {
+            at.len = 1;
+        }
+        at
     }
 
     fn redir(&mut self, op: Span, target: Span) -> PResult<Redir> {

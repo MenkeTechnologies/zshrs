@@ -738,6 +738,7 @@ fn command_line_options_match_fish() {
         &["-Nc", "echo a; echo b >&2; exit 3"],
         &["--no-config", "--command=echo long"],
         &["-N", "--features", "no-qmark-glob", "-c", "status test-feature qmark-noglob; echo $status"],
+        &["-N", "-c", include_str!("data/fish_definitions.fish")],
         &["-N", "-n", "ok.fish"],
         &["-N", "-n", "bad.fish"],
         &["--no-such-option"],

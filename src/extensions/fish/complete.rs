@@ -370,6 +370,22 @@ const SHORT_OPTS: &[(char, u8)] = &[
     ('k', 0),
 ];
 
+/// `detect_errors_in_argument_list`: what is wrong with `-a`'s words.
+fn argument_list_error(list: &str) -> Option<String> {
+    // (as the arguments of a command, with that command taken off the places)
+    const COMMAND: &str = "a ";
+    let src: Vec<char> = COMMAND.chars().chain(list.chars().map(|c| if c == '\n' { ' ' } else { c })).collect();
+    let mut e = super::syntax::check(&src).err()?;
+    if let Some((start, _)) = &mut e.at {
+        *start = start.saturating_sub(COMMAND.len());
+    }
+    if e.text.starts_with("Unexpected end of string") {
+        e.text = "Expected a string, but found an incomplete token".to_string();
+    }
+    let list: Vec<char> = list.chars().collect();
+    Some(super::syntax::describe(&e, &list, "complete", false))
+}
+
 /// GNU-style option scan (fish's `WGetopter` permutes operands to the end):
 /// the `(letter, value)` pairs in order, then the operands.
 fn getopt(args: &[String]) -> Result<(Vec<(char, Option<String>)>, Vec<String>), String> {
@@ -395,8 +411,8 @@ fn getopt(args: &[String]) -> Result<(Vec<(char, Option<String>)>, Vec<String>),
             let found = match (exact, prefixed.next(), prefixed.next()) {
                 (Some(o), _, _) => o,
                 (None, Some(o), None) => o,
-                (None, Some(_), Some(_)) => return Err(format!("complete: {a}: option is ambiguous")),
-                _ => return Err(format!("complete: {a}: unknown option")),
+                (None, Some(_), Some(_)) => return Err(format!("{a}: unknown option")),
+                _ => return Err(format!("{a}: unknown option")),
             };
             let &(_, c, kind) = found;
             let val = match kind {
@@ -406,9 +422,10 @@ fn getopt(args: &[String]) -> Result<(Vec<(char, Option<String>)>, Vec<String>),
                         i += 1;
                         Some(args[i - 1].clone())
                     }
-                    None => return Err(format!("complete: {a}: option requires an argument")),
+                    None => return Err(format!("{a}: option requires an argument")),
                 },
                 2 => inline,
+                _ if inline.is_some() => return Err(format!("{a}: option does not take an argument")),
                 _ => None,
             };
             opts.push((c, val));
@@ -420,7 +437,7 @@ fn getopt(args: &[String]) -> Result<(Vec<(char, Option<String>)>, Vec<String>),
             while j < chars.len() {
                 let c = chars[j];
                 let Some(&(_, kind)) = SHORT_OPTS.iter().find(|(s, _)| *s == c) else {
-                    return Err(format!("complete: -{c}: unknown option"));
+                    return Err(format!("{a}: unknown option"));
                 };
                 let tail: String = chars[j + 1..].iter().collect();
                 match kind {
@@ -435,7 +452,7 @@ fn getopt(args: &[String]) -> Result<(Vec<(char, Option<String>)>, Vec<String>),
                             i += 1;
                             args[i - 1].clone()
                         } else {
-                            return Err(format!("complete: -{c}: option requires an argument"));
+                            return Err(format!("{a}: option requires an argument"));
                         };
                         opts.push((c, Some(v)));
                         break;
@@ -458,7 +475,7 @@ pub fn builtin_complete(argv: &[String]) -> i32 {
     let (opts, rest) = match getopt(&argv[1..]) {
         Ok(v) => v,
         Err(msg) => {
-            eprintln!("{msg}");
+            super::report::usage("complete", &msg);
             return 2;
         }
     };
@@ -511,6 +528,10 @@ pub fn builtin_complete(argv: &[String]) -> i32 {
                 }
             }
             '\x01' => unescape_output = false,
+            'h' => {
+                let _ = crate::ported::exec::execute_script_zsh_pipeline("__fish_print_help complete");
+                return 0;
+            }
             _ => {}
         }
     }
@@ -525,8 +546,22 @@ pub fn builtin_complete(argv: &[String]) -> i32 {
         } else if !do_complete && cmds.is_empty() && rest.len() == 1 {
             cmds.push(rest[0].clone());
         } else {
-            eprintln!("complete: too many arguments");
+            super::report::usage("complete", "too many arguments");
             return 2;
+        }
+    }
+    let interactive = crate::ported::zsh_h::interact();
+    for cond in &conditions {
+        let src: Vec<char> = cond.chars().collect();
+        if let Err(e) = super::syntax::check(&src) {
+            eprintln!("complete: {}", super::syntax::describe(&e, &src, &format!("-n '{cond}'"), interactive));
+            return 1;
+        }
+    }
+    if !comp.is_empty() {
+        if let Some(e) = argument_list_error(&comp) {
+            eprintln!("complete: {comp}: contains a syntax error\n{e}");
+            return 1;
         }
     }
 
@@ -715,6 +750,16 @@ fn open_quote(line: &str) -> Option<char> {
     quote
 }
 
+/// Where the tokens of `s` are, for `read --tokenize`.
+pub(super) fn token_spans(s: &[char]) -> Vec<(usize, usize)> {
+    tokenize(s).iter().map(|t| (t.start, t.end.min(s.len()))).collect()
+}
+
+/// Where the words of `s` are, without the separators and redirections.
+pub(super) fn word_spans(s: &[char]) -> Vec<(usize, usize)> {
+    tokenize(s).iter().filter(|t| t.kind == TokKind::Str).map(|t| (t.start, t.end.min(s.len()))).collect()
+}
+
 /// Tokenize `s`, accepting an unfinished last token (open quote or bracket).
 fn tokenize(s: &[char]) -> Vec<Tok> {
     tokenize_ending(s).0
@@ -816,7 +861,7 @@ fn tokenize_ending(s: &[char]) -> (Vec<Tok>, bool) {
 }
 
 /// Index of the `)` closing the `(` at `open`, or `s.len()` when unclosed.
-fn matching_paren(s: &[char], open: usize) -> usize {
+pub(super) fn matching_paren(s: &[char], open: usize) -> usize {
     let mut depth = 0usize;
     let mut i = open;
     let mut quote: Option<char> = None;
@@ -850,7 +895,7 @@ fn matching_paren(s: &[char], open: usize) -> usize {
 
 /// Start of the innermost command substitution (`(…)` / `$(…)`) still open at
 /// the end of `s` — fish `get_cmdsubst_extent` for a cursor at the end.
-fn innermost_cmdsubst_start(s: &[char]) -> usize {
+pub(super) fn innermost_cmdsubst_start(s: &[char]) -> usize {
     let mut stack: Vec<usize> = Vec::new();
     let mut quote: Option<char> = None;
     let mut i = 0;
@@ -1704,7 +1749,7 @@ fn complete_argument(line: &Line, eval: &mut dyn Eval) -> Option<Answer> {
 
 /// The command line `commandline` reports while a completion runs (fish's
 /// `transient_commandline`): the effective line up to the cursor.
-fn transient() -> std::sync::MutexGuard<'static, Vec<String>> {
+pub(super) fn transient() -> std::sync::MutexGuard<'static, Vec<String>> {
     static T: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1807,7 +1852,7 @@ impl Eval for ShellEval {
         let Ok(z) = crate::fish::translate(cond) else {
             return false;
         };
-        let out = capture_in_shell(&format!("{{\n{z}\n}} >/dev/null 2>&1 </dev/null; print -rn -- $?"));
+        let out = capture_in_shell(&format!("{{\n{z}\n}} >/dev/null 2>&1 </dev/null; builtin print -rn -- $?"));
         tracing::debug!(target: "fish_complete", cond, status = %out.trim(), "condition");
         out.trim() == "0"
     }
@@ -1826,6 +1871,22 @@ impl Eval for ShellEval {
     fn load(&mut self, cmd: &str) {
         complete_load(cmd);
     }
+}
+
+/// Run `cmd`, an option's validation command of `argparse`, with `vars` exported to it: its
+/// output goes to stderr, and its status is the answer.
+pub(super) fn run_validation(cmd: &str, vars: &[(&str, &str)]) -> i32 {
+    let Ok(z) = crate::fish::translate(cmd) else { return 1 };
+    let quote = super::emit::squote;
+    // (the flags of the caller are not in view)
+    let hidden = "local __fish_vn; for __fish_vn in ${(k)parameters[(I)_flag_*]}; do local $__fish_vn; builtin unset $__fish_vn; done";
+    let vars: Vec<String> = vars.iter().map(|(n, v)| format!("{n}={}", quote(v))).collect();
+    let out = capture_in_shell(&format!("() {{\n{hidden}\nlocal -x {}\n{z}\n}}; builtin print -rn -- $'\\x1f'$?", vars.join(" ")));
+    let (said, status) = out.rsplit_once('\x1f').unwrap_or((&out, "1"));
+    if !said.is_empty() {
+        eprintln!("{}", said.strip_suffix('\n').unwrap_or(said));
+    }
+    status.trim().parse().unwrap_or(1)
 }
 
 /// Whether `name` runs as something: function, builtin, native command, or `PATH`.
@@ -2765,34 +2826,14 @@ fn user_comps(typed: &str) -> Vec<Comp> {
 }
 
 /// fish `complete_abbr`: the abbreviations (not the regex ones), described
-/// `Abbreviation: REPLACEMENT`, no space after. Read from `abbr --show`.
+/// `Abbreviation: REPLACEMENT` or by its own description, no space after.
 fn abbr_comps() -> Vec<Comp> {
-    let mut out = Vec::new();
-    for line in fish_output("abbr --show").lines() {
-        let chars: Vec<char> = line.chars().collect();
-        let words: Vec<String> = tokenize(&chars)
-            .iter()
-            .filter(|t| t.kind == TokKind::Str)
-            .map(|t| unescape(&chars[t.start..t.end].iter().collect::<String>()))
-            .collect();
-        if words.iter().any(|w| w == "--regex" || w == "-r") {
-            continue;
-        }
-        let function = words.iter().position(|w| w == "--function" || w == "-f").and_then(|i| words.get(i + 1)).cloned();
-        let Some(dd) = words.iter().position(|w| w == "--") else { continue };
-        let Some(name) = words.get(dd + 1) else { continue };
-        let replacement = function.or_else(|| words.get(dd + 2).cloned()).unwrap_or_default();
-        out.push(Comp {
-            word: name.clone(),
-            desc: format!("Abbreviation: {replacement}"),
-            no_space: true,
-            keep: false,
-            matched_as: None,
-            rank_floor: 0,
-            from_separator: false,
-        });
-    }
-    out
+    let comps = super::abbr::with(|all| {
+        let plain = all.iter().filter(|a| a.regex.is_none());
+        plain.map(|a| (a.name.clone(), a.description.clone().unwrap_or_else(|| format!("Abbreviation: {}", a.replacement)))).collect::<Vec<_>>()
+    });
+    let comp = |(word, desc)| Comp { word, desc, no_space: true, keep: false, matched_as: None, rank_floor: 0, from_separator: false };
+    comps.into_iter().map(comp).collect()
 }
 
 /// `$NAME` in a path, replaced by the variable's value (its elements joined
@@ -3340,6 +3381,23 @@ fn scope_extent(s: &[char], cursor: usize, process: bool) -> (usize, usize) {
     (start, end.max(start))
 }
 
+/// The part of the line `s` that `commandline`'s scope option names: the buffer `b`, or the
+/// job `j`, process `p` or token `t` at the cursor.
+pub(super) fn commandline_extent(s: &[char], cursor: usize, scope: char) -> (usize, usize) {
+    match scope {
+        'j' => scope_extent(s, cursor, false),
+        'p' => scope_extent(s, cursor, true),
+        't' => {
+            let toks = tokenize(s);
+            match toks.iter().find(|t| t.kind == TokKind::Str && t.start <= cursor && cursor <= t.end) {
+                Some(t) => (t.start, t.end),
+                None => (cursor, cursor),
+            }
+        }
+        _ => (0, s.len()),
+    }
+}
+
 /// `commandline` with only reading options, against `buffer` / `cursor` — or
 /// the completion's transient line while one runs. Prints like fish.
 pub fn commandline_read(args: &[String], buffer: &str, cursor: usize) -> i32 {
@@ -3390,18 +3448,7 @@ pub fn commandline_read(args: &[String], buffer: &str, cursor: usize) -> i32 {
         println!("{cursor}");
         return 0;
     }
-    let (start, end) = match scope {
-        'j' => scope_extent(&s, cursor, false),
-        'p' => scope_extent(&s, cursor, true),
-        't' => {
-            let toks = tokenize(&s);
-            match toks.iter().find(|t| t.kind == TokKind::Str && t.start <= cursor && cursor <= t.end) {
-                Some(t) => (t.start, t.end),
-                None => (cursor, cursor),
-            }
-        }
-        _ => (0, s.len()),
-    };
+    let (start, end) = commandline_extent(&s, cursor, scope);
     let range = &s[start..end];
     let pos = cursor.saturating_sub(start).min(range.len());
     let Some(mode) = mode else {
@@ -3719,20 +3766,9 @@ pub fn register_all() {
         print!("{out}");
         0
     });
-    crate::native_cmds::register("__fish_cmdline_read", |argv| {
-        // __fish_cmdline_read BUFFER CURSOR ARGS…
-        let buffer = argv.get(1).cloned().unwrap_or_default();
-        // (`-1`: no line editor and no completion running, so fish has no commandline to give)
-        if argv.get(2).is_some_and(|c| c == "-1") && transient().is_empty() {
-            if argv.iter().skip(3).any(|a| a == "-L") {
-                println!("1");
-                return settle(0);
-            }
-            return settle(1);
-        }
-        let cursor = argv.get(2).and_then(|c| c.parse().ok()).unwrap_or(0);
-        settle(commandline_read(argv.get(3..).unwrap_or(&[]), &buffer, cursor))
-    });
+    crate::native_cmds::register("__fish_cmdline", |argv| super::commandline::run(argv));
+    crate::native_cmds::register("__fish_argparse", |argv| super::argparse::run(argv));
+    crate::native_cmds::register("__fish_ulimit", |argv| super::ulimit::run(argv.get(1..).unwrap_or_default()));
 }
 
 // ---------------------------------------------------------------------------

@@ -1,29 +1,29 @@
-setopt bsd_echo no_banghist no_multios no_equals interactive_comments no_shwordsplit no_ksharrays
+builtin setopt bsd_echo no_banghist no_multios no_equals interactive_comments no_shwordsplit no_ksharrays
 __fish_echo() {
   local nl=1 sep=' ' esc= a i c out
   while (( $# )); do
     a=$1
-    if [[ $a == -- ]]; then shift; break; fi
+    if [[ $a == -- ]]; then builtin shift; break; fi
     [[ $a =~ '^-[nseE]+$' ]] || break
     for (( i = 2; i <= ${#a}; i++ )); do
       c=${a[i]}
       case $c in n) nl= ;; s) sep= ;; e) esc=1 ;; E) esc= ;; esac
     done
-    shift
+    builtin shift
   done
   out=${(pj.$sep.)@}
   # fish reads `\0` and up to three octal digits; zsh reads `\0` with up to three digits differently
   if [[ -n $esc ]]; then
-    setopt localoptions extendedglob
+    builtin setopt localoptions extendedglob
     # `\c` ends the output, newline included; an escape fish does not know is kept as written
     if [[ $out == *'\c'* ]]; then out=${out%%\\c*}; nl=; fi
-    out=${out//(#b)\\([^abefnrtvxXuUc0-7\\])/\\\\$match[1]}
+    out=${out//(#b)\\([^abefnrtvxc0-7\\])/\\\\$match[1]}
     while [[ $out == (#b)(*)\\0([0-7](#c1,3))(*) ]]; do
       out=$match[1]\\x${(l:2::0:)${$(( [##16] 8#$match[2] ))#16#}}$match[3]
     done
   fi
-  if [[ -n $esc ]]; then print -n -- "$out"; else print -rn -- "$out"; fi
-  [[ -n $nl ]] && print
+  if [[ -n $esc ]]; then builtin print -n -- "$out"; else builtin print -rn -- "$out"; fi
+  [[ -n $nl ]] && builtin print
   return 0
 }
 # where the running code is, for fish's error messages (fish/report.rs): the blocks it is
@@ -36,24 +36,24 @@ typeset -g __fish_bt=
 __fish_st() { local __s=$?; typeset -g $1=$__s; return $__s }
 # `__fish_lm[NAME]=PARAM` that keeps the status (emit.rs `register`)
 __fish_reg() { local __s=$?; __fish_lm[$1]=$2; return $__s }
-_() { print -r -- "$*" }
+_() { builtin print -rn -- "${(j::)@}" }
 __fish_builtin_q() { local n; for n; do [[ -n ${(M)${(f)"$(__fish_builtin_names)"}:#$n} ]] || return 1; done }
 # `builtin -n` and `builtin -q NAME…` (true when one of them is a builtin)
 __fish_builtin_query() {
   local a query= names= n
   while [[ ${1-} == -?* ]]; do
-    a=$1; shift
+    a=$1; builtin shift
     case $a in
       --) break ;;
       --query) query=1 ;;
       --names) names=1 ;;
       -h|--help|-*h*) __fish_print_help builtin; return 0 ;;
       -[qn]*) [[ $a == *q* ]] && query=1; [[ $a == *n* ]] && names=1 ;;
-      *) __fish_error usage builtin "$a: unknown option"; return 2 ;;
+      *) builtin print -u2 -r -- "builtin: $a: unknown option"; return 2 ;;
     esac
   done
   if [[ -n $query && -n $names ]]; then
-    print -r -u2 -- 'builtin: invalid option combination, --query and --names are mutually exclusive'
+    builtin print -r -u2 -- 'builtin: invalid option combination, --query and --names are mutually exclusive'
     return 2
   fi
   if [[ -n $names ]]; then __fish_builtin_names; return; fi
@@ -61,20 +61,42 @@ __fish_builtin_query() {
   return 1
 }
 __fish_command_query() {
-  local quiet= all= n r=0 a ch
-  local -a hits
-  while [[ ${1-} == -* && ${1-} != -- ]]; do
-    a=$1; shift
-    for ch in ${(s::)a#-}; do case $ch in q) quiet=1 ;; a) all=1 ;; esac; done
+  local quiet= all= find= n r=127
+  local -a hits __fish_go __fish_ga
+  __fish_getopt command +hasqv all=a help=h query=q quiet=q search=s -- "$@" || return
+  for n in $__fish_go; do
+    case $n in
+      h) __fish_print_help command; return 0 ;;
+      a) all=1 ;;
+      q) quiet=1 ;;
+    esac
   done
-  [[ ${1-} == -- ]] && shift
-  for n; do
-    hits=(${(f)"$(whence -p ${all:+-a} -- $n 2>/dev/null)"})
-    (( ${#hits} )) || { r=127; continue }
-    [[ -n $quiet ]] && continue
-    if [[ -n $all ]]; then print -rl -- $hits; else print -r -- $hits[1]; fi
+  for n in "${__fish_ga[@]}"; do
+    hits=(${(f)"$(builtin whence -p ${all:+-a} -- $n 2>/dev/null)"})
+    (( ${#hits} )) || continue
+    r=0
+    [[ -n $quiet ]] && return 0
+    if [[ -n $all ]]; then builtin print -rl -- $hits; else builtin print -r -- $hits[1]; fi
   done
   return $r
+}
+__fish_pwd() {
+  local o how=
+  local -a __fish_go __fish_ga
+  __fish_getopt pwd hLP help=h logical=L physical=P -- "$@" || return
+  for o in $__fish_go; do
+    case $o in
+      h) __fish_print_help pwd; return 0 ;;
+      *) how=$o ;;
+    esac
+  done
+  # (fish counts the options as well)
+  if (( ${#__fish_ga} )); then builtin print -u2 -r -- "pwd: expected 0 arguments; got $#"; return 2; fi
+  builtin pwd ${how:+-$how}
+}
+breakpoint() {
+  if (( $# )); then builtin print -u2 -r -- "breakpoint: expected 0 arguments; got $#"; return 2; fi
+  return 1
 }
 # `$name[tokens]`: the elements fish's parse_slice (expand.rs) selects, stored in the
 # array DEST. Usage: __fish_index DEST NAME 'TOKENS', or __fish_index DEST - 'TOKENS'
@@ -108,7 +130,7 @@ __fish_features() {
 # `no-` inverts one, a name that is no feature is a group (`4.0`) or `all`, and a
 # read-only feature never changes; an unknown name is ignored
 __fish_features_apply() {
-  setopt localoptions extendedglob
+  builtin setopt localoptions extendedglob
   local s e name val n g r d
   for s; do
     for e in ${(s:,:)s}; do
@@ -137,7 +159,7 @@ typeset -g __fish_job_control=interactive
 # record subcommand $1 of `status`; a second one is an error
 __fish_status_sub() {
   if [[ -n $sub ]]; then
-    print -u2 -r -- "status: $sub $1: options cannot be used together"; return 1
+    builtin print -u2 -r -- "status: $sub $1: options cannot be used together"; return 1
   fi
   sub=$1
 }
@@ -147,15 +169,15 @@ status() {
   # (its own options end at the subcommand's name for `get-file -x` and the like as well)
   __fish_getopt status L:cbilfnhj:t help=h current-filename=f current-line-number=n filename=f fish-path=P is-block=b is-command-substitution=c is-full-job-control=F is-interactive=i is-interactive-job-control=I is-interactive-read=R is-login=l is-no-job-control=N job-control:=j level:=L line=n line-number=n print-stack-trace=t -- "$@" || return
   while (( $#__fish_go )); do
-    o=$__fish_go[1]; shift __fish_go
+    o=$__fish_go[1]; builtin shift __fish_go
     case $o in
       h) __fish_print_help status; return 0 ;;
-      L) level=$__fish_go[1]; shift __fish_go
-         if [[ $level != (|-|+)<-> ]]; then print -u2 -r -- "status: $level: invalid integer"; return 2; fi
-         if [[ $level == -* || ${#level} -gt 10 || $level -gt 2147483647 ]]; then print -u2 -r -- "status: Invalid level value '$level'"; return 2; fi ;;
+      L) level=$__fish_go[1]; builtin shift __fish_go
+         if [[ $level != (|-|+)<-> ]]; then builtin print -u2 -r -- "status: $level: invalid integer"; return 2; fi
+         if [[ $level == -* || ${#level} -gt 10 || $level -gt 2147483647 ]]; then builtin print -u2 -r -- "status: Invalid level value '$level'"; return 2; fi ;;
       j) __fish_status_sub job-control || return
-         mode=$__fish_go[1] setmode=1; shift __fish_go
-         if [[ $mode != (full|interactive|none) ]]; then print -u2 -r -- "status: Invalid job control mode '$mode'"; return 1; fi ;;
+         mode=$__fish_go[1] setmode=1; builtin shift __fish_go
+         if [[ $mode != (full|interactive|none) ]]; then builtin print -u2 -r -- "status: Invalid job control mode '$mode'"; return 1; fi ;;
       c) __fish_status_sub is-command-substitution || return ;;
       b) __fish_status_sub is-block || return ;;
       i) __fish_status_sub is-interactive || return ;;
@@ -177,18 +199,18 @@ status() {
       buildinfo) o=build-info ;;
       print-stack-trace) o=stack-trace ;;
       basename|build-info|current-command|current-commandline|dirname|features|filename|fish-path|function|get-file|is-block|is-breakpoint|is-command-substitution|is-full-job-control|is-interactive|is-interactive-job-control|is-interactive-read|is-login|is-no-job-control|line-number|list-files|language|job-control|stack-trace|terminal|terminal-os|test-feature|test-terminal-feature) o=$1 ;;
-      *) print -u2 -r -- "status $1: invalid subcommand"; return 2 ;;
+      *) builtin print -u2 -r -- "status $1: invalid subcommand"; return 2 ;;
     esac
     __fish_status_sub $o || return
-    shift
+    builtin shift
   fi
   case $sub in
     '')
-      [[ -o login ]] && print -r -- 'This is a login shell' || print -r -- 'This is not a login shell'
+      [[ -o login ]] && builtin print -r -- 'This is a login shell' || builtin print -r -- 'This is not a login shell'
       case $__fish_job_control in
-        interactive) print -r -- 'Job control: Only on interactive jobs' ;;
-        none) print -r -- 'Job control: Never' ;;
-        *) print -r -- 'Job control: Always' ;;
+        interactive) builtin print -r -- 'Job control: Only on interactive jobs' ;;
+        none) builtin print -r -- 'Job control: Never' ;;
+        *) builtin print -r -- 'Job control: Always' ;;
       esac
       __fish_error trace
       return 0 ;;
@@ -200,29 +222,29 @@ status() {
             for mode in LANGUAGE LC_ALL LC_MESSAGES LANG; do
               [[ -n ${(P)mode-} ]] && { o="$mode variable"; break }
             done
-            print -r -- "Active languages (source: $o):"$'\n  Fluent: en\n  gettext:' ;;
-        list-available) print -r -- en ;;
+            builtin print -r -- "Active languages (source: $o):"$'\n  Fluent: en\n  gettext:' ;;
+        list-available) builtin print -r -- en ;;
         set|unset) ;;
-        *) print -u2 -r -- "status language: $1: invalid subcommand"; return 2 ;;
+        *) builtin print -u2 -r -- "status language: $1: invalid subcommand"; return 2 ;;
       esac
       return 0 ;;
     job-control|test-feature|test-terminal-feature)
       if [[ -z $setmode ]] && (( $# != 1 )); then
-        print -u2 -r -- "status $sub: expected 1 arguments; got $#"; return 2
+        builtin print -u2 -r -- "status $sub: expected 1 arguments; got $#"; return 2
       fi ;;
-    *) if (( $# )); then print -u2 -r -- "status $sub: expected 0 arguments; got $#"; return 2; fi ;;
+    *) if (( $# )); then builtin print -u2 -r -- "status $sub: expected 0 arguments; got $#"; return 2; fi ;;
   esac
   case $sub in
     job-control)
       [[ -n $setmode ]] || mode=$1
       if [[ $mode != (full|interactive|none) ]]; then
-        print -u2 -r -- "status job-control: Invalid job control mode '$mode'"; return 1
+        builtin print -u2 -r -- "status job-control: Invalid job control mode '$mode'"; return 1
       fi
       __fish_job_control=$mode ;;
     test-feature) [[ -n ${__fish_feature_flags[$1]-} ]] || return 2; [[ ${__fish_feature_flags[$1]} == on ]] ;;
     test-terminal-feature)
       if [[ $1 != scroll-content-up ]]; then
-        print -u2 -r -- "status test-terminal-feature: unrecognized feature '$1'"; return 2
+        builtin print -u2 -r -- "status test-terminal-feature: unrecognized feature '$1'"; return 2
       fi
       return 1 ;;
     is-interactive) [[ -o interactive ]] ;;
@@ -236,23 +258,23 @@ status() {
     is-no-job-control) [[ $__fish_job_control == none ]] ;;
     filename|basename|dirname)
       file=${__fish_srcfile:-$__fish_file}
-      if [[ $file != (-|embedded:*) && ! -f $file ]]; then print -r -- 'Standard input'
+      if [[ $file != (-|embedded:*) && ! -f $file ]]; then builtin print -r -- 'Standard input'
       else
         case $sub in
-          filename) print -r -- $file ;;
-          basename) print -r -- ${file:t} ;;
-          dirname) print -r -- ${file:h} ;;
+          filename) builtin print -r -- $file ;;
+          basename) builtin print -r -- ${file:t} ;;
+          dirname) builtin print -r -- ${file:h} ;;
         esac
       fi ;;
-    current-command) print -r -- $__fish_status_command ;;
-    current-commandline) print -r -- $__fish_status_commandline ;;
-    function) [[ $level == 1 && -n $__fish_srcfn ]] && print -r -- $__fish_srcfn || print -r -- 'Not a function' ;;
-    fish-path) print -r -- '@ZSHRS@' ;;
-    line-number) print -r -- ${${__fish_at%% *}:-1} ;;
+    current-command) builtin print -r -- $__fish_status_command ;;
+    current-commandline) builtin print -r -- $__fish_status_commandline ;;
+    function) [[ $level == 1 && -n $__fish_srcfn ]] && builtin print -r -- $__fish_srcfn || builtin print -r -- 'Not a function' ;;
+    fish-path) builtin print -r -- '@ZSHRS@' ;;
+    line-number) builtin print -r -- ${${__fish_at%% *}:-1} ;;
     stack-trace) __fish_error trace ;;
     build-info)
-      print -rl -- 'Build system: CMake' 'Version: @FISH_VERSION@' 'Target (and host): @TARGET@' 'Profile: release' 'Features: localize-messages' '' ;;
-    terminal) print ;;
+      builtin print -rl -- 'Build system: CMake' 'Version: @FISH_VERSION@' 'Target (and host): @TARGET@' 'Profile: release' 'Features: localize-messages' '' ;;
+    terminal) builtin print ;;
     terminal-os) return 1 ;;
   esac
 }
@@ -295,7 +317,7 @@ __fish_set_list() {
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
       __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__srt|__hasin|__virtual|__own|__fn|__fv) continue ;;
-      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst|sws|swv)) continue ;;
+      __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_?(|?)(|?)(|?)|__fish_(srcfile|srcfn|argv|argv_opts|argflags|ipf<->|hist_app|abbr_keys)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
       __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
       __*) (( ${+__fish_internal[$__n]} )) && continue; [[ $__sc == l ]] && continue ;;
@@ -316,6 +338,8 @@ __fish_set_list() {
       path) __k=PATH; [[ $__sc == l ]] && continue ;;
       cdpath) __k=CDPATH; [[ $__sc == l ]] && continue ;;
       manpath) __k=MANPATH; [[ $__sc == l ]] && continue ;;
+      # (what `argparse` set in the function)
+      _flag_*|argv_opts) [[ $__sc != l || -n $__hasin && ${(Pt)__n} == *local* ]] || continue ;;
       *) [[ $__sc == l ]] && continue ;;
     esac
     __t=${(Pt)__n}
@@ -375,34 +399,33 @@ __fish_set_list() {
     [[ -n $__ex ]] && (( ! ${+SHLVL} )) && __out+=(SHLVL)
     __fish_cpsort "${__out[@]}"; __out=("${__srt[@]}")
   fi
-  (( ${#__out} )) && print -rl -- "${(@)__out}"
+  (( ${#__out} )) && builtin print -rl -- "${(@)__out}"
   return 0
 }
-# read -z with several variables or -a: split the NUL-terminated record on whitespace as
-# fish does; the last variable keeps the rest of the record as it is, newline included
-__fish_readz() {
-  setopt localoptions extendedglob
-  local __fish_rzm=$1 __fish_rzs __fish_rzn __fish_rzw; shift
-  IFS= builtin read -r -d '' __fish_rzs; local __fish_rzr=$?
-  [[ $__fish_rzr == 1 && -n $__fish_rzs ]] && __fish_rzr=0
-  if [[ $__fish_rzm == a ]]; then
-    __fish_rzw=(${=__fish_rzs}); set -A "$1" "${__fish_rzw[@]}"
-    return $__fish_rzr
-  fi
-  while (( $# > 1 )); do
-    __fish_rzs=${__fish_rzs##[[:space:]]#}
-    __fish_rzn=${__fish_rzs%%[[:space:]]*}
-    : ${(P)1::=$__fish_rzn}
-    __fish_rzs=${__fish_rzs#$__fish_rzn}
-    shift
+# `read` without its assignments (read.rs); on a terminal the line is asked for here
+__fish_read() {
+  local __fish_rdl __fish_rdp __fish_rdc __fish_rdh __fish_rdq= s
+  local -a o=(-r)
+  builtin unset __fish_rdl
+  __fish_readn "$@"; s=$?
+  (( s == 200 )) || return $s
+  [[ -n $__fish_rdq ]] && __fish_rdp=$(__fish_eval "$__fish_rdq")
+  [[ -n $__fish_rdh ]] && o+=(-s)
+  (( __fish_rdc )) && o+=(-k $__fish_rdc)
+  if IFS= builtin read $o "__fish_rdl?$__fish_rdp"; then s=0; else s=1; fi
+  [[ -n $__fish_rdh ]] && builtin print -u2
+  if (( s )); then __fish_readn "$@" </dev/null; else __fish_readn "$@"; fi
+}
+# the assignments, to names that were not known before it ran
+__fish_read_set() {
+  local i
+  for (( i = 1; i <= $#__fish_rdn; i++ )); do
+    __fish_set_dynamic ${__fish_rds:+-$__fish_rds} "$__fish_rdn[i]" "${(@P)${:-__fish_rd$i}}"
   done
-  __fish_rzs=${__fish_rzs##[[:space:]]#}
-  : ${(P)1::=$__fish_rzs}
-  return $__fish_rzr
 }
 
 __fish_set_show() {
-  local z=$1 n=$2 t kind=global exp=unexported cnt
+  local z=$1 n=$2 t kind=${3-global} exp=unexported cnt
   local -a vals
   [[ ${+parameters[$z]} == 1 ]] || return 0
   t=${(Pt)z}
@@ -410,8 +433,7 @@ __fish_set_show() {
   [[ $t == *export* || $z == __fx_* ]] && exp=exported
   if [[ $t == array* ]]; then vals=("${(@P)z}")
   elif [[ $exp == exported ]]; then
-    # an exported list is one joined string in the environment
-    if __fish_is_pathvar $n; then vals=("${(@s.:.)${(P)z}}"); else vals=(${=${(P)z}}); fi
+    if __fish_is_pathvar $n; then vals=("${(@s.:.)${(P)z}}"); else vals=("${(P)z}"); fi
   else vals=("${(P)z}"); fi
   local what="with ${#vals} elements" orig
   case $n in
@@ -420,19 +442,33 @@ __fish_set_show() {
       what="a path variable with ${#vals} elements" ;;
     *) __fish_is_pathvar $n && what="a path variable with ${#vals} elements" ;;
   esac
-  print -r -- "\$${n}: set in $kind scope, $exp, $what"
+  case $n in
+    FISH_VERSION|PWD|SHLVL|_|fish_kill_signal|fish_killring|fish_pid|history|hostname|pipestatus|status|status_generation|version) what+=' (read-only)' ;;
+  esac
+  builtin print -r -- "\$${n}: set in $kind scope, $exp, $what"
   local i
-  for (( i = 1; i <= ${#vals}; i++ )); do __fish_show_value "${vals[i]}"; print -r -- "\$${n}[$i]: |$__fish_shown|"; done
-  [[ $exp == exported ]] && orig=$(__fish_inherited $n) && print -r -- "\$${n}: originally inherited as |$orig|"
+  for (( i = 1; i <= ${#vals}; i++ )); do __fish_show_value "${vals[i]}"; builtin print -r -- "\$${n}[$i]: |$__fish_shown|"; done
+  [[ $exp == exported ]] && orig=$(__fish_inherited $n) && __fish_show_value "$orig" && builtin print -r -- "\$${n}: originally inherited as |$__fish_shown|"
   return 0
 }
-typeset -gA __fish_abbrs __fish_fnsrc __fish_fnlines __fish_fnline __fish_fnfile __fish_aliases __fish_fndesc __fish_fnshadow
+# `set -S`: all of them
+__fish_set_show_all() {
+  local n z
+  for n in ${(f)"$(__fish_set_list --names)"}; do
+    if (( ${+parameters[__fx_$n]} )); then z=__fx_$n; else z=${__fish_zmap[$n]-$n}; fi
+    [[ $n == status ]] && continue
+    __fish_set_show $z $n
+  done
+}
+# (report.rs `too_deep` is fish's limit, on the script's own functions)
+FUNCNEST=6000
+typeset -gA __fish_fnsrc __fish_fnlines __fish_fnline __fish_fnfile __fish_aliases __fish_fndesc __fish_fnshadow
 # fish variable name -> zsh parameter, for names only known at run time (`$$name`)
 typeset -gA __fish_zmap=(PATH path CDPATH cdpath MANPATH manpath hostname __fish_virt_hostname)
 for __n in path cdpath fpath manpath mailpath module_path signals options commands functions aliases parameters history widgets keymaps modules nameddirs userdirs galiases saliases funcstack jobtexts builtins reswords status prompt psvar watch; do
   [[ -n ${__fish_zmap[$__n]+x} ]] || __fish_zmap[$__n]=_fish_v_$__n
 done
-unset __n
+builtin unset __n
 # variables fish always has that no zsh parameter stands for: readable through `$$name`
 typeset -ga __fish_virt_status_generation=(0) __fish_virt_fish_killring=() __fish_virt_history=() __fish_virt_fish_bind_mode=(default) __fish_virt_IFS=($'\n \t') __fish_virt_hostname=()
 # `--no-config` (`-f`) is also fish's private mode: fish_private_mode is 1 and
@@ -441,107 +477,48 @@ typeset -ga __fish_virt_status_generation=(0) __fish_virt_fish_killring=() __fis
 __fish_zmap+=(fish_history __fish_virt_fish_history IFS __fish_virt_IFS status '?' status_generation __fish_virt_status_generation fish_killring __fish_virt_fish_killring history __fish_virt_history fish_bind_mode __fish_virt_fish_bind_mode fish_private_mode __fish_virt_fish_private_mode)
 (( COLUMNS )) || COLUMNS=80
 (( LINES )) || LINES=24
-typeset -ga __fish_abbr_order
-# fish's abbr (builtins/abbr.rs). A record is "position US expansion US regex US function US
-# cursor-marker US commands" (US = \x1f, the commands joined by \x02), kept in the order added.
-# Only a plain one (no regex, function or command restriction) is also a zsh alias, which is
-# what expands it at the prompt.
+# fish's abbr: the abbreviations are kept by abbr.rs
 __fish_abbr() {
-  local pos=command a name exp regex= func= cursor= op= rec old new i line
-  local -a args=() cmds=() ops=() f
-  local us=$'\x1f'
-  while (( $# )); do
-    a=$1; shift
-    case $a in
-      -a|--add) ops+=(add) ;; -e|--erase) ops+=(erase) ;; -l|--list) ops+=(list) ;;
-      -s|--show) ops+=(show) ;; -q|--query) ops+=(query) ;; --rename) ops+=(rename) ;;
-      -p|--position|-r|--regex|-f|--function|-c|--command)
-        (( $# )) || { print -u2 -r -- "abbr: $a: option requires an argument"; return 2 }
-        case $a in
-          -p|--position) pos=$1 ;; -r|--regex) regex=$1 ;; -f|--function) func=$1 ;; *) cmds+=($1) ;;
-        esac
-        shift ;;
-      --position=*) pos=${a#*=} ;; --regex=*) regex=${a#*=} ;;
-      --function=*) func=${a#*=} ;; --command=*) cmds+=(${a#*=}) ;;
-      --set-cursor) cursor=% ;; --set-cursor=*) cursor=${a#*=} ;;
-      -h|--help) return 0 ;;
-      --) args+=("$@"); break ;;
-      -*) print -u2 -r -- "abbr: $a: unknown option"; return 2 ;;
-      *) args+=("$a") ;;
-    esac
+  __fish_abbr_run "$@" || return
+  # the keys that expand them, once there is one
+  [[ -o interactive && -z ${__fish_abbr_keys-} && $1 != (-*[eqls]*|--erase|--query|--list|--show|--rename) ]] || return 0
+  (( $# )) || return 0
+  typeset -g __fish_abbr_keys=1
+  local m k
+  builtin zle -N __fish_insert_and_expand
+  builtin zle -N accept-line __fish_accept_line
+  for m in emacs viins; do
+    for k in ' ' ';' '|' '&' '>' '<' ')'; do builtin bindkey -M $m -- "$k" __fish_insert_and_expand; done
   done
-  if (( ${#ops} > 1 )); then print -u2 -r -- "abbr: Cannot combine options ${ops[1]}, ${ops[2]}"; return 2; fi
-  op=${ops[1]:-}
-  [[ -z $op ]] && { (( ${#args} )) && op=add || op=show }
-  if [[ $pos != (command|anywhere) ]]; then
-    print -u2 -r -- "abbr: Invalid position '$pos'"$'\n'"Position must be one of: command, anywhere"; return 2
-  fi
-  case $op in
-    add)
-      if [[ -n $func ]]; then
-        (( ${#args} )) || { print -u2 -r -- 'abbr --add: Requires at least two arguments'; return 2 }
-        (( ${#args} == 1 )) || { print -u2 -r -- 'abbr: too many arguments'; return 2 }
-      else
-        (( ${#args} >= 2 )) || { print -u2 -r -- 'abbr --add: Requires at least two arguments'; return 2 }
-      fi
-      name=$args[1]; exp="${(j: :)args[2,-1]}"
-      if [[ $name == *[[:space:]]* ]]; then
-        print -u2 -r -- "abbr --add: Abbreviation '$name' cannot have spaces in the word"; return 2
-      fi
-      (( ${#cmds} )) && pos=anywhere
-      __fish_abbr_order=("${(@)__fish_abbr_order:#$name}" $name)
-      __fish_abbrs[$name]="$pos$us$exp$us$regex$us$func$us$cursor$us${(pj:\x02:)cmds}"
-      unalias -- "$name" 2>/dev/null
-      if [[ -z $regex && -z $func && ${#cmds} == 0 ]]; then
-        if [[ $pos == anywhere ]]; then alias -g -- "$name=$exp"; else alias -- "$name=$exp"; fi
-      fi ;;
-    show)
-      for name in "${__fish_abbr_order[@]}"; do
-        f=("${(@ps:\x1f:)__fish_abbrs[$name]}")
-        line="abbr -a"
-        [[ $f[1] == anywhere ]] && line+=" --position anywhere"
-        [[ -n $f[3] ]] && line+=" --regex $(string escape -- "$f[3]")"
-        for i in ${(ps:\x02:)f[6]}; do line+=" --command $(string escape -- $i)"; done
-        [[ -n $f[5] ]] && line+=" --set-cursor=$(string escape -- "$f[5]")"
-        [[ -n $f[4] ]] && line+=" --function $(string escape -- $f[4])"
-        line+=" -- $(string escape -- $name)"
-        [[ -z $f[4] || -n $f[2] ]] && line+=" $(string escape -- "$f[2]")"
-        print -r -- $line
-      done ;;
-    list) (( ${#__fish_abbr_order} )) && print -rl -- "${__fish_abbr_order[@]}" ;;
-    query)
-      for name in "${args[@]}"; do [[ -n ${__fish_abbrs[$name]+x} ]] && return 0; done
-      return 1 ;;
-    erase)
-      (( ${#args} )) || return 1
-      i=0
-      for name in "${args[@]}"; do
-        [[ -n ${__fish_abbrs[$name]+x} ]] || { i=4; continue }
-        unset "__fish_abbrs[$name]"
-        __fish_abbr_order=("${(@)__fish_abbr_order:#$name}")
-        unalias -- "$name" 2>/dev/null
-      done
-      return $i ;;
-    rename)
-      (( ${#args} == 2 )) || { print -u2 -r -- 'abbr --rename: Requires exactly two arguments'; return 2 }
-      old=$args[1] new=$args[2]
-      [[ $new == *[[:space:]]* ]] && { print -u2 -r -- "abbr --rename: Abbreviation '$new' cannot have spaces in the word"; return 2 }
-      [[ -n ${__fish_abbrs[$old]+x} ]] || { print -u2 -r -- "abbr --rename: No abbreviation named $old with the specified command restrictions"; return 1 }
-      rec=$__fish_abbrs[$old]
-      f=("${(@ps:\x1f:)rec}")
-      if [[ -n $f[6] ]] && (( ! ${#cmds} )); then
-        print -u2 -r -- "abbr --rename: No abbreviation named $old with the specified command restrictions"; return 1
-      fi
-      [[ -n ${__fish_abbrs[$new]+x} ]] && { print -u2 -r -- "abbr --rename: Abbreviation $new already exists, cannot rename $old"; return 2 }
-      unset "__fish_abbrs[$old]"; unalias -- "$old" 2>/dev/null
-      __fish_abbrs[$new]=$rec
-      __fish_abbr_order[${__fish_abbr_order[(ie)$old]}]=$new
-      if [[ -z $f[3] && -z $f[4] && -z $f[6] ]]; then
-        if [[ $f[1] == anywhere ]]; then alias -g -- "$new=$f[2]"; else alias -- "$new=$f[2]"; fi
-      fi ;;
-  esac
   return 0
 }
+# the abbreviation the cursor (less $1 characters) is on, replaced (reader.rs
+# `reader_expand_abbreviation_at_cursor`)
+__fish_expand_abbr() {
+  local -a __fish_ab
+  __fish_abbr_match "$BUFFER" $(( CURSOR - $1 )) ${2-} || return
+  # START END TOKEN, then a replacement, its kind and its cursor marker for each match
+  local from=$__fish_ab[1] to=$__fish_ab[2] token=$__fish_ab[3] text left
+  integer i at=$CURSOR
+  for (( i = 4; i <= ${#__fish_ab}; i += 3 )); do
+    text=$__fish_ab[i]
+    if [[ $__fish_ab[i+1] == function ]]; then
+      text=$("$text" "$token") || continue
+    fi
+    (( at = at - to + from + ${#text} ))
+    if [[ -n $__fish_ab[i+2] && $text == *"$__fish_ab[i+2]"* ]]; then
+      left=${text%%"$__fish_ab[i+2]"*}
+      text=$left${text#*"$__fish_ab[i+2]"}
+      at=$(( from + ${#left} ))
+    fi
+    BUFFER=${BUFFER[1,from]}$text${BUFFER[to+1,-1]}
+    CURSOR=$at
+    return 0
+  done
+  return 1
+}
+__fish_insert_and_expand() { builtin zle .self-insert; __fish_expand_abbr 1; return 0 }
+__fish_accept_line() { __fish_expand_abbr 0 execute; builtin zle .accept-line }
 # Is the fish variable NAME a path variable? `set --path` / `--unpath` record it (`:` /
 # ` `); otherwise the name decides (variable_should_auto_pathvar,
 # env/impl/environment.rs:46).
@@ -560,7 +537,7 @@ __fish_colon_split() {
 }
 __fish_pvsplit() {
   local __s=$? __n=$1
-  shift
+  builtin shift
   if __fish_is_pathvar $__n; then __fish_colon_split "$@"; else __fish_csv=("$@"); fi
   return $__s
 }
@@ -587,7 +564,7 @@ __fish_uvar_has() {
 # then come the current elements; the new list is left in __fish_io.
 __fish_set_idx() {
   local __m=$1 __s="$2]" __had=$3 __p=1 __n __l __r __k __bad=
-  shift 3
+  builtin shift 3
   local -a __cur=("$@") __ix=()
   local __len=${#__cur}
   while [[ ${__s[__p]} != ']' ]]; do
@@ -617,7 +594,7 @@ __fish_set_idx() {
     fi
   done
   if [[ -n $__bad ]]; then
-    print -u2 -r -- "set: Invalid index starting at '$__bad'"
+    __fish_error usage set "Invalid index starting at '$__bad'"$'\n\n'
     [[ $__m == (erase|query) ]] && return 1
     return 2
   fi
@@ -633,11 +610,11 @@ __fish_set_idx() {
     return 0
   fi
   for __k in $__ix; do
-    (( __k > 0 )) || { print -u2 -r -- 'set: array index out of bounds'; return 2; }
+    (( __k > 0 )) || { __fish_error usage set 'array index out of bounds'; return 2; }
   done
-  [[ $__m == slice ]] && { print -u2 -r -- 'set: Cannot use --append or --prepend when assigning to a slice'; return 2; }
+  [[ $__m == slice ]] && { __fish_error usage set 'Cannot use --append or --prepend when assigning to a slice'; return 2; }
   if (( ${#__ix} != ${#__fish_iv} )); then
-    print -u2 -r -- "set: given ${#__ix} indexes but ${#__fish_iv} values"
+    builtin print -u2 -r -- "set: given ${#__ix} indexes but ${#__fish_iv} values"
     return 2
   fi
   for (( __k = 1; __k <= ${#__ix}; __k++ )); do
@@ -674,35 +651,59 @@ __fish_set_dynamic() {
       --append) app=1 ;;
       --prepend) pre=1 ;;
       --global|--universal) glob=1 ;;
-      --) shift; break ;;
-      --*) ;;
+      --) builtin shift; break ;;
+      --local|--function|--names|--unexport|--universal|--show|--long|--path|--unpath|--no-event|--help) ;;
+      --*) builtin print -u2 -r -- "set: $o: unknown option"; return 2 ;;
       *) for ch in ${(s::)o#-}; do
            case $ch in x) exp=1 ;; e) erase=1 ;; q) query=1 ;; a) app=1 ;; p) pre=1 ;; g|U) glob=1 ;; esac
          done ;;
     esac
-    shift
+    builtin shift
   done
   # no name, when the name was a variable that expanded to nothing (`set -q $v`): fish
   # answers a query with 255, refuses an erase, and lists otherwise
   if (( ! $# )); then
     [[ -n $query ]] && return 255
-    [[ -n $erase ]] && { print -u2 -r -- "set: --erase: option requires an argument"; return 2; }
+    [[ -n $erase ]] && { __fish_error usage set '--erase: option requires an argument'; return 2; }
+    [[ -n $app$pre ]] && { __fish_error usage set 'expected >= 1 arguments; got 0'; return 2; }
     __fish_set_list ${glob:+--global}
     return
   fi
-  n=$1; shift
+  # an erase or a query is of each name, `name[index]` too
+  if [[ -n $erase$query ]] && (( $# > 1 )); then
+    local rc=0 r
+    for o; do
+      __fish_set_dynamic ${glob:+-g} ${erase:+-e} ${query:+-q} -- "$o"; r=$?
+      if [[ -n $query ]]; then (( rc += (r != 0) )); else (( r )) && rc=$r; fi
+    done
+    return $rc
+  fi
+  n=$1; builtin shift
   [[ -n $n ]] || return 1
+  if [[ -n $erase$query && $n == ?*\[*\] ]]; then
+    local ix=${${n#*\[}%\]} at=${n%%\[*}
+    __fish_deref __fish_rv $at
+    if [[ -n $query ]]; then __fish_set_idx query "$ix" $(( ${#__fish_rv} > 0 )) "${__fish_rv[@]}"; return; fi
+    __fish_set_idx erase "$ix" $(( ${#__fish_rv} > 0 )) "${__fish_rv[@]}" || return
+    __fish_set_dynamic ${glob:+-g} -- $at "${__fish_io[@]}"
+    return
+  fi
+  if [[ -z $query && ${n%%\[*} == *[^A-Za-z0-9_]* ]]; then
+    __fish_error usage set "$n: invalid variable name. See \`help language#shell-variable-and-function-names\`"; return 2
+  fi
+  [[ -n $query && $n == *[^A-Za-z0-9_\[\]\ .-]* ]] && return 1
   local fname=$n
   # the variables fish always has, bar `_` and the terminal colour theme
   if [[ -n $query ]]; then
     case $n in
-      status|status_generation|fish_killring|fish_bind_mode|history|pipestatus|hostname|fish_pid|COLUMNS|LINES|EUID|IFS) return 0 ;;
+      status|status_generation|fish_killring|fish_bind_mode|history|pipestatus|hostname|fish_pid|COLUMNS|LINES|EUID) return 0 ;;
       _|fish_terminal_color_theme) return 1 ;;
     esac
   fi
   case $n in
     PATH) n=path ;; CDPATH) n=cdpath ;; MANPATH) n=manpath ;; hostname) n=__fish_virt_hostname ;;
     fish_history|fish_private_mode) n=__fish_virt_$n ;;
+    [0-9]*) n=_fish_v_$n ;;
     *) n=${__fish_zmap[$n]-$n} ;;
   esac
   # a local in view (`__fish_lm`, emit.rs `dynamic_names`), unless the global is asked for;
@@ -713,7 +714,7 @@ __fish_set_dynamic() {
   if [[ -n $query ]]; then builtin eval "(( \${+$n} ))"; return; fi
   if [[ -n $erase ]]; then
     builtin eval "(( \${+$n} ))" || return 4
-    unset "$n"
+    builtin unset "$n"
     [[ -n $mapped ]] && typeset -gn "$n=$g"
     return 0
   fi
@@ -725,12 +726,12 @@ __fish_set_dynamic() {
   fi
   if [[ -n $exp ]]; then
     local -a __v=("$@")
-    [[ ${(Pt)n} == array* ]] && unset "$n"
+    [[ ${(Pt)n} == array* ]] && builtin unset "$n"
     typeset -gx "$n=${(pj:$sep:)__v}"
     return 0
   fi
   if [[ -z $mapped ]]; then
-    [[ -n ${parameters[$n]} && ${(Pt)n} != array* ]] && unset "$n"
+    [[ -n ${parameters[$n]} && ${(Pt)n} != array* ]] && builtin unset "$n"
     typeset -ga "$n"
   fi
   if [[ -n $app ]]; then builtin eval "$n+=(\"\$@\")"
@@ -751,18 +752,18 @@ type() {
   local -a __fish_go __fish_ga files
   __fish_getopt type hasftpPq help=h all=a short=s no-functions=f type=t path=p force-path=P query=q quiet=q color:=c -- "$@" || return
   while (( $#__fish_go )); do
-    o=$__fish_go[1]; shift __fish_go
+    o=$__fish_go[1]; builtin shift __fish_go
     case $o in
       h) __fish_print_help type; return 0 ;;
       a) all=1 ;;
       s) short=1 ;;
       f) nofn=1 ;;
-      c) color=$__fish_go[1]; shift __fish_go
+      c) color=$__fish_go[1]; builtin shift __fish_go
          if [[ $color != (always|never|auto) ]]; then
-           print -u2 -r -- "type: Invalid value for '--color' option: '$color'. Expected 'always', 'never', or 'auto'"
+           builtin print -u2 -r -- "type: Invalid value for '--color' option: '$color'. Expected 'always', 'never', or 'auto'"
            return 2
          fi ;;
-      *) if [[ -n $what && $what != $o ]]; then print -u2 -r -- 'type: invalid option combination'; return 2; fi
+      *) if [[ -n $what && $what != $o ]]; then builtin print -u2 -r -- 'type: invalid option combination'; return 2; fi
          what=$o ;;
     esac
   done
@@ -772,14 +773,14 @@ type() {
       found=1 r=0
       case $what in
         q) return 0 ;;
-        t) print -r -- function ;;
-        p) print -r -- "$(__fish_function_file $n)" ;;
+        t) builtin print -r -- function ;;
+        p) builtin print -r -- "$(__fish_function_file $n)" ;;
         *) w=$(__fish_defined_in $n)
-           if [[ -n $short ]]; then print -r -- "$n is a function ($w)"
+           if [[ -n $short ]]; then builtin print -r -- "$n is a function ($w)"
            else
-             print -r -- "$n is a function with definition"
-             w="# $w"$'\n'${__fish_fnsrc[$n]}
-             if [[ $color == always || ( $color == auto && -t 1 ) ]]; then __fish_colorize "$w"; else print -r -- "$w"; fi
+             builtin print -r -- "$n is a function with definition"
+             __fish_definition $n; w="# $w"$'\n'$__fish_ind
+             if [[ $color == always || ( $color == auto && -t 1 ) ]]; then __fish_colorize "$w"; else builtin print -r -- "$w"; fi
            fi ;;
       esac
       [[ -n $all ]] || continue
@@ -788,8 +789,8 @@ type() {
       found=1 r=0
       case $what in
         q) return 0 ;;
-        t) print -r -- builtin ;;
-        *) print -r -- "$n is a builtin" ;;
+        t) builtin print -r -- builtin ;;
+        *) builtin print -r -- "$n is a builtin" ;;
       esac
       [[ -n $all ]] || continue
     fi
@@ -797,22 +798,22 @@ type() {
       found=1 r=0
       case $what in
         q) return 0 ;;
-        t) print -r -- implicit-cd ;;
-        *) print -r -- "$n is an implicit cd command" ;;
+        t) builtin print -r -- implicit-cd ;;
+        *) builtin print -r -- "$n is an implicit cd command" ;;
       esac
       [[ -n $all ]] || continue
     fi
-    if [[ -n $all ]]; then files=(${(f)"$(whence -pa -- $n 2>/dev/null)"}); else files=(${(f)"$(whence -p -- $n 2>/dev/null)"}); fi
+    if [[ -n $all ]]; then files=(${(f)"$(builtin whence -pa -- $n 2>/dev/null)"}); else files=(${(f)"$(builtin whence -p -- $n 2>/dev/null)"}); fi
     for f in $files; do
       found=1 r=0
       case $what in
         q) return 0 ;;
-        t) print -r -- file; break ;;
-        [pP]) print -r -- $f ;;
-        *) print -r -- "$n is $f" ;;
+        t) builtin print -r -- file; break ;;
+        [pP]) builtin print -r -- $f ;;
+        *) builtin print -r -- "$n is $f" ;;
       esac
     done
-    [[ -n $found || $what == [qp] ]] || print -u2 -r -- "type: Could not find '$n'"
+    [[ -n $found || $what == [qp] ]] || builtin print -u2 -r -- "type: Could not find '$n'"
   done
   return $r
 }
@@ -850,16 +851,16 @@ __fish_standin_meta() {
   # (a stand-in still wrapped by __fish_standin_wrap goes back to its own body)
   if [[ -n ${__fish_standin_body[$n]+x} ]]; then
     [[ ${functions[$n]-} == ${__fish_standin_wrapped[$n]} ]] && functions[$n]=${__fish_standin_body[$n]}
-    unset "__fish_standin_body[$n]" "__fish_standin_wrapped[$n]"
+    builtin unset "__fish_standin_body[$n]" "__fish_standin_wrapped[$n]"
   fi
   [[ -n ${__fish_fnsrc[$n]+x} || -n ${__fish_standin_done[$n]+x} ]] && return 0
   (( ${+functions[$n]} )) || return 1
   __fish_standin_done[$n]=1
   __fish_status_file get-file functions/$n.fish >/dev/null 2>&1 || return 1
   saved=$(builtin functions -- $n)
-  unfunction -- $n
+  builtin unfunction -- $n
   __fish_autoload $n 2>/dev/null
-  unfunction -- $n 2>/dev/null
+  builtin unfunction -- $n 2>/dev/null
   eval "$saved"
 }
 # fish autoloads one of its functions (`history`, `isatty`, ...) the first time it is
@@ -867,7 +868,7 @@ __fish_standin_meta() {
 # for one (the names come from the shell, mod.rs) loads that metadata on its first call
 __fish_standin_wrap() {
   local n
-  for n; do
+  for n in ${@:|__fish_own_names}; do
     (( ${+functions[$n]} )) || continue
     __fish_standin_body[$n]=${functions[$n]}
     functions[$n]="__fish_sms=\$?; __fish_standin_meta $n; __fish_ret \$__fish_sms
@@ -875,14 +876,18 @@ ${functions[$n]}"
     __fish_standin_wrapped[$n]=${functions[$n]}
   done
 }
-# fish's `which` finds files only; `umask` prints four octal digits
-which() {
-  local n p r=0
-  for n; do
-    p=$(whence -p -- $n 2>/dev/null) && print -r -- $p || r=1
-  done
-  return $r
+# `set umask VALUE`
+__fish_set_umask() {
+  local s=$?
+  builtin setopt localoptions extendedglob
+  if [[ $# != 1 || $1 != [0-7]## ]] || (( 8#$1 > 8#777 )); then
+    builtin print -u2 -r -- "set: Tried to modify the special variable 'umask' to an invalid value"; return 3
+  fi
+  builtin umask $1
+  typeset -ga umask=(${(l:4::0:)1})
+  return $s
 }
+# `umask` prints four octal digits
 umask() {
   local a op= mode who perm sign n d now=$umask[1]
   local -i v i
@@ -892,16 +897,16 @@ umask() {
       -p|--as-command) op=p ;;
       -S|--symbolic) op=S ;;
       -h|--help) __fish_print_help umask; return 0 ;;
-      -[!-]*|--?*) print -u2 -r -- "umask: $a: unknown option"; return 2 ;;
+      -[!-]*|--?*) builtin print -u2 -r -- "umask: $a: unknown option"; return 2 ;;
       --) ;;
       *) ops+=("$a") ;;
     esac
   done
-  if (( $#ops > 1 )); then print -u2 -r -- 'umask: Too many arguments'; return 1; fi
+  if (( $#ops > 1 )); then builtin print -u2 -r -- 'umask: Too many arguments'; return 1; fi
   a=
   if (( ! $#ops )); then
     case $op in
-      p) print -r -- "umask $umask" ;;
+      p) builtin print -r -- "umask $umask" ;;
       S) for who n in u 2 g 3 o 4; do
            v=$now[n] perm=
            (( v & 4 )) || perm+=r
@@ -909,8 +914,8 @@ umask() {
            (( v & 1 )) || perm+=x
            a=${a:+$a,}$who=$perm
          done
-         print -r -- $a ;;
-      *) print -r -- $umask ;;
+         builtin print -r -- $a ;;
+      *) builtin print -r -- $umask ;;
     esac
     return 0
   fi
@@ -926,7 +931,7 @@ umask() {
       who=${a%%[^ugoa]*} a=${a#${a%%[^ugoa]*}}
       sign=${(M)a#[=+-]} perm=${a#[=+-]}
       if [[ -n ${perm//[rwx]/} || ( -n $who && -z $sign ) ]]; then
-        print -u2 -r -- "umask: Invalid mask '$mode'"; return 1
+        builtin print -u2 -r -- "umask: Invalid mask '$mode'"; return 1
       fi
       v=0
       [[ $perm == *r* ]] && (( v |= 4 ))
@@ -973,9 +978,9 @@ __fish_print_handlers() {
       done
     done
     (( $#found )) || continue
-    print -r -- "${sep}Event $type"
+    builtin print -r -- "${sep}Event $type"
     sep=$'\n'
-    for w in ${(o)found}; do w=${w#*$'\x1f'}; [[ -n $w ]] && print -r -- $w; done
+    for w in ${(o)found}; do w=${w#*$'\x1f'}; [[ -n $w ]] && builtin print -r -- $w; done
   done
 }
 functions() {
@@ -985,7 +990,7 @@ functions() {
   __fish_getopt functions Ht:Dacd:ehnqv erase=e description:=d names=n all=a help=h query=q copy=c details=D no-details=N verbose=v handlers=H handlers-type:=t color:=C -- "$@" || return
   n=("$__fish_ga[@]")
   while (( $#__fish_go )); do
-    o=$__fish_go[1]; shift __fish_go
+    o=$__fish_go[1]; builtin shift __fish_go
     case $o in
       h) __fish_print_help functions; return 0 ;;
       e) e=1 ;;
@@ -996,12 +1001,12 @@ functions() {
       D) details=1 ;;
       N) nodetails=1 ;;
       v) verbose=1 ;;
-      d) dsc=1 setdesc=$__fish_go[1]; shift __fish_go ;;
+      d) dsc=1 setdesc=$__fish_go[1]; builtin shift __fish_go ;;
       H) handlers=1 ;;
-      t) handlers=1 kind=$__fish_go[1]; shift __fish_go ;;
-      C) color=$__fish_go[1]; shift __fish_go
+      t) handlers=1 kind=$__fish_go[1]; builtin shift __fish_go ;;
+      C) color=$__fish_go[1]; builtin shift __fish_go
          if [[ $color != (always|never|auto) ]]; then
-           print -u2 -r -- "functions: Invalid value for '--color' option: '$color'. Expected 'always', 'never', or 'auto'"
+           builtin print -u2 -r -- "functions: Invalid value for '--color' option: '$color'. Expected 'always', 'never', or 'auto'"
            return 2
          fi ;;
     esac
@@ -1024,12 +1029,12 @@ functions() {
   fi
   if [[ -n $handlers ]]; then
     if [[ $kind != (|generic|variable|signal|exit|process-exit|job-exit|caller-exit|any) ]]; then
-      print -u2 -r -- 'functions: Expected generic | variable | signal | exit | job-id for --handlers-type'; return 2
+      builtin print -u2 -r -- 'functions: Expected generic | variable | signal | exit | job-id for --handlers-type'; return 2
     fi
     __fish_print_handlers "$kind"; return 0
   fi
   if [[ -n $listnames ]]; then
-    if [[ $(whence -w __fish_function_names 2>/dev/null) != *none* && -n $(whence -w __fish_function_names 2>/dev/null) ]]; then __fish_function_names ${alln:+-a}; else print -rl -- ${(ok)functions}; fi
+    if [[ $(builtin whence -w __fish_function_names 2>/dev/null) != *none* && -n $(builtin whence -w __fish_function_names 2>/dev/null) ]]; then __fish_function_names ${alln:+-a}; else builtin print -rl -- ${(ok)functions}; fi
     return
   fi
   # -q: any of the names exists (fish autoloads each, get_props_autoload)
@@ -1054,42 +1059,42 @@ functions() {
     fi
     return 0
   fi
-  if [[ -n $e ]]; then for a in $n; do __fish_forget_events $a; unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnlines[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
+  if [[ -n $e ]]; then for a in $n; do __fish_forget_events $a; builtin unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; builtin unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnlines[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
   # no names lists them, as -n does
   if (( ! ${#n} )); then __fish_function_names ${alln:+-a}; return 0; fi
   if [[ -n $details ]]; then
-    if (( $#n != 1 )); then print -u2 -r -- "functions: --details: expected 1 arguments; got $#n"; return 2; fi
+    if (( $#n != 1 )); then builtin print -u2 -r -- "functions: --details: expected 1 arguments; got $#n"; return 2; fi
     a=$n[1]
     if ! __fish_is_function $a; then
-      print -r -- n/a
-      [[ -n $verbose ]] && print -rl -- n/a 0 n/a n/a
+      builtin print -r -- n/a
+      [[ -n $verbose ]] && builtin print -rl -- n/a 0 n/a n/a
       return 0
     fi
-    print -r -- ${$(__fish_function_file $a):-stdin}
+    builtin print -r -- ${$(__fish_function_file $a):-stdin}
     if [[ -n $verbose ]]; then
-      print -r -- $'n/a\n'${__fish_fnline[$a]:-0}
-      print -r -- ${${__fish_fnshadow[$a]:+no-scope-shadowing}:-scope-shadowing}$'\n'${__fish_fndesc[$a]}
+      builtin print -r -- $'n/a\n'${__fish_fnline[$a]:-0}
+      builtin print -r -- ${${__fish_fnshadow[$a]:+no-scope-shadowing}:-scope-shadowing}$'\n'${__fish_fndesc[$a]}
     fi
     return 0
   fi
   for a in $n; do
     if ! __fish_is_function $a; then (( ++res )); first=; continue; fi
-    [[ -n $first ]] || print
+    [[ -n $first ]] || builtin print
     first=
-    o=${__fish_fnsrc[$a]}
+    __fish_definition $a; o=$__fish_ind
     [[ -z $nodetails ]] && o="# $(__fish_defined_in $a)"$'\n'$o
-    if [[ $color == always || ( $color == auto && -t 1 ) ]]; then __fish_colorize "$o"; else print -r -- "$o"; fi
+    if [[ $color == always || ( $color == auto && -t 1 ) ]]; then __fish_colorize "$o"; else builtin print -r -- "$o"; fi
   done
   return $res
 }
 funcsave() {
   local a dir=${XDG_CONFIG_HOME:-$HOME/.config}/fish/functions
-  (( $# )) || { print -u2 -r -- 'funcsave: Expected exactly one function name'; return 1 }
+  (( $# )) || { builtin print -u2 -r -- 'funcsave: Expected exactly one function name'; return 1 }
   for a; do
-    [[ -n ${__fish_fnsrc[$a]+x} ]] || { print -u2 -r -- "funcsave: Unknown function '$a'"; return 1 }
-    [[ -d $dir ]] || mkdir -p $dir
-    print -r -- ${__fish_fnsrc[$a]} > $dir/$a.fish
-    print -r -- "funcsave: wrote $dir/$a.fish"
+    [[ -n ${__fish_fnsrc[$a]+x} ]] || { builtin print -u2 -r -- "funcsave: Unknown function '$a'"; return 1 }
+    [[ -d $dir ]] || command mkdir -p $dir
+    builtin print -r -- ${__fish_fnsrc[$a]} > $dir/$a.fish
+    builtin print -r -- "funcsave: wrote $dir/$a.fish"
   done
 }
 funced() {
@@ -1097,16 +1102,16 @@ funced() {
   local -a edw
   while [[ ${1-} == -* ]]; do
     case $1 in
-      -e|--editor) ed=$2; shift ;;
+      -e|--editor) ed=$2; builtin shift ;;
       --editor=*) ed=${1#--editor=} ;;
       -s|--save) save=1 ;;
       -i|--interactive) ed=fish ;;
       -h|--help) return 0 ;;
     esac
-    shift
+    builtin shift
   done
-  (( $# )) || { print -r -- 'funced: Expected at least 1 args, got only 0'; return 1 }
-  (( $# == 1 )) || { print -u2 -r -- 'funced: expected <= 1 arguments; got '$#; return 1 }
+  (( $# )) || { builtin print -r -- 'funced: Expected at least 1 args, got only 0'; return 1 }
+  (( $# == 1 )) || { builtin print -u2 -r -- 'funced: expected <= 1 arguments; got '$#; return 1 }
   n=$1
   if [[ -z $ed ]]; then
     if [[ -n ${VISUAL+x} ]]; then ed=$VISUAL; which=VISUAL
@@ -1115,7 +1120,7 @@ funced() {
   fi
   edw=(${=ed})
   if [[ $ed != fish ]] && ! (( $+commands[$edw[1]] || $+builtins[$edw[1]] )) && ! [[ $edw[1] == */* && -x $edw[1] ]]; then
-    print -u2 -r -- "funced: The value for \$${which:-EDITOR} '$ed' could not be used because the command '$edw[1]' could not be found"
+    builtin print -u2 -r -- "funced: The value for \$${which:-EDITOR} '$ed' could not be used because the command '$edw[1]' could not be found"
     ed=fish
   fi
   if [[ $ed == fish ]]; then
@@ -1123,11 +1128,11 @@ funced() {
     [[ -n $save ]] && funcsave $n
     return 0
   fi
-  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/fish-funced.XXXXXX") || return 1
+  tmpdir=$(command mktemp -d "${TMPDIR:-/tmp}/fish-funced.XXXXXX") || return 1
   tmp=$tmpdir/$n.fish
   init="function $n"$'\n\nend'
   if (( ! $+functions[$n] )); then
-    print -r -- $init > $tmp
+    builtin print -r -- $init > $tmp
   elif [[ -f ${__fish_fnfile[$n]-} ]]; then
     wp=${__fish_fnfile[$n]}
     command cat $wp > $tmp
@@ -1137,47 +1142,47 @@ funced() {
   sum=$(command cksum < $tmp)
   while true; do
     if ! $edw $tmp; then
-      print -r -- "Editing failed or was cancelled"
+      builtin print -r -- "Editing failed or was cancelled"
     else
       new=$(command cksum < $tmp)
       if [[ $new == $sum ]]; then
-        print -r -- "Editor exited but the function was not modified"
-        print -r -- "If the editor is still running, check if it waits for completion, maybe a '--wait' option?"
+        builtin print -r -- "Editor exited but the function was not modified"
+        builtin print -r -- "If the editor is still running, check if it waits for completion, maybe a '--wait' option?"
         [[ -n $wp ]] && source $wp
         break
       fi
       if ! source < $tmp; then
-        print
+        builtin print
         ans=
         read -r ans || ans=n
         if [[ -z $ans || $ans == [Yy]([Ee][Ss]|) ]]; then continue; fi
-        print -r -- "Cancelled function editing"
+        builtin print -r -- "Cancelled function editing"
       elif [[ -n $wp ]]; then
         if [[ -z $save ]]; then
-          print -r -- "Warning: the file containing this function has not been saved. Changes may be lost when fish is closed."
+          builtin print -r -- "Warning: the file containing this function has not been saved. Changes may be lost when fish is closed."
           ans=
           read -r ans
           [[ -z $ans || $ans == [Yy]([Ee][Ss]|) ]] && save=1
         fi
         if [[ -n $save ]]; then
           if command cp $tmp $wp 2>&1; then
-            print -r -- "Function saved to $wp"
+            builtin print -r -- "Function saved to $wp"
             source $wp
           else
-            print -r -- "Saving to original location failed; saving to user configuration instead."
+            builtin print -r -- "Saving to original location failed; saving to user configuration instead."
             wp=${__fish_config_dir[1]}/functions/${wp:t}
             if command cp $tmp $wp; then
-              print -r -- "Function saved to $wp"
+              builtin print -r -- "Function saved to $wp"
               source $wp
             else
-              print -r -- "Saving to user configuration failed. Changes may be lost when fish is closed."
+              builtin print -r -- "Saving to user configuration failed. Changes may be lost when fish is closed."
             fi
           fi
         fi
       elif [[ -n $save ]]; then
         funcsave $n
       else
-        print -r -- "Run funcsave $n to save this function to the configuration directory."
+        builtin print -r -- "Run funcsave $n to save this function to the configuration directory."
       fi
     fi
     break
@@ -1190,27 +1195,35 @@ funced() {
 # nothing when `-c` or the prompt defined it
 __fish_function_file() {
   case ${__fish_fnfile[$1]-} in
-    -|embedded:*) print -r -- ${__fish_fnfile[$1]} ;;
-    *) [[ -f ${__fish_fnfile[$1]-} ]] && print -r -- ${__fish_fnfile[$1]} ;;
+    -|embedded:*) builtin print -r -- ${__fish_fnfile[$1]} ;;
+    *) [[ -f ${__fish_fnfile[$1]-} ]] && builtin print -r -- ${__fish_fnfile[$1]} ;;
   esac
+}
+# a function's definition as shown, in __fish_ind: one with no file is indented
+__fish_definition() {
+  __fish_ind=${__fish_fnsrc[$1]}
+  [[ -n $(__fish_function_file $1) ]] || __fish_indent "$__fish_ind"
 }
 __fish_defined_in() {
   local f=$(__fish_function_file $1)
   case $f in
-    '') print -r -- 'Defined interactively' ;;
-    -) print -r -- 'Defined via `source`' ;;
-    *) print -r -- "Defined in $f @ line ${__fish_fnline[$1]}" ;;
+    '') builtin print -r -- 'Defined interactively' ;;
+    -) builtin print -r -- 'Defined via `source`' ;;
+    *) builtin print -r -- "Defined in $f @ line ${__fish_fnline[$1]}" ;;
   esac
 }
 __fish_alias() {
   local -a __fish_al
   __fish_alias_src "$@" || return
+  # (errors in the definition are inside fish's function `alias`)
+  __fish_frame function alias '' "$@"
+  local __fish_bt=$__fish_nf __fish_file=embedded:functions/alias.fish
   case $__fish_al[1] in
     help) __fish_print_help alias ;;
     list) __fish_alias_list ;;
     define)
       local __fish_srcfile=embedded:functions/alias.fish __fish_an=$__fish_al[2]
-      __fish_eval "$__fish_al[4]" || return
+      __fish_eval "$__fish_al[4]" || return 0
       __fish_aliases[$__fish_an]=$__fish_al[3]
       (( $__fish_al[5] )) && funcsave $__fish_an
       return 0 ;;
@@ -1218,7 +1231,7 @@ __fish_alias() {
 }
 __fish_alias_list() {
   local k
-  for k in ${(ko)__fish_aliases}; do print -r -- "alias $k $(string escape -- "$__fish_aliases[$k]")"; done
+  for k in ${(ko)__fish_aliases}; do builtin print -r -- "alias $k $(string escape -- "$__fish_aliases[$k]")"; done
 }
 __fish_time_begin() {
   zmodload -F zsh/datetime p:EPOCHREALTIME 2>/dev/null
@@ -1239,14 +1252,14 @@ __fish_time_end() {
   local -F fu=$(( ru[1] - __fish_ru0[1] )) fs=$(( ru[2] - __fish_ru0[2] ))
   local -F eu=$(( ru[3] - __fish_ru0[3] )) es=$(( ru[4] - __fish_ru0[4] ))
   {
-    print
-    print -r -- ${(l:56::_:)}
-    print -r -- "Executed in$(__fish_dur $wall)    fish           external"
-    print -r -- "   usr time$(__fish_dur $(( fu + eu )))$(__fish_dur $fu)$(__fish_dur $eu)"
-    print -r -- "   sys time$(__fish_dur $(( fs + es )))$(__fish_dur $fs)$(__fish_dur $es)"
-    print
+    builtin print
+    builtin print -r -- ${(l:56::_:)}
+    builtin print -r -- "Executed in$(__fish_dur $wall)    fish           external"
+    builtin print -r -- "   usr time$(__fish_dur $(( fu + eu )))$(__fish_dur $fu)$(__fish_dur $eu)"
+    builtin print -r -- "   sys time$(__fish_dur $(( fs + es )))$(__fish_dur $fs)$(__fish_dur $es)"
+    builtin print
   } >&2
-  unfunction __fish_dur
+  builtin unfunction __fish_dur
   return $st
 }
 # a job was started with `&`: $1 is its last process, $2 its source, the rest the names of its
@@ -1294,7 +1307,7 @@ wait() { __fish_expand_pids "$@" && __fish_builtin_wait "${__fish_ep[@]}" }
 # `trap` is fish's own function, loaded on its first call
 trap() {
   local st=$?
-  unfunction trap
+  builtin unfunction trap
   __fish_autoload_ok trap
   __fish_ret $st
   trap "$@"
@@ -1309,69 +1322,102 @@ fish_add_path() {
 }
 psub() {
   local f
-  f=$(mktemp "${TMPDIR:-/tmp}/.psub.XXXXXX") || return 1
+  f=$(command mktemp "${TMPDIR:-/tmp}/.psub.XXXXXX") || return 1
   cat > $f
-  print -r -- $f
+  builtin print -r -- $f
 }
 isatty() { local fd=${1-1}; case $fd in stdin) fd=0;; stdout) fd=1;; stderr) fd=2;; esac; [[ -t $fd ]] }
 dirprev=()
 dirnext=()
-__fish_chpwd() {
-  [[ -n ${__fish_nav-} ]] && return
-  # a cd that stays where it was leaves no history
-  [[ $OLDPWD == $PWD ]] && return
-  dirprev+=($OLDPWD)
-  dirnext=()
-  (( ${#dirprev} > 25 )) && dirprev[1]=()
+# fish's builtin: `cd` without the directory history
+__fish_builtin_cd() {
+  local o dir deref=
+  local -a __fish_go __fish_ga
+  __fish_getopt cd hLP help=h no-dereference=L dereference=P -- "$@" || return
+  for o in $__fish_go; do
+    case $o in
+      h) __fish_print_help cd; return 0 ;;
+      P) deref=1 ;;
+      L) deref= ;;
+    esac
+  done
+  if (( ${#__fish_ga} > 1 )); then builtin print -u2 -r -- "cd: expected 1 arguments; got ${#__fish_ga}"; return 2; fi
+  if (( ! ${#__fish_ga} && ! ${#HOME} )); then builtin print -u2 -r -- 'cd: Could not find home directory'; return 1; fi
+  dir=${__fish_ga[1]-$HOME}
+  # (one that names the current directory is relative to `$PWD`, there or not)
+  local to=$dir
+  [[ $dir == (.|..|./*|../*) ]] && to=${${:-$PWD/$dir}:a}
+  [[ $dir == [+-]* ]] && to=./$dir
+  # (zsh gives `-` and `+N` a meaning)
+  if [[ -n $dir ]] && builtin cd -q ${deref:+-P} -- $to 2>/dev/null; then
+    (( ${#chpwd_functions} )) && for o in $chpwd_functions; do $o; done
+    return 0
+  fi
+  __fish_cd_error "$dir"
 }
-chpwd_functions+=(__fish_chpwd)
-# `cd -` walks back through the directory history, as `prevd` does
+# (a function of fish's, with its place in that function for an error)
 cd() {
-  local -a ops=("$@")
-  while [[ ${ops[1]-} == -[LP] || ${ops[1]-} == -- ]]; do shift ops; done
-  if (( ${#ops} > 1 )); then print -u2 -r -- "cd: expected 1 arguments; got ${#ops}"; return 2; fi
-  if [[ ${ops[1]-x} == '' ]]; then print -u2 -r -- "cd: Empty directory '' does not exist"; return 1; fi
-  if [[ ${ops[1]-} == - ]]; then prevd; else builtin cd "$@"; fi
+  local st=$? from=$PWD
+  if [[ $# == 1 && $1 == - ]]; then
+    if [[ ${__fish_cd_direction-} == next ]]; then nextd; else prevd; fi
+    return
+  fi
+  __fish_ret $st
+  __fish_frame function cd '' "$@"
+  local __fish_bt=$__fish_nf __fish_file=embedded:functions/cd.fish __fish_srcfn= __fish_src= __fish_at='26 4 0' __fish_quoted='    builtin cd $argv'
+  __fish_builtin_cd "$@" || return
+  # a cd that stays where it was leaves no history, nor does one in a substitution
+  [[ $from == $PWD ]] && return 0
+  [[ $__fish_bt == *subst$'\x1e'* ]] && return 0
+  dirprev+=($from)
+  (( ${#dirprev} > 25 )) && dirprev[1]=()
+  dirnext=()
+  typeset -ga __fish_cd_direction; __fish_cd_direction=(prev)
+  return 0
 }
 # fish's pushd with nothing to swap with, and popd with an empty stack, fail
 pushd() {
-  if (( ! $# && ! ${#dirstack} )); then print -u2 -r -- "pushd: no other directory"; return 1; fi
+  if (( ! $# && ! ${#dirstack} )); then builtin print -u2 -r -- "pushd: no other directory"; return 1; fi
   # a rotation (`pushd +2`) shows the stack, as fish's does
-  if [[ ${1-} == [+-]<-> ]]; then builtin pushd "$@" >/dev/null && dirs; return; fi
-  builtin pushd "$@"
+  if [[ ${1-} == [+-]<-> ]]; then
+    (( ${1#[+-]} <= ${#dirstack} )) || { builtin print -u2 -r -- "pushd: $1: directory stack index out of range"; return 1 }
+    builtin pushd "$@" >/dev/null && dirs; return
+  fi
+  case ${1-} in
+    -h|--help) __fish_print_help pushd; return 0 ;;
+    -?*) builtin print -u2 -r -- "cd: $1: unknown option"; return 2 ;;
+  esac
+  builtin pushd "$1"
 }
 popd() {
-  if (( ! ${#dirstack} )); then print -u2 -r -- "popd: Directory stack is empty…"; return 1; fi
-  builtin popd "$@"
+  [[ ${1-} == (-h|--help) ]] && { __fish_print_help popd; return 0 }
+  if (( ! ${#dirstack} )); then builtin print -u2 -r -- "popd: Directory stack is empty…"; return 1; fi
+  builtin popd
 }
 prevd() {
   local n=1 d list=
-  [[ ${1-} == -l || ${1-} == --list ]] && { list=1; shift }
+  [[ ${1-} == -l || ${1-} == --list ]] && { list=1; builtin shift }
   [[ ${1-} == <-> ]] && n=$1
   while (( n-- > 0 )); do
-    (( ${#dirprev} )) || { print -u2 -r -- 'prevd: Hit end of history'; return 1 }
+    (( ${#dirprev} )) || { builtin print -u2 -r -- 'prevd: Hit end of history'; return 1 }
     d=$dirprev[-1]
     dirprev[-1]=()
     dirnext+=($PWD)
-    __fish_nav=1
     builtin cd -- $d
-    __fish_nav=
   done
   [[ -n $list ]] && dirh
   return 0
 }
 nextd() {
   local n=1 d list=
-  [[ ${1-} == -l || ${1-} == --list ]] && { list=1; shift }
+  [[ ${1-} == -l || ${1-} == --list ]] && { list=1; builtin shift }
   [[ ${1-} == <-> ]] && n=$1
   while (( n-- > 0 )); do
-    (( ${#dirnext} )) || { print -u2 -r -- 'nextd: Hit end of history'; return 1 }
+    (( ${#dirnext} )) || { builtin print -u2 -r -- 'nextd: Hit end of history'; return 1 }
     d=$dirnext[-1]
     dirnext[-1]=()
     dirprev+=($PWD)
-    __fish_nav=1
     builtin cd -- $d
-    __fish_nav=
   done
   [[ -n $list ]] && dirh
   return 0
@@ -1379,13 +1425,13 @@ nextd() {
 dirh() {
   local i
   for (( i = 1; i <= ${#dirprev}; i++ )); do
-    print -r -- "$(printf '%2d' $(( ${#dirprev} - i + 1 )))) ${dirprev[i]}"
+    builtin print -r -- "$(printf '%2d' $(( ${#dirprev} - i + 1 )))) ${dirprev[i]}"
   done
-  print -r -- "${PWD}"$'\e[m'
+  builtin print -r -- "${PWD}"$'\e[m'
   for (( i = ${#dirnext}; i >= 1; i-- )); do
-    print -r -- "$(printf '%2d' $(( ${#dirnext} - i + 1 )))) ${dirnext[i]}"
+    builtin print -r -- "$(printf '%2d' $(( ${#dirnext} - i + 1 )))) ${dirnext[i]}"
   done
-  print
+  builtin print
 }
 # fish lists its history newest first and, on a terminal, through a pager
 # (history.fish:75-99): __fish_anypager's choice of $PAGER when it exists, else
@@ -1397,14 +1443,14 @@ typeset -ga __fish_hist_app
 # builtin of that name would be found before it)
 history() {
   local st=$?
-  unfunction history
+  builtin unfunction history
   __fish_autoload_ok history
   __fish_ret $st
   history "$@"
 }
 __fish_history_sub() {
   if [[ -n $sub ]]; then
-    print -u2 -r -- "history: $sub $1: options cannot be used together"; return 1
+    builtin print -u2 -r -- "history: $sub $1: options cannot be used together"; return 1
   fi
   sub=$1
 }
@@ -1420,11 +1466,11 @@ __fish_builtin_history() {
       -t?*) args+=(--format=${1#-t}) ;;
       *) args+=("$1") ;;
     esac
-    shift
+    builtin shift
   done
   __fish_getopt +history CRcehmn:ptz prefix=p contains=c help=h show-time=t format:=T exact=e max:=n null=z case-sensitive=C delete=D search=S save=V clear=X merge=M reverse=R color:=k -- "$args[@]" "$@" || return
   while (( $#__fish_go )); do
-    o=$__fish_go[1]; shift __fish_go
+    o=$__fish_go[1]; builtin shift __fish_go
     case $o in
       h) __fish_print_help history; return 0 ;;
       p) mode=prefix ;;
@@ -1432,12 +1478,12 @@ __fish_builtin_history() {
       e) mode=exact ;;
       [CRz]) flags+=$o ;;
       t) flags+=t fmt='# %c%n' ;;
-      T) flags+=t fmt=$__fish_go[1]; shift __fish_go ;;
-      n) max=$__fish_go[1]; shift __fish_go
-         if [[ $max != (|-|+)<-> ]]; then print -u2 -r -- "history: $max: invalid integer"; return 2; fi ;;
-      k) color=$__fish_go[1]; shift __fish_go
+      T) flags+=t fmt=$__fish_go[1]; builtin shift __fish_go ;;
+      n) max=$__fish_go[1]; builtin shift __fish_go
+         if [[ $max != (|-|+)<-> ]]; then builtin print -u2 -r -- "history: $max: invalid integer"; return 2; fi ;;
+      k) color=$__fish_go[1]; builtin shift __fish_go
          if [[ $color != (always|never|auto) ]]; then
-           print -u2 -r -- "history: Invalid value for '--color' option: '$color'. Expected 'always', 'never', or 'auto'"
+           builtin print -u2 -r -- "history: Invalid value for '--color' option: '$color'. Expected 'always', 'never', or 'auto'"
            return 2
          fi ;;
       D) __fish_history_sub delete || return ;;
@@ -1450,12 +1496,12 @@ __fish_builtin_history() {
   case ${__fish_ga[1]-} in
     search|delete|merge|save|clear|clear-session|append)
       __fish_history_sub $__fish_ga[1] || return 2
-      shift __fish_ga ;;
+      builtin shift __fish_ga ;;
   esac
   case $sub in
     clear|clear-session|merge|save)
-      if [[ -n $mode || $flags == *[tz]* ]]; then print -u2 -r -- "history $sub: subcommand takes no options"; return 2; fi
-      if (( $#__fish_ga )); then print -u2 -r -- "history $sub: expected 0 arguments; got $#__fish_ga"; return 2; fi ;;
+      if [[ -n $mode || $flags == *[tz]* ]]; then builtin print -u2 -r -- "history $sub: subcommand takes no options"; return 2; fi
+      if (( $#__fish_ga )); then builtin print -u2 -r -- "history $sub: expected 0 arguments; got $#__fish_ga"; return 2; fi ;;
   esac
   case $sub in
     |search)
@@ -1463,11 +1509,11 @@ __fish_builtin_history() {
       __fish_history_search "${mode:-contains}" "$flags" "$max" "$fmt" "$__fish_ga[@]"
       return ;;
     append)
-      for a in "$__fish_ga[@]"; do __fish_hist_app+=("$a"); print -s -r -- "$a" 2>/dev/null; done ;;
+      for a in "$__fish_ga[@]"; do __fish_hist_app+=("$a"); builtin print -s -r -- "$a" 2>/dev/null; done ;;
     save) builtin fc -W 2>/dev/null ;;
     merge)
       if (( ${+__fish_virt_fish_private_mode} )); then
-        print -u2 -r -- "history: can't merge history in private mode"; return 2
+        builtin print -u2 -r -- "history: can't merge history in private mode"; return 2
       fi
       [[ -o interactive ]] && builtin fc -R 2>/dev/null ;;
     clear)
@@ -1475,8 +1521,8 @@ __fish_builtin_history() {
       __fish_history_delete --all
       builtin fc -p ;;
     delete)
-      if [[ ${mode:-exact} != exact ]]; then print -u2 -r -- 'builtin history delete only supports --exact'; return 2; fi
-      if [[ $flags != *C* ]]; then print -u2 -r -- 'builtin history delete --exact requires --case-sensitive'; return 2; fi
+      if [[ ${mode:-exact} != exact ]]; then builtin print -u2 -r -- 'builtin history delete only supports --exact'; return 2; fi
+      if [[ $flags != *C* ]]; then builtin print -u2 -r -- 'builtin history delete --exact requires --case-sensitive'; return 2; fi
       (( $#__fish_ga )) || return 0
       for a in ${(kon)history}; do keep+=("${history[$a]}"); done
       for a in "$__fish_ga[@]"; do
@@ -1485,7 +1531,7 @@ __fish_builtin_history() {
         __fish_history_delete --exact "$a"
       done
       builtin fc -p
-      for a in "$keep[@]"; do print -s -r -- "$a"; done ;;
+      for a in "$keep[@]"; do builtin print -s -r -- "$a"; done ;;
   esac
   return 0
 }
@@ -1504,15 +1550,15 @@ typeset -gA __fish_widgets=(
 )
 __fish_keyname() {
   case $1 in
-    ctrl-?) print -rn -- "^${(U)1[6]}" ;;
-    alt-?) print -rn -- $'\e'"${1[5]}" ;;
-    up) print -rn -- $'\e[A' ;; down) print -rn -- $'\e[B' ;;
-    right) print -rn -- $'\e[C' ;; left) print -rn -- $'\e[D' ;;
-    home) print -rn -- $'\e[H' ;; end) print -rn -- $'\e[F' ;;
-    delete) print -rn -- $'\e[3~' ;; ppage) print -rn -- $'\e[5~' ;; npage) print -rn -- $'\e[6~' ;;
-    backspace) print -rn -- $'\x7f' ;; tab) print -rn -- $'\t' ;;
-    enter) print -rn -- $'\r' ;; escape) print -rn -- $'\e' ;;
-    *) print -rn -- $1 ;;
+    ctrl-?) builtin print -rn -- "^${(U)1[6]}" ;;
+    alt-?) builtin print -rn -- $'\e'"${1[5]}" ;;
+    up) builtin print -rn -- $'\e[A' ;; down) builtin print -rn -- $'\e[B' ;;
+    right) builtin print -rn -- $'\e[C' ;; left) builtin print -rn -- $'\e[D' ;;
+    home) builtin print -rn -- $'\e[H' ;; end) builtin print -rn -- $'\e[F' ;;
+    delete) builtin print -rn -- $'\e[3~' ;; ppage) builtin print -rn -- $'\e[5~' ;; npage) builtin print -rn -- $'\e[6~' ;;
+    backspace) builtin print -rn -- $'\x7f' ;; tab) builtin print -rn -- $'\t' ;;
+    enter) builtin print -rn -- $'\r' ;; escape) builtin print -rn -- $'\e' ;;
+    *) builtin print -rn -- $1 ;;
   esac
 }
 integer __fish_nbinds=0
@@ -1525,13 +1571,13 @@ __fish_bind_canon() {
   if (( ${#k} == 1 )); then
     c=$(( #k ))
     case $c in
-      9) print -rn -- tab; return ;; 13) print -rn -- enter; return ;; 27) print -rn -- escape; return ;;
-      32) print -rn -- space; return ;; 127) print -rn -- backspace; return ;; 0) print -rn -- ctrl-space; return ;;
+      9) builtin print -rn -- tab; return ;; 13) builtin print -rn -- enter; return ;; 27) builtin print -rn -- escape; return ;;
+      32) builtin print -rn -- space; return ;; 127) builtin print -rn -- backspace; return ;; 0) builtin print -rn -- ctrl-space; return ;;
     esac
-    (( c >= 1 && c <= 26 )) && { print -rn -- "ctrl-${(#)$(( c + 96 ))}"; return }
-  elif [[ ${k[1]} == $'\e' && ${#k} == 2 ]]; then print -rn -- "alt-${k[2]}"; return
+    (( c >= 1 && c <= 26 )) && { builtin print -rn -- "ctrl-${(#)$(( c + 96 ))}"; return }
+  elif [[ ${k[1]} == $'\e' && ${#k} == 2 ]]; then builtin print -rn -- "alt-${k[2]}"; return
   fi
-  print -rn -- "$k"
+  builtin print -rn -- "$k"
 }
 # fish's preset bindings, which every listing begins with
 __fish_bind_presets="bind --preset '' self-insert
@@ -1707,7 +1753,7 @@ __fish_bind_fmt() {
   [[ $fs[2] != $fs[1] ]] && line+=" -m $fs[2]"
   line+=" $(string escape -- "$fs[3]")"
   for cmd in "${(@ps:\x02:)fs[4]}"; do line+=" $(string escape -- "$cmd")"; done
-  print -r -- $line
+  builtin print -r -- $line
 }
 # every binding, grouped under the file that made it (the full listing)
 __fish_bind_list() {
@@ -1716,52 +1762,71 @@ __fish_bind_list() {
   for rec in "${__fish_binds[@]}"; do
     fs=("${(@ps:\x1f:)rec}")
     [[ -n $1 && $fs[1] != $2 ]] && continue
-    [[ $fs[5] != $file ]] && { file=$fs[5]; print -r -- "# Defined in $file:"; }
+    [[ $fs[5] != $file ]] && { file=$fs[5]; builtin print -r -- "# Defined in $file:"; }
     __fish_bind_fmt $rec
   done
 }
 __fish_bind() {
-  setopt localoptions extendedglob
+  builtin setopt localoptions extendedglob
   local erase= key= cmd w body mode=default sets= user= all= rec f k i found modegiven=
   local -a pos
   # (the table of what a script bound, which `bind` shows back)
-  local -a __fa=("$@") __fp=()
+  local silent= preset= keys= names= help=
+  local -a __fish_go __fish_ga __fp
+  __fish_getopt +bind aehkKfM:Lm:s all=a erase=e function-names=f help=h key=k key-names=K list-modes=L mode:=M \
+    preset=p sets-mode:=m silent=s user=u color:=C -- "$@" || return
   i=1
-  while (( i <= ${#__fa} )); do
-    case ${__fa[i]} in
-      -M|--mode) mode=${__fa[i+1]}; modegiven=1; (( i += 2 )); continue ;;
-      -m|--sets-mode) sets=${__fa[i+1]}; (( i += 2 )); continue ;;
-      -e|--erase) erase=1 ;;
-      --user) user=1 ;;
-      -a|--all) all=1 ;;
-      -L|--list-modes|-K|--key-names|-f|--function-names|-h|--help|--preset|-s|--silent|--silent=*) ;;
-      -k|--key) print -u2 -r -- "bind: the -k/--key syntax is no longer supported. See \`bind --help\` and \`bind --key-names\`"; return 2 ;;
-      --) __fp+=("${(@)__fa[i+1,-1]}"); break ;;
-      -*) ;;
-      *) __fp+=("${__fa[i]}") ;;
+  while (( i <= ${#__fish_go} )); do
+    case ${__fish_go[i]} in
+      [Mm])
+        k=${__fish_go[i+1]}
+        if [[ $k != [A-Za-z0-9_]## ]]; then
+          builtin print -u2 -r -- "bind: $k: invalid mode name. See \`help language#shell-variable-and-function-names\`"; return 2
+        fi
+        if [[ ${__fish_go[i]} == M ]]; then mode=$k modegiven=1; else sets=$k; fi
+        (( i++ )) ;;
+      C) (( i++ )) ;;
+      a) all=1 ;;
+      e) erase=1 ;;
+      f) names=1 ;;
+      K) keys=1 ;;
+      h) help=1 ;;
+      p) preset=1 ;;
+      s) silent=1 ;;
+      u) user=1 ;;
+      k) builtin print -u2 -r -- "bind: the -k/--key syntax is no longer supported. See \`bind --help\` and \`bind --key-names\`"; return 2 ;;
+      L)
+        builtin print -r -- default
+        for rec in "${__fish_binds[@]}"; do f=("${(@ps:\x1f:)rec}"); builtin print -rl -- $f[1] $f[2]; done | command awk '!s[$0]++ && $0 != "default"'
+        return 0 ;;
     esac
     (( i++ ))
   done
+  __fp=("${__fish_ga[@]}")
   [[ -n $sets ]] || sets=$mode
-  for k in "${__fa[@]}"; do
-    case $k in
-      -f|--function-names) print -r -- "$__fish_bind_functions"; return 0 ;;
-      -K|--key-names) print -r -- "$__fish_bind_keynames"; return 0 ;;
-      -L|--list-modes)
-        print -r -- default
-        for rec in "${__fish_binds[@]}"; do f=("${(@ps:\x1f:)rec}"); print -r -- $f[1] $f[2]; done | tr ' ' '\n' | awk '!s[$0]++ && $0 != "default"'
-        return 0 ;;
-    esac
-  done
-  if (( ! ${#__fp} )) && [[ -z $erase ]] && (( ! ${#${(M)__fa:#(-L|--list-modes|-K|--key-names|-f|--function-names|-h|--help)}} )); then
-    [[ -z $user && -z $modegiven ]] && print -r -- "$__fish_bind_presets"
-    __fish_bind_list "$modegiven" "$mode"
+  if [[ -n $help ]]; then __fish_print_help bind; return 0; fi
+  if [[ -n $names ]]; then builtin print -r -- "$__fish_bind_functions"; return 0; fi
+  if [[ -n $keys ]]; then builtin print -r -- "$__fish_bind_keynames"; return 0; fi
+  if [[ -n $erase$all && -n $erase ]] && (( ! ${#__fp} )); then
+    # `bind -e -a`: all of them, or those of a mode
+    [[ -n $all ]] || return 0
+    __fp=()
+    [[ -z $preset || -n $user ]] && for rec in "${__fish_binds[@]}"; do
+      f=("${(@ps:\x1f:)rec}")
+      if [[ -n $modegiven && $f[1] != $mode ]]; then __fp+=("$rec"); else builtin bindkey -r -- "$(__fish_keyname "$f[3]")" 2>/dev/null; fi
+    done
+    __fish_binds=("${__fp[@]}")
+    return 0
+  fi
+  if (( ! ${#__fp} )); then
+    [[ -n $preset || -z $user$modegiven ]] && builtin print -r -- "$__fish_bind_presets"
+    [[ -n $preset && -z $user ]] || __fish_bind_list "$modegiven" "$mode"
     return 0
   fi
   if (( ${#__fp} )); then
     k=$(__fish_bind_canon "${__fp[1]}")
     if [[ $k == [a-z]##-* ]] && [[ ${k%%-*} != (ctrl|alt|shift|super|hyper|meta) ]]; then
-      print -u2 -r -- "bind: unknown modifier '${k%%-*}' in '$k'"; return 1
+      builtin print -u2 -r -- "bind: unknown modifier '${k%%-*}' in '$k'"; return 1
     fi
     found=0
     for i in {1..${#__fish_binds}}; do
@@ -1770,69 +1835,71 @@ __fish_bind() {
     done
     if [[ -n $erase ]]; then
       (( found )) && __fish_binds[found]=()
-      (( found )) || { print -u2 -r -- "bind: No binding found for key '$k'"; return 1 }
+      (( found )) || { builtin print -u2 -r -- "bind: No binding found for key '$k'"; return 1 }
     elif (( ${#__fp} == 1 )); then
-      if [[ $mode == default ]]; then
+      if [[ $mode == default && ( -n $preset || -z $user ) ]]; then
         for rec in "${(f)__fish_bind_presets}"; do
-          [[ ${${(z)rec}[3]} == $(string escape -- "$k") ]] && print -r -- $rec
+          [[ ${${(z)rec}[3]} == $(string escape -- "$k") ]] && { builtin print -r -- $rec; keys=1; }
         done
       fi
-      (( found )) && { __fish_bind_fmt $__fish_binds[found]; return 0 }
-      [[ $mode == default ]] && [[ -n ${(M)${(f)__fish_bind_presets}:#bind --preset $(string escape -- "$k") *} ]] && return 0
-      print -u2 -r -- "bind: No binding found for key '$k'"; return 1
+      if (( found )) && [[ -z $preset || -n $user ]]; then __fish_bind_fmt $__fish_binds[found]; keys=1; fi
+      [[ -n $keys ]] && return 0
+      [[ -n $silent ]] || builtin print -u2 -r -- "bind: No binding found for key '$k'"; return 1
     else
       rec="$mode"$'\x1f'"$sets"$'\x1f'"$k"$'\x1f'"${(pj:\x02:)${(@)__fp[2,-1]}}"$'\x1f'"${__fish_srcfile:-$__fish_file}"
       if (( found )); then __fish_binds[found]=$rec; else __fish_binds+=("$rec"); fi
     fi
   fi
-  local -a pos
-  while (( $# )); do
-    case $1 in
-      -M|--mode|-m|--sets-mode) shift 2 ;;
-      -L|--list-modes) print -r -- default; return 0 ;;
-      -e|--erase) erase=1; shift ;;
-      -k|--key) pos+=("$(__fish_keyname $2)"); shift 2 ;;
-      --) shift; break ;;
-      -*) shift ;;
-      *) break ;;
-    esac
-  done
-  if (( ${#pos} )); then key=$pos[1]; else key=$(__fish_keyname "${1-}"); (( $# )) && shift; fi
+  key=$(__fish_keyname "${__fp[1]}")
   [[ -n $key ]] || return 0
-  if [[ -n $erase ]]; then bindkey -r -- "$key" 2>/dev/null; return 0; fi
-  cmd="$*"
+  # (the engine's keymap for the mode, when it has one)
+  case $mode in
+    default) [[ ${fish_key_bindings-} == fish_vi_key_bindings ]] && w=vicmd || w=main ;;
+    insert) w=viins ;;
+    visual) w=visual ;;
+    *) return 0 ;;
+  esac
+  pos=(-M $w)
+  if [[ -n $erase ]]; then builtin bindkey $pos -r -- "$key" 2>/dev/null; return 0; fi
+  builtin shift __fp
+  if (( ${#__fp} == 1 )); then
+    cmd=$__fp[1]
+  else
+    # (each is a function of the editor or a script)
+    cmd=
+    for k in "${__fp[@]}"; do [[ -n ${__fish_widgets[$k]} ]] && k="commandline -f $k"; cmd+=$k$'\n'; done
+  fi
   [[ -n $cmd ]] || return 0
   if [[ -n ${__fish_widgets[$cmd]} ]]; then
-    bindkey -- "$key" ${__fish_widgets[$cmd]}
+    builtin bindkey $pos -- "$key" ${__fish_widgets[$cmd]}
   else
     (( __fish_nbinds++ ))
     w=__fish_bind_$__fish_nbinds
-    body=$(print -r -- "$cmd" | '@ZSHRS@' --fish-translate -) || return 1
+    body=$(builtin print -r -- "$cmd" | '@ZSHRS@' --fish-translate -) || return 1
     builtin eval "$w() { $body
-zle reset-prompt }"
-    zle -N $w
-    bindkey -- "$key" $w
+builtin zle reset-prompt }"
+    builtin zle -N $w
+    builtin bindkey $pos -- "$key" $w
   fi
   return 0
 }
 __fish_commandline() {
-  # editing operations act on the zle buffer; reading is done by
-  # __fish_cmdline_read, which answers from the line being completed while a
-  # completion runs (fish's transient commandline)
-  local a t
-  local -a reads
-  while (( $# )); do
-    a=$1; shift
-    case $a in
-      -f|--function) t=${__fish_widgets[$1]:-$1}; shift; zle $t 2>/dev/null; return 0 ;;
-      -r|--replace) [[ -o zle ]] || return 1; BUFFER=${1-}; CURSOR=${#BUFFER}; return 0 ;;
-      -i|--insert) [[ -o zle ]] || return 1; LBUFFER+=${1-}; return 0 ;;
-      -a|--append) [[ -o zle ]] || return 1; RBUFFER+=${1-}; return 0 ;;
-      -C|--cursor) if (( $# )) && [[ $1 == <-> ]]; then [[ -o zle ]] || return 1; CURSOR=$1; return 0; fi; reads+=($a) ;;
-      *) reads+=($a) ;;
-    esac
-  done
-  __fish_cmdline_read "${BUFFER-}" "${CURSOR--1}" "${(@)reads}"
+  # (what to do to the line: commandline.rs)
+  local t __fish_do=
+  __fish_cmdline "${BUFFER-}" "${CURSOR--1}" "${MARK-0}" "${REGION_ACTIVE-0}" "$@" || return
+  case $__fish_do in
+    function)
+      [[ -o zle ]] || return 0
+      for t in "${__fish_ga[@]}"; do builtin zle ${__fish_widgets[$t]:-$t} 2>/dev/null; done ;;
+    edit)
+      if (( ${+CURSOR} )); then
+        BUFFER=$__fish_cb CURSOR=$__fish_cc
+      else
+        # (typed at a prompt: it is the next line)
+        builtin print -rz -- "$__fish_cb"
+      fi ;;
+  esac
+  return 0
 }
 typeset -gA __fish_events __fish_evfn __fish_pathvars __fish_gset
 typeset -ga __fish_evq __fish_lblock __fish_sigq __fish_ended __fish_ep
@@ -1868,17 +1935,17 @@ __fish_forget_events() {
     if (( $#left )); then
       __fish_events[$e]="$left"
     else
-      unset "__fish_events[$e]"
+      builtin unset "__fish_events[$e]"
       # (fish keeps catching a signal it had a handler for, but for those that end it)
       [[ $e == sig:(INT|HUP|TERM) ]] && builtin trap - ${e#sig:}
     fi
   done
-  unset "__fish_evfn[$1]"
+  builtin unset "__fish_evfn[$1]"
 }
 # run the handlers of event $1 with the other arguments, or keep it while events are blocked
 __fish_fire() {
   local __fish_ek=$1 __fish_ef
-  shift
+  builtin shift
   # (those held back come first)
   (( $#__fish_evq )) && ! __fish_blocked && __fish_drain
   if __fish_blocked; then __fish_evq+=("${(j: :)${(@q)__fish_ek}} ${(j: :)${(@q)@}}"); return 0; fi
@@ -1905,7 +1972,7 @@ __fish_blocked() {
   __fish_user_frame
   while (( $#__fish_lblock )); do
     [[ $__fish_uf == ${__fish_lblock[-1]% *} || ${__fish_uf%%:*} -gt ${__fish_lblock[-1]%%:*} ]] && return 0
-    shift -p __fish_lblock
+    builtin shift -p __fish_lblock
   done
   return 1
 }
@@ -1921,8 +1988,8 @@ block() {
     esac
   done
   if [[ -n $erase ]]; then
-    [[ -z $scope ]] || { print -u2 -r -- 'block: Can not specify scope when removing block'; return 2 }
-    (( __fish_gblock )) || { print -u2 -r -- 'block: No blocks defined'; return 1 }
+    [[ -z $scope ]] || { builtin print -u2 -r -- 'block: Can not specify scope when removing block'; return 2 }
+    (( __fish_gblock )) || { builtin print -u2 -r -- 'block: No blocks defined'; return 1 }
     (( --__fish_gblock ))
     return 0
   fi
@@ -1941,7 +2008,7 @@ __fish_unblock() {
   local s=$?
   __fish_user_frame
   while [[ -n ${__fish_lblock[-1]-} && ${__fish_lblock[-1]% *} == $__fish_uf ]] && (( ${__fish_lblock[-1]##* } >= $1 )); do
-    shift -p __fish_lblock
+    builtin shift -p __fish_lblock
   done
   [[ -n ${2-} ]] && (( $#__fish_evq )) && ! __fish_blocked && __fish_drain
   return $s
@@ -1966,7 +2033,7 @@ __fish_reap() {
 __fish_exit_event() {
   local kind=$1 p k
   local -a done=()
-  shift
+  builtin shift
   if [[ $kind == process ]]; then
     for k in $1 0; do [[ -n ${__fish_events[process:$k]+x} ]] && __fish_fire process:$k PROCESS_EXIT $1 $2; done
   else
@@ -1977,7 +2044,7 @@ __fish_exit_event() {
 # function $1, defined at $2-$5, has an option that $6 says is wrong: it is not defined
 __fish_bad_handler() {
   __fish_error at "${(@)@[2,5]}" "function: $6"$'\n'
-  unfunction -- $1; unset "__fish_fnsrc[$1]"
+  builtin unfunction -- $1; builtin unset "__fish_fnsrc[$1]"
   return 2
 }
 # `function $2 --on-job-exit $1` and `--on-process-exit`; for `caller`, the place of the
@@ -2025,13 +2092,17 @@ __fish_signal_event() {
   __fish_sigbusy=1
   while (( $#__fish_sigq )); do
     set -- $__fish_sigq[1]
-    shift __fish_sigq
+    builtin shift __fish_sigq
     __fish_fire sig:$1 SIG$1
   done
   __fish_sigbusy=0
 }
 emit() {
-  (( $# )) || { print -u2 -r -- 'emit: expected event name'; return 2; }
+  local -a __fish_go __fish_ga
+  __fish_getopt +emit +h help=h -- "$@" || return
+  (( ${#__fish_go} )) && { __fish_print_help emit; return 0; }
+  set -- "${__fish_ga[@]}"
+  (( $# )) || { builtin print -u2 -r -- 'emit: expected event name'; return 2; }
   __fish_fire "$@"
 }
 # `--on-variable NAME`: only PWD can be watched (it changes through chpwd)
@@ -2041,175 +2112,13 @@ __fish_on_variable() {
 }
 __fish_var_event() { __fish_fire var:$1 VARIABLE $2 $1 }
 __fish_pwd_event() { __fish_fire var:PWD VARIABLE SET PWD }
-__fish_argparse() {
-  local name=${${funcstack[2,-1]:#(argparse|__fish_argparse)}[1]:-argparse} ign= stop= mu= amp= consumed= skipshort= spec s sfx short long id a o val k i c us=$'\x1f'
-  local -a vals opts=() excl=()
-  typeset -ga __fish_argflags
-  __fish_argflags=(argv_opts)
-  local sep=0 intid= intidname= minargs= maxargs= nov=$'\x02' xs xa xb present p
-  local -A kind=() alias=() acc=() noopt=() valid=()
-  local -a specs=() rest=() ids=()
-  while (( $# )); do
-    # options come before the specs; a dash word after the first spec is a spec with an invalid short flag
-    if (( ${#specs} )) && [[ $1 == -* && $1 != -- ]]; then
-      print -u2 -r -- "$name: Short flag '-' invalid, must be alphanum or '#'"; return 1
-    fi
-    case $1 in
-      -n|--name) name=$2; shift 2 ;;
-      -x|--exclusive) excl+=($2); shift 2 ;;
-      -N|--min-args) minargs=$2; shift 2 ;;
-      -X|--max-args) maxargs=$2; shift 2 ;;
-      --name=*) name=${1#*=}; shift ;;
-      --exclusive=*) excl+=(${1#*=}); shift ;;
-      --min-args=*) minargs=${1#*=}; shift ;;
-      --max-args=*) maxargs=${1#*=}; shift ;;
-      -i|--ignore-unknown) ign=1; shift ;;
-      -u|--move-unknown) mu=1; shift ;;
-      -s|--stop-nonopt) stop=1; shift ;;
-      -h|--help) shift ;;
-      --) shift; sep=1; break ;;
-      -*) print -u2 -r -- "$name: $1: unknown option"; return 2 ;;
-      *) specs+=("$1"); shift ;;
-    esac
-  done
-  # the specs end at `--`; without it there is nothing to parse
-  (( sep )) || { print -u2 -r -- "$name: Missing -- separator"; return 2; }
-  for spec in "${(@)specs}"; do
-    [[ -z $spec ]] && { print -u2 -r -- "$name: An option spec must have at least a short or a long flag"; return 1; }
-    s=${spec%%!*} sfx= short= long= amp= intid=
-    [[ $s == *'&' ]] && { amp=1; s=${s%&}; }
-    case $s in
-      *'=?') sfx=o; s=${s%=?} ;;
-      *'=+') sfx=m; s=${s%=+} ;;
-      *=) sfx=r; s=${s%=} ;;
-    esac
-    # `m#max`: any `-NUM` sets the flag (the value form, as with `=`)
-    if [[ $s == *'#'* ]]; then s=${s/\#//}; sfx=r; intid=1; fi
-    if [[ $s == *[^[:alnum:]_/-]* ]]; then
-      c=${s#${s%%[^[:alnum:]_/-]*}}
-      print -u2 -r -- "$name: Invalid option spec '$spec' at char '${c[1]}'"
-      return 1
-    fi
-    skipshort=
-    if [[ $s == */* ]]; then short=${s%%/*}; long=${s#*/}
-    elif [[ ${s[2]-} == - && ${#s} > 2 ]]; then short=${s[1]}; long=${s[3,-1]}; skipshort=1   # `m-min`: --min, variable also _flag_m
-    elif (( ${#s} > 1 )); then long=$s
-    else short=$s; fi
-    id=${long:-$short}
-    ids+=($id)
-    [[ -n $intid ]] && intidname=$id
-    [[ -n $amp ]] && noopt[$id]=1
-    [[ $spec == *'!'* ]] && valid[$id]=${spec#*!}
-    kind[$id]=$sfx
-    [[ -n $short && -z $skipshort ]] && alias[-$short]=$id
-    [[ -n $long ]] && alias[--$long]=$id
-    [[ -z $long && -n $short ]] && alias[--$short]=$id   # fish also takes a short-only flag as `--a`
-    alias[ids:$id]="$short $long"
-    for a in $short $long; do unset "_flag_${a//-/_}"; done
-  done
-  while (( $# )); do
-    a=$1; shift
-    if [[ $a == -- ]]; then rest+=("$@"); break; fi
-    if [[ -n $intidname && $a == -<-> ]]; then acc[$intidname]=${a#-}; opts+=($a); continue; fi
-    if [[ $a == --?* ]]; then
-      o=${a%%=*} val=
-      [[ $a == *=* ]] && val=${a#*=}
-      k=$alias[$o] consumed=
-      if [[ -z $k ]]; then
-        [[ -n $mu ]] && { opts+=($a); continue }
-        [[ -n $ign ]] && { rest+=($a); continue }
-        print -u2 -r -- "$name: $o: unknown option"; return 2
-      fi
-      if [[ -n $kind[$k] ]]; then
-        if [[ $a != *=* ]]; then
-          if [[ $kind[$k] == o ]]; then val=$nov
-          elif (( $# )); then val=$1; consumed=1; shift
-          else print -u2 -r -- "$name: $o: option requires an argument"; return 2; fi
-        fi
-        if [[ -n $valid[$k] ]]; then
-          _flag_name=${o#--} _flag_value=$val _argparse_cmd=$name
-          builtin eval "$valid[$k]" || return 1
-        fi
-        acc[$k]+="${acc[$k]+$us}$val"
-      else
-        acc[$k]+="${acc[$k]+$us}$o"
-      fi
-      if [[ -z $noopt[$k] ]]; then opts+=($a); [[ -n $consumed ]] && opts+=($val); fi
-    elif [[ $a == -?* ]]; then
-      i=2
-      while (( i <= ${#a} )); do
-        c=${a[i]}
-        k=$alias[-$c]
-        if [[ -z $k ]]; then
-          [[ -n $mu ]] && { opts+=($a); break }
-          [[ -n $ign ]] && { rest+=($a); break }
-          print -u2 -r -- "$name: -$c: unknown option"; return 2
-        fi
-        if [[ -n $kind[$k] ]]; then
-          val=${a[i+1,-1]} consumed=
-          if [[ -z $val ]]; then
-            if [[ $kind[$k] == o ]]; then val=$nov
-            elif (( $# )); then val=$1; consumed=1; shift
-            else print -u2 -r -- "$name: -$c: option requires an argument"; return 2; fi
-          fi
-          if [[ -n $valid[$k] ]]; then
-            _flag_name=$c _flag_value=$val _argparse_cmd=$name
-            builtin eval "$valid[$k]" || return 1
-          fi
-          acc[$k]+="${acc[$k]+$us}$val"
-          if [[ -z $noopt[$k] ]]; then opts+=(-$c); [[ -n $consumed ]] && opts+=($val); fi
-          break
-        fi
-        acc[$k]+="${acc[$k]+$us}-$c"
-        [[ -z $noopt[$k] ]] && opts+=(-$c)
-        (( i++ ))
-      done
-    else
-      if [[ -n $stop ]]; then rest+=($a "$@"); break; fi
-      rest+=($a)
-    fi
-  done
-  for xs in $excl; do
-    present=()
-    for p in ${(s:,:)xs}; do
-      k=$alias[-$p]; [[ -n $k ]] || k=$alias[--$p]; [[ -n $k ]] || k=$p
-      [[ -n ${acc[$k]+x} ]] && present+=($k)
-    done
-    present=(${(ou)present})
-    if (( ${#present} > 1 )); then
-      for xa in $present; do xb+="${xb:+ }${(j:/:)${=alias[ids:$xa]}}"; done
-      print -u2 -r -- "$name: $xb: options cannot be used together"; return 2
-    fi
-  done
-  if [[ -n $minargs ]] && (( ${#rest} < minargs )); then
-    print -u2 -r -- "$name: expected >= $minargs arguments; got ${#rest}"; return 1
-  fi
-  if [[ -n $maxargs ]] && (( ${#rest} > maxargs )); then
-    print -u2 -r -- "$name: expected <= $maxargs arguments; got ${#rest}"; return 1
-  fi
-  for k in $ids; do
-    [[ -n ${acc[$k]+x} ]] || continue
-    vals=("${(@ps:\x1f:)acc[$k]}")
-    vals=("${(@)vals:#$nov}")   # an optional value that was not given leaves the list empty
-    for a in ${=alias[ids:$k]}; do
-      a=${a//-/_}
-      typeset -ga _flag_$a
-      __fish_argflags+=(_flag_$a)
-      builtin eval "_flag_$a=(\"\${(@)vals}\")"
-    done
-  done
-  typeset -ga __fish_argv __fish_argv_opts
-  __fish_argv=("${(@)rest}")
-  __fish_argv_opts=("${(@)opts}")
-  return 0
-}
 vared() {
-  (( $# == 1 )) || { print -u2 -r -- "vared: Expected exactly one argument, got $#."; return 0; }
+  (( $# == 1 )) || { builtin print -u2 -r -- "vared: Expected exactly one argument, got $#."; return 0; }
   builtin vared "$@"
 }
-fish_vi_key_bindings() { bindkey -v; typeset -g fish_key_bindings=fish_vi_key_bindings; return 0 }
-fish_default_key_bindings() { bindkey -e; typeset -g fish_key_bindings=fish_default_key_bindings; return 0 }
-fish_hybrid_key_bindings() { bindkey -e; typeset -g fish_key_bindings=fish_hybrid_key_bindings; return 0 }
+fish_vi_key_bindings() { builtin bindkey -v; typeset -g fish_key_bindings=fish_vi_key_bindings; return 0 }
+fish_default_key_bindings() { builtin bindkey -e; typeset -g fish_key_bindings=fish_default_key_bindings; return 0 }
+fish_hybrid_key_bindings() { builtin bindkey -e; typeset -g fish_key_bindings=fish_hybrid_key_bindings; return 0 }
 # fish's own fish_config loads on first use; this stands in when no fish is installed
 __fish_status_file get-file functions/fish_config.fish >/dev/null 2>&1 || fish_config() { return 0 }
 # `complete` reached indirectly (`set c complete …; $c …`); a literal `complete`
@@ -2219,29 +2128,55 @@ command_not_found_handler() {
   # (the status and pipeline statuses the command was called with, before the autoload's own)
   local __fish_hs=$? __fish_hps="${(j: :)pipestatus}"
   # fish autoloads a function from NAME.fish on $fish_function_path (and its own functions)
-  if __fish_autoload_ok "$1"; then
+  # (one there already was passed over: `command NAME`)
+  if [[ -z ${functions[$1]+x} ]] && __fish_autoload_ok "$1"; then
     [[ -n $__fish_handover ]] || __fish_handover=$__fish_hps
     __fish_ret $__fish_hs
     "$@"; return
   fi
   __fish_error unknown "$1"; __fish_xerr=127; return 127
 }
-__fish_cl_words() { (( $# )) && print -rl -- "$@"; return 0 }
+__fish_cl_words() { (( $# )) && builtin print -rl -- "$@"; return 0 }
+# a command whose name has characters zsh's lookup takes for something else
+__fish_odd() {
+  if [[ -n ${functions[(e)$1]+x} ]]; then "$@"
+  elif [[ -n ${commands[(e)$1]+x} ]]; then command "$@"
+  else command_not_found_handler "$@"; fi
+}
+__fish_is_dir() {
+  local d
+  [[ -d $1 ]] && return 0
+  [[ $1 == (/|./|../)* ]] && return 1
+  for d in "${cdpath[@]}"; do [[ -d $d/$1 ]] && return 0; done
+  return 1
+}
+__fish_dot() { local __fish_srccmd=.; source "$@" }
 source() {
+  local __fish_srcst=$? __fish_srccmd=${__fish_srccmd:-source}
+  case ${1-} in
+    -h|--help) __fish_print_help source; return ;;
+    --) builtin shift ;;
+    -?*) __fish_error usage $__fish_srccmd "$1: unknown option"; return 2 ;;
+  esac
+  __fish_ret $__fish_srcst
   # no file: fish reads the script from stdin (`cmd completion fish | source`)
   local __f=${1:--} __fish_tr
-  (( $# )) && shift
+  (( $# )) && builtin shift
   local __fish_srcfile=$__f
   # the block fish's error messages list, and the file the code comes from
   local __fish_bt="source"$'\x1e'"$__fish_file"$'\x1e'"${__fish_at%% *}"$'\x1e'"$__f"${__fish_bt:+$'\x1d'$__fish_bt} __fish_file=$__f __fish_srcfn= __fish_src= __fish_xerr=0
   __fish_translate source "$__f" || return
   () { builtin eval "$__fish_tr" } "$@"
 }
-__fish_eval() {
+__fish_eval() { __fish_eval_text 0 "$@" }
+__fish_eval_in_loop() { __fish_eval_text 1 "$@" }
+__fish_eval_text() {
+  local __fish_lp=$1
+  builtin shift
   # (an error in it is shown in its own text)
   local __fish_tr= __fish_srcfn= __fish_src="$*"
   # (the locals in view, which the code may name: emit.rs `dynamic_names`)
-  __fish_translate eval "$*" "${(kv)__fish_lm}" || return
+  __fish_translate eval "$*" "${(j: :)${(@kv)__fish_lm}}" $__fish_lp || return
   # (nothing here: the text makes a local, and the caller runs it)
   [[ -z $__fish_tr ]] || builtin eval "$__fish_tr"
 }
@@ -2262,12 +2197,12 @@ __fish_run() {
       __fish_error at $3 $4 $5 "$6" 'The expanded command is a keyword.'
       __fish_xerr=123; return 123 ;;
   esac
-  shift 7
+  builtin shift 7
   if [[ $__fish_dec == builtin ]] && ! __fish_builtin_q $1; then
-    print -r -u2 -- "error: Unknown builtin '$1'"; return 1
+    builtin print -r -u2 -- "error: Unknown builtin '$1'"; return 1
   fi
   # (a directory alone is a `cd` to it)
-  if [[ $# == 1 && $1 == (.|..|*/*) && -d $1 && ! -f $1 ]]; then cd -- "$1"; return; fi
+  if [[ $# == 1 && $1 == (..|/*|./*|../*|~*|*/) ]] && __fish_is_dir "$1"; then cd -- "$1"; return; fi
   case $__fish_dec in
     command) __fish_ret $__fish_ds; command "$@"; return ;;
     exec) __fish_ret $__fish_ds; exec "$@"; return ;;
@@ -2283,6 +2218,10 @@ __fish_run() {
   if [[ -n $__fish_in && $1 == (string|count|math|path) ]]; then
     __fish_ret $__fish_ds; __fish_stdin=1 "$@"
   else
+    # (a builtin of the engine's that fish does not have is no builtin)
+    if [[ -n ${builtins[$1]-} && -z ${functions[$1]+x} ]] && ! __fish_builtin_q "$1"; then
+      __fish_ret $__fish_ds; command "$@"; return
+    fi
     __fish_ret $__fish_ds; "$@"
   fi
 }
@@ -2326,13 +2265,13 @@ if [[ -o interactive ]]; then
     else
       t="$__fish_status_command   $PWD"
     fi
-    [[ -n $t ]] && { print -rn -- $'\e]0;'"$t"$'\e\\'; w=1 }
+    [[ -n $t ]] && { builtin print -rn -- $'\e]0;'"$t"$'\e\\'; w=1 }
     if (( $+functions[fish_tab_title] )) || __fish_autoload_ok fish_tab_title 2>/dev/null; then
       t=${(j::)${(f)"$(fish_tab_title ${1:+"$1"})"}}
-      [[ -n $t ]] && { print -rn -- $'\e]1;'"$t"$'\e\\'; w=1 }
+      [[ -n $t ]] && { builtin print -rn -- $'\e]1;'"$t"$'\e\\'; w=1 }
     fi
-    print -rn -- $'\e[m'
-    [[ -n $1 && -n $w ]] && print -rn -- $'\r'
+    builtin print -rn -- $'\e[m'
+    [[ -n $1 && -n $w ]] && builtin print -rn -- $'\r'
     return 0
   }
   # Run by the shell after the OSC 133;C mark of an interactive line, before the
@@ -2340,7 +2279,7 @@ if [[ -o interactive ]]; then
   # line's first word that is not an assignment (tok_command, tokenizer.rs:896 —
   # nothing when a separator or redirection comes first), then the title.
   __fish_command_begin() {
-    setopt localoptions extendedglob
+    builtin setopt localoptions extendedglob
     local w first=
     for w in ${(z)1}; do
       [[ $w == [[:alpha:]_][[:alnum:]_]#=* ]] && continue
@@ -2363,11 +2302,11 @@ if [[ -o interactive ]]; then
   __fish_prompt_title() {
     __fish_term_init
     if (( __fish_prompted )); then
-      print -rn -- $'\e[?25h'
+      builtin print -rn -- $'\e[?25h'
       (( COLUMNS > 1 )) && printf '\e[2m⏎\e[m%*s' $(( COLUMNS - 1 )) ''
-      print -rn -- $'\r⏎ \r\e[K'
+      builtin print -rn -- $'\r⏎ \r\e[K'
     else
-      print -rn -- $'\r'
+      builtin print -rn -- $'\r'
       __fish_prompted=1
     fi
     __fish_status_command=fish
@@ -2386,9 +2325,9 @@ version=(@FISH_VERSION@)
 # fish's own default prompt (functions/fish_prompt.fish) loads on first use; this
 # stands in only when no fish is installed to read it from
 __fish_status_file get-file functions/fish_prompt.fish >/dev/null 2>&1 ||
-  fish_prompt() { print -rn -- "${USER}@${HOST%%.*} ${PWD/#$HOME/~}> " }
+  fish_prompt() { builtin print -rn -- "${USER}@${HOST%%.*} ${PWD/#$HOME/~}> " }
 __fish_prompt_render() {
-  setopt local_options extended_glob
+  builtin setopt local_options extended_glob
   local o
   # the prompt reads the status and pipeline statuses of the line just run, which zsh's
   # own hooks have replaced by now: __fish_save_status kept them. (PROMPT calls this in
@@ -2396,7 +2335,7 @@ __fish_prompt_render() {
   # __fish_prompt_status_generation, and the functions it autoloads stay.)
   o=${ __fish_handover=$__fish_prompt_ps; __fish_ret $__fish_prompt_st; "$1" }
   o=${o//\%/%%}
-  print -rn -- "${o//(#m)$'\e'\[[0-9;:]#m/%{${MATCH}%\}}"
+  builtin print -rn -- "${o//(#m)$'\e'\[[0-9;:]#m/%{${MATCH}%\}}"
 }
 if [[ -o interactive ]]; then
   # the first hook before a prompt keeps the line's status and pipeline statuses for the
@@ -2411,7 +2350,7 @@ if [[ -o interactive ]]; then
   __fish_mark_ran() { __fish_ran=1 }
   precmd_functions=(__fish_save_status $precmd_functions)
   preexec_functions+=(__fish_mark_ran)
-  setopt prompt_subst
+  builtin setopt prompt_subst
   PROMPT='${ __fish_prompt_render fish_prompt }'
   __fish_rprompt() { (( $+functions[fish_right_prompt] )) && __fish_prompt_render fish_right_prompt }
   RPROMPT='${ __fish_rprompt }'
@@ -2428,8 +2367,8 @@ if [[ -o interactive ]]; then
   # a list taller than the terminal says which of its rows are shown, as
   # fish's pager does (`%r` is `rows A to B of N` in --fish)
   zstyle ':completion:*' select-prompt '%r'
-  bindkey -M menuselect '^[[Z' reverse-menu-complete
-  bindkey -M menuselect '^[' send-break
+  builtin bindkey -M menuselect '^[[Z' reverse-menu-complete
+  builtin bindkey -M menuselect '^[' send-break
   # fish's shift-tab is complete-and-search: the pager with a search field and
   # its first match selected; what is typed while selecting goes into the
   # field and filters the list (reader.rs CompleteAndSearch, pager.rs
@@ -2439,28 +2378,28 @@ if [[ -o interactive ]]; then
   # search from __fish_search (and __fish_search_disc, -M once disclosed) and
   # leaves the number of matches in __fish_search_n.
   __fish_search_key() { : }
-  zle -N __fish_search_key
-  zle -C __fish_menu_select .menu-select _main_complete
+  builtin zle -N __fish_search_key
+  builtin zle -C __fish_menu_select .menu-select _main_complete
   __fish_complete_and_search() {
     local line=$BUFFER cur=$CURSOR key left right k
     # the menu's own TAB, ^A and ^E, which _fish_complete hands to this widget
     # while searching (TAB discloses, ^A/^E move in the search field)
     local -A menukeys
     for k in '^I' '^A' '^E'; do
-      menukeys[$k]=${${(z)"$(bindkey -M menuselect $k)"}[2]}
+      menukeys[$k]=${${(z)"$(builtin bindkey -M menuselect $k)"}[2]}
     done
     # the search field is a line of its own: the text left and right of its cursor
     local -i pos=0
     typeset -g __fish_search= __fish_search_disc= __fish_search_n=0
     {
       while :; do
-        zle __fish_menu_select
-        for k in ${(k)menukeys}; do bindkey -M menuselect $k $menukeys[$k]; done
+        builtin zle __fish_menu_select
+        for k in ${(k)menukeys}; do builtin bindkey -M menuselect $k $menukeys[$k]; done
         # with several matches selecting ends with one taken or the line put
         # back, unless it left a key to read; one or none is not selected in,
         # and the list stays up for the next key
         (( __fish_search_n > 1 && ! KEYS_QUEUED_COUNT )) && break
-        (( __fish_search_n > 1 )) || zle -R
+        (( __fish_search_n > 1 )) || builtin zle -R
         read -k key || break
         left=${__fish_search[1,pos]} right=${__fish_search[pos+1,-1]}
         # fish edits the search field with the line's editing keys (emacs
@@ -2486,23 +2425,23 @@ if [[ -o interactive ]]; then
             [[ -n $right && -n $left ]] && left=${left%?}${right[1]}${left[-1]} right=${right[2,-1]} ;;
           [[:print:]]) left+=$key ;;
           # the single match is taken; escape puts the line back
-          $'\r'|$'\n') (( __fish_search_n )) && break; zle -U -- "$key"; break ;;
+          $'\r'|$'\n') (( __fish_search_n )) && break; builtin zle -U -- "$key"; break ;;
           $'\e') (( __fish_search_n > 1 )) || BUFFER=$line CURSOR=$cur; break ;;
-          *) zle -U -- "$key"; break ;;
+          *) builtin zle -U -- "$key"; break ;;
         esac
         __fish_search=$left$right pos=${#left}
         BUFFER=$line CURSOR=$cur
       done
     } always {
       # the list a single match or none left up goes with the pager
-      (( __fish_search_n > 1 )) || zle -R -c
-      for k in ${(k)menukeys}; do bindkey -M menuselect $k $menukeys[$k]; done
-      unset __fish_search __fish_search_disc __fish_search_n
+      (( __fish_search_n > 1 )) || builtin zle -R -c
+      for k in ${(k)menukeys}; do builtin bindkey -M menuselect $k $menukeys[$k]; done
+      builtin unset __fish_search __fish_search_disc __fish_search_n
     }
   }
-  zle -N __fish_complete_and_search
-  bindkey -M emacs '^[[Z' __fish_complete_and_search
-  bindkey -M viins '^[[Z' __fish_complete_and_search
+  builtin zle -N __fish_complete_and_search
+  builtin bindkey -M emacs '^[[Z' __fish_complete_and_search
+  builtin bindkey -M viins '^[[Z' __fish_complete_and_search
   # up from the first match ends the selection with the list still shown
   # (complist sets __fish_deselected); the up or down after that selects
   # again, the last match or the first (fish reader.rs UpLine/DownLine with a
@@ -2510,50 +2449,66 @@ if [[ -o interactive ]]; then
   __fish_pager_updown() {
     if [[ -n $__fish_deselected && $LASTWIDGET == (complete-word|reverse-menu-complete|__fish_menu_select|__fish_complete_and_search) ]]; then
       __fish_deselected=
-      [[ $WIDGET == *up-* ]] && zle -U $'\e[Z'
-      zle __fish_menu_select
+      [[ $WIDGET == *up-* ]] && builtin zle -U $'\e[Z'
+      builtin zle __fish_menu_select
     else
-      zle ${WIDGET#__fish_pager_}
+      builtin zle ${WIDGET#__fish_pager_}
     fi
   }
   # the pager's state between completions (_fish_complete, complist), made
   # here so `set -n` counts them among the shell's own
   typeset -g __fish_pager_rows=0 __fish_pager_cut __fish_deselected
-  zle -N __fish_pager_up-line-or-history __fish_pager_updown
-  zle -N __fish_pager_down-line-or-history __fish_pager_updown
+  builtin zle -N __fish_pager_up-line-or-history __fish_pager_updown
+  builtin zle -N __fish_pager_down-line-or-history __fish_pager_updown
   for __n in emacs viins; do
-    bindkey -M $__n '^[[A' __fish_pager_up-line-or-history
-    bindkey -M $__n '^[OA' __fish_pager_up-line-or-history
-    bindkey -M $__n '^[[B' __fish_pager_down-line-or-history
-    bindkey -M $__n '^[OB' __fish_pager_down-line-or-history
+    builtin bindkey -M $__n '^[[A' __fish_pager_up-line-or-history
+    builtin bindkey -M $__n '^[OA' __fish_pager_up-line-or-history
+    builtin bindkey -M $__n '^[[B' __fish_pager_down-line-or-history
+    builtin bindkey -M $__n '^[OB' __fish_pager_down-line-or-history
   done
   # fish's escape is `cancel`: it closes the pager and drops the suggestion, and the line stays
-  __fish_cancel() { POSTDISPLAY=; zle -R }
-  zle -N __fish_cancel
-  bindkey -M emacs '^[' __fish_cancel
+  __fish_cancel() { POSTDISPLAY=; builtin zle -R }
+  builtin zle -N __fish_cancel
+  builtin bindkey -M emacs '^[' __fish_cancel
   # fish's TAB completes; it never expands a variable or a wildcard in place
-  bindkey -M emacs '^I' complete-word
-  bindkey -M viins '^I' complete-word
+  builtin bindkey -M emacs '^I' complete-word
+  builtin bindkey -M viins '^I' complete-word
   # fish draws the line before a prompt itself (__fish_prompt_title): no zsh CR
   # or PROMPT_SP mark
   unsetopt prompt_cr prompt_sp
   # the keypad in application mode (`\e=`, fish/term.rs) sends SS3 codes, which
   # fish reads as the keys they stand for (input_common.rs parse_ss3)
   for __n __v in p 0 q 1 r 2 s 3 t 4 u 5 v 6 w 7 x 8 y 9 j '*' k + l , m - n . o / X = M '^M'; do
-    bindkey -M emacs -s "^[O$__n" "$__v"
-    bindkey -M viins -s "^[O$__n" "$__v"
+    builtin bindkey -M emacs -s "^[O$__n" "$__v"
+    builtin bindkey -M viins -s "^[O$__n" "$__v"
   done
-  unset __v
+  builtin unset __v
   compdef _precommand and or not begin
 fi
 # the `__` names above are the shell's own; `set -n` lists none of them
 # (`__fish_ds` is first set by __fish_run, after this list is taken)
 typeset -g __fish_ds=0
 typeset -gA __fish_internal
+# These stand for functions of fish's, for when there is no fish to take them from: the first
+# call loads fish's own, if it can
+__fish_own() {
+  local n=$1 body=${functions[$1]}
+  builtin unfunction -- $n
+  __fish_autoload_ok $n 2>/dev/null && return 0
+  functions[$n]=$body
+  return 1
+}
+typeset -ga __fish_own_names=(isatty dirh nextd prevd cdh pushd popd psub fish_add_path funcsave vared bg fg disown setenv)
+for __n in $__fish_own_names; do
+  functions[$__n]="__fish_sms=\$?
+if __fish_own $__n; then __fish_ret \$__fish_sms; $__n \"\$@\"; return; fi
+__fish_ret \$__fish_sms
+${functions[$__n]-__fish_error unknown $__n}"
+done
 # (not the ones imported from the environment, such as macOS's __CF_USER_TEXT_ENCODING:
 # fish lists those)
 for __n in ${(k)parameters[(I)__*]}; do [[ ${parameters[$__n]} == *export* ]] || __fish_internal[$__n]=1; done
-unset __n
+builtin unset __n
 # fish's share/config.fish: the default theme's colours, for the variables not already set
 # (after the snapshot above: `set --names` in fish_config reads it). `-f` is fish's
 # --no-config, which skips share/config.fish and so this as well.

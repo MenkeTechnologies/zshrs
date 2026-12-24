@@ -7132,6 +7132,12 @@ pub fn doshfunc(
             .lock()
             .map(|s| s.iter().filter(|f| f.tp == FS_FUNC).count())
             .unwrap_or(0) as i64;
+        // !!! RUST-ONLY: fish's own limit, which fails the call and nothing around it, and
+        // counts the script's functions only.
+        if crate::extensions::emulation_startup::fish_mode() && crate::fish::report::too_deep(depth as usize, &name, doshargs.get(1..).unwrap_or_default()) {
+            crate::ported::builtin::LASTVAL.store(1, std::sync::atomic::Ordering::Relaxed);
+            return 1;
+        }
         if depth >= funcnest {
             zerr("maximum nested function level reached; increase FUNCNEST?");
             crate::ported::builtin::LASTVAL.store(1, std::sync::atomic::Ordering::Relaxed);

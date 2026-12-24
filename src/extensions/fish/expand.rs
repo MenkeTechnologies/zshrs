@@ -222,7 +222,7 @@ fn alias(argv: &[String]) -> i32 {
         Ok(Alias::Define(name, body, source, save)) => vec!["define".to_string(), name, body, source, u8::from(save).to_string()],
         Err(msg) => {
             eprintln!("alias: {msg}");
-            return 1;
+            return if msg.ends_with("unknown option") { 2 } else { 1 };
         }
     };
     setaparam("__fish_al", result);

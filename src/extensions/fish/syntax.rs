@@ -37,7 +37,7 @@ pub struct SyntaxError {
 
 /// Why the tokenizer stopped (`TokenizerError`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum TokError {
+pub(super) enum TokError {
     Quote,
     Subshell,
     Slice,
@@ -73,7 +73,7 @@ impl TokError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Str,
     Pipe,
     Redirect,
@@ -90,17 +90,17 @@ enum Kind {
 
 /// fish's `ParseToken`.
 #[derive(Clone, Debug)]
-struct Token {
-    kind: Kind,
-    span: Span,
+pub(super) struct Token {
+    pub(super) kind: Kind,
+    pub(super) span: Span,
     /// The keyword the word is, or empty.
-    keyword: &'static str,
+    pub(super) keyword: &'static str,
     dash: bool,
     help: bool,
     double_dash: bool,
-    newline: bool,
+    pub(super) newline: bool,
     /// Where the `=` of a word like `a=b` is.
-    equals: Option<usize>,
+    pub(super) equals: Option<usize>,
 }
 
 impl Token {
@@ -156,7 +156,7 @@ fn equals_pos(word: &[char]) -> Option<usize> {
 
 /// Every token of `s`, the last one [`Kind::Terminate`] (after a [`Kind::Error`], if
 /// there was one).
-fn tokenize(s: &[char]) -> Vec<Token> {
+pub(super) fn tokenize(s: &[char]) -> Vec<Token> {
     let mut out = Vec::new();
     let mut pos = 0;
     let mut continue_after_comment = false;
@@ -1381,9 +1381,14 @@ pub(super) fn tree(src: &[char]) -> Result<Vec<Conjunction>, SyntaxError> {
 
 /// `detect_parse_errors`: the first error in `src`.
 pub fn check(src: &[char]) -> Result<(), SyntaxError> {
+    check_in(src, false)
+}
+
+/// The same for text that runs inside of a loop, or may.
+pub fn check_in(src: &[char], in_loop: bool) -> Result<(), SyntaxError> {
     let jobs = tree(src)?;
     let mut checker = Checker { src, errors: Vec::new() };
-    checker.jobs(&jobs, false);
+    checker.jobs(&jobs, in_loop);
     match checker.errors.into_iter().next() {
         Some(e) => Err(e),
         None => Ok(()),

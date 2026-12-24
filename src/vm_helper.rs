@@ -5838,7 +5838,7 @@ impl ShellExecutor {
     /// when fewer than 256 KiB remain, on the same thread, so signals, job control
     /// and traps behave exactly as before.
     pub fn dispatch_function_call(&mut self, name: &str, args: &[String]) -> Option<i32> {
-        stacker::maybe_grow(1024 * 1024, 64 * 1024 * 1024, || {
+        stacker::maybe_grow(4 * 1024 * 1024, 64 * 1024 * 1024, || {
             self.dispatch_function_call_on_stack(name, args)
         })
     }
@@ -6322,10 +6322,13 @@ impl ShellExecutor {
         // legitimately deep recursion). The authoritative FUNCNEST error
         // is also enforced in doshfunc (exec.rs) on the FS_FUNC depth.
         const FUNCNEST_RUST_CEILING: usize = 6000;
+        // !!! RUST-ONLY: fish's own limit is in `doshfunc`; the translation's functions need
+        // more than zsh's 500.
+        let fish = crate::extensions::emulation_startup::fish_mode();
         let funcnest_user: usize = self
             .scalar("FUNCNEST")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(500);
+            .unwrap_or(if fish { FUNCNEST_RUST_CEILING } else { 500 });
         let funcnest_limit = funcnest_user.min(FUNCNEST_RUST_CEILING);
         if self.local_scope_depth >= funcnest_limit {
             // c:Src/exec.c:6060-6063 —

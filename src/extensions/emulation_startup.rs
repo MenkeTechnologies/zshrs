@@ -849,7 +849,14 @@ pub fn fish_history_line(chline: &str) -> Option<Option<String>> {
     };
     h.rest = rest.to_string();
     let first = !std::mem::replace(&mut h.stored, true);
-    let typed = first.then(|| h.typed.clone());
+    let typed = first.then(|| {
+        // trailing blanks are not kept, unless escaped (reader.rs:6516 `add_to_history`)
+        let mut typed = h.typed.clone();
+        while typed.ends_with([' ', '\n']) && typed[..typed.len() - 1].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0 {
+            typed.pop();
+        }
+        typed
+    });
     if h.rest.trim().is_empty() {
         *guard = None;
     }

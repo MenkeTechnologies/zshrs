@@ -862,7 +862,8 @@ fn command_is_valid_tables(cmd: &str, decoration: StatementDecoration) -> bool {
         is_valid = aliastab_lock()
             .read()
             .map(|t| t.get(cmd).is_some())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || crate::fish::abbr::has_match(cmd);
     }
 
     // fish:287-290 — Regular commands: hashed table first, then a PATH walk.

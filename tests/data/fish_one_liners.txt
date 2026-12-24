@@ -187,3 +187,142 @@ begin; echo a; end | cat; echo $status
 begin; false; end; and echo x; or echo y
 while true; break; end; echo $status
 function f; begin; end; return; end; false; f; echo $status
+string; echo $status; string split; echo $status; string split --zz a; echo $status; string repeat -n x a; echo $status; string repeat -n -1 a; echo $status; string repeat a; echo $status; string sub -s 0 a; echo $status
+string sub -s x a; echo $status; string sub -e x a; echo $status; string sub -l -1 a; echo $status; string sub -e 1 -l 1 a; echo $status; string pad -c ab x; echo $status; string pad -w x x; echo $status; string replace a; echo $status
+string join; echo $status; string length --zz; echo $status; string match -r "(" a; echo $status; string replace -r "(" b c; echo $status; string collect --zz; echo $status; string escape --style=foo a; echo $status; string unescape --style=foo a; echo $status
+string shorten --max x a; echo $status; string shorten -m -1 a; echo $status; string split -m x a b; echo $status; string split -f 0 a b; echo $status; string split -f a a b; echo $status; string split -f 3-1 a b; echo $status; string match -q -v a b; echo $status
+string match -rn --entire a b; echo $status; string trim -c; echo $status; string lower --zz; echo $status; string split0 --zz; echo $status
+path sort --key=zz a; echo $status; path filter --type=zz a; echo $status
+contains --zz a; echo $status; contains; echo $status
+test 1 -eq x; echo $status; test a b; echo $status
+emit; echo $status; emit --zz; echo $status
+bind --zz; echo $status
+complete --zz; echo $status
+commandline --zz; echo $status; commandline; echo $status
+abbr --zz a; echo $status; abbr -a; echo $status; abbr -a "a b" c; echo $status; abbr -e; echo $status; abbr --rename a; echo $status
+argparse; echo $status; argparse a; echo $status; argparse a --; echo $status; argparse a -- --zz; echo $status; argparse "a=" -- -a; echo $status; argparse "zz zz" --; echo $status; argparse --zz a -- b; echo $status
+argparse "a/" --; echo $status; argparse -x a h -- ; echo $status
+function; echo $status; function a b; echo $status
+type --zz; echo $status; type; echo $status
+functions -c a; echo $status; functions -c a b; echo $status; functions -d x; echo $status; functions -v a; echo $status
+status foo; echo $status; status is-login x; echo $status; status --zz; echo $status; status job-control zz; echo $status; status job-control; echo $status; status features x; echo $status; status test-feature; echo $status
+status test-feature zz; echo $status
+math; echo $status; math 1 +; echo $status; math -s x 1; echo $status; math --zz; echo $status; math --base=99 1; echo $status; math --scale-mode=foo 1; echo $status; math "foo(1)"; echo $status
+math "1 2"; echo $status; math "max()"; echo $status; math "pow(1)"; echo $status; math "1 +* 2"; echo $status; math "1e400"; echo $status; math "x = 1"; echo $status; math "x"; echo $status
+math "1 +"; echo $status; math "pi pi"; echo $status; math "sin"; echo $status; math "sin 1"; echo $status; math "sin 1 2"; echo $status; math "(1 + 2"; echo $status; math "2 +"; echo $status
+math "5 5"; echo $status; math "=1"; echo $status; math "1 = 1"; echo $status; math "a b"; echo $status; math "max(1,,2)"; echo $status; math "round()"; echo $status; math "log2()"; echo $status
+math "1 & 2"; echo $status; math "bitand(1)"; echo $status; math "99999999999999999999"; echo $status; math "2^2000"; echo $status; math "-(-3)"; echo $status; math "1..2"; echo $status; math "0x"; echo $status
+math "1e"; echo $status; math "12abc"; echo $status; math "min(1"; echo $status; math "min(1,"; echo $status; math "-"; echo $status; math "()"; echo $status; math "1()"; echo $status
+math "abs(1,2)"; echo $status; math "atan2(1)"; echo $status
+set --zz; echo $status; set -lg a b; echo $status; set -e; echo $status; set -q; echo $status; set -a; echo $status; set x[0] 1; echo $status; set x[a] 1; echo $status
+set x[1 2] 1; echo $status; set -x -u a; echo $status; set -S --zz; echo $status; set -ql a b; echo $status
+printf "%q\n" x; echo $status; printf "%-q\n" x; echo $status; printf "%5.3zz\n" x; echo $status; printf "%"; echo $status; printf "a%"; echo $status; printf "\u0041 \U00000041 \x4 \0101 \101 \y\n"; echo $status
+string foo a | cat
+set 1x a; echo $1x $$x
+argparse "h/help" -- --hel x; echo $status; set -q _flag_h; echo $status; argparse help helm -- --hel; echo $status
+argparse "v/verbose=+" -- -v a -v b -vc --verbose=d; set -S _flag_v; echo $argv
+argparse "o/opt=?" -- -o a -ofoo --opt --opt=bar; set -S _flag_opt; echo $argv
+argparse "o/opt=*" -- -o a -ofoo --opt --opt=bar; echo $status; set -S _flag_opt; echo $argv
+argparse "a=" -- -a; echo $status; argparse "a/aa=" -- --aa; echo $status; argparse a -- --a; echo $status; argparse aa -- --aa=1; echo $status
+argparse a b -- -abc; echo $status; argparse a b -- -ab x -a -- -b; echo $status $_flag_a / $_flag_b / $argv
+argparse -i a b -- -a -c --foo x -b; echo $status; echo $argv; echo $argv_opts
+argparse -u a b -- -a -c --foo x -b; echo $status; echo $argv / $argv_opts
+argparse -U optional a b -- -a -c --foo x -b; echo $status; echo $argv / $argv_opts
+argparse --unknown-arguments=required -i a b -- -a -c --foo x -b; echo $status; echo $argv / $argv_opts
+argparse --unknown-arguments=none a b -- -a -cb --foo x -b; echo $status; echo $argv / $argv_opts
+argparse --unknown-arguments=zz a -- -a; echo $status
+argparse -s a b -- -a x -b; echo $status; echo $argv; set -S _flag_a _flag_b
+argparse -S "a/abc" "bcd" -- -abc -bcd; echo $status; echo $argv; set -S _flag_a _flag_abc _flag_bcd
+argparse --strict-longopts "a/abc" "bcd" -- --ab; echo $status
+argparse -x a,b a b -- -a -b; echo $status; argparse -x a,bb a b/bb -- -b -a; echo $status; argparse -x a,z a b --; echo $status
+argparse -N 1 a --; echo $status; argparse -X 1 a -- x y; echo $status; argparse -N x a --; echo $status; argparse --min-args=1 --max-args=2 a -- x y z; echo $status
+argparse "m#max" -- -5; echo $status $_flag_m $_flag_max; argparse "#max" -- -12; echo $status $_flag_max; argparse "m-max" -- -m --max; echo $status $_flag_m / $_flag_max
+argparse "m#max" -- -m 3 -4 x; echo $_flag_max $argv; argparse "m#max" "n#nn" -- -4; echo $status; argparse "m#max" -- -4a; echo $status; argparse "m#max" -- --max; echo $status
+argparse "a/abc=!_validate_int" -- --abc x; echo $status; argparse "a/abc=!_validate_int --min 3 --max 5" -- -a 7; echo $status; argparse "a/abc=!_validate_int --min 3 --max 5" -- -a 2; echo $status; argparse "a/abc=!_validate_int" -- -a 7; echo $status $_flag_a
+argparse "a/abc=!test \$_flag_value = q; or echo \$_argparse_cmd \$_flag_name \$_flag_value" -- --abc q; echo $status; argparse "a/abc=!echo \$_argparse_cmd \$_flag_name \$_flag_value; false" -- -a z; echo $status
+argparse "" --; echo $status; argparse "/" --; echo $status; argparse "aa/b" --; echo $status; argparse "a/b=x" --; echo $status; argparse "a!x" --; echo $status; argparse "a=!x" "a" --; echo $status
+argparse "a/x" "b/x" --; echo $status; argparse "a/" --; echo $status; argparse "a=?x" --; echo $status; argparse "é/x" --; echo $status; argparse "a b" --; echo $status; argparse "a,b" --; echo $status
+argparse "-a" --; echo $status; argparse a -b --; echo $status; argparse a -n x -- -a; echo $status; argparse "a#" --; echo $status; argparse "ab#c" --; echo $status; argparse "#" --; echo $status
+argparse "a/abc" "abd" -- --ab; echo $status; argparse "abc" "abcd" -- --abc; echo $status $_flag_abc / $_flag_abcd
+argparse a/aa -- -a -a; echo $_flag_a $_flag_aa; count $_flag_a; argparse aaa -- --aaa --aaa; echo $_flag_aaa; argparse b= -- -b 1 -b 2; echo $_flag_b
+argparse -x a a b -- -a; echo $status; argparse -x "a,b" -x "b,c" a b c -- -c -b; echo $status; argparse -x "" a --; echo $status; argparse -x "a,,b" a b --; echo $status
+argparse c/clear -- -c foo --bar; echo $status $argv; argparse -i "f=" -- -xf 3 -yfz; echo $argv / $_flag_f; argparse -i "f=?" -- -xf3 -f; echo $argv / $_flag_f
+argparse "a/1b" "c_d" -- --1b --c_d; echo $status; set -S _flag_1b _flag_c_d; argparse 1 -- -1; echo $status; set -S _flag_1
+argparse "h/help" "h/hello" --; echo $status; argparse "h" "h" --; echo $status; argparse "hh" "hh" --; echo $status
+_ a b; echo; _; echo $status; _ "Unknown command"; echo; printf (_ "%s: Too many\n") x
+status; status --zz; echo $status; status nosuch; echo $status; status is-login x; echo $status; status -c; status current-command; status is-block is-login; echo $status
+functions; functions nosuch; echo $status; functions -q a b; echo $status; functions -e nosuch; echo $status; functions -c a; echo $status; functions -c nosuch b; echo $status; functions -d; echo $status; functions -zz; echo $status
+function f; end; functions -c f f; echo $status; functions -c f "a b"; echo $status; functions -c f if; echo $status; functions -d "x y" f; functions f; functions -D f; functions -Dv f; functions -c f g; functions g; functions -D g; functions -a -n | string match "f"
+function; echo $status; function if; end; echo $status; function "a b"; end; echo $status; function f x; end; echo $status; function f --zz; end; echo $status; function f -a; end; echo $status; function f -a 1x; echo $1x; end; f 3; function f -V nosuch; end; echo $status
+math; echo $status; math 1 +; echo $status; math --zz 1; echo $status; math -s; echo $status; math -s x 1; echo $status; math -b 3 1; echo $status; math -s 99 1/3; echo $status; math "1/0"; echo $status; math -m floor 5 / 2; math --scale=2 5/3; math 0x10; math -b hex 255; math -b octal 8
+math "sin("; math "foo(1)"; math "1 2"; math "(1"; math "1)"; math "max()"; math "pow(1)"; math "1 +* 2"; math "2 ^ 0.5"; math "10 % 3"; math "7 // 2"; math "1e400"; math "ncr(5,2)" "fac(5)"; math "x = 1"; echo $status
+test; echo $status; test a b; echo $status; test 1 -eq a; echo $status; test -d; echo $status; test ! ; echo $status; test 1 = 1 -a; echo $status; test "(" 1 = 1 ")"; echo $status; [ 1 = 1; echo $status; test 1.5 -gt 1; echo $status; test -zz x; echo $status; test 1 -eq " 1"; echo $status
+source; echo $status; source nosuch; echo $status; source /; echo $status; echo "echo hi \$argv" | source - a b; echo "echo hi" | source; source --zz; echo $status; echo "return 3" | source; echo $status; echo "exit 4" | source; echo $status
+eval; echo $status; eval "echo a;" "echo b"; eval false; echo $status; eval "("; echo $status; eval --zz; echo $status; eval -- echo x; eval "return 5"; echo $status; eval ""; echo $status
+exit x; echo $status; exit 1 2; echo $status; exit --zz; echo $status; exit 300
+return x; echo $status; function f; return 1 2; end; f; echo $status; function f; return 300; end; f; echo $status; function f; return -1; end; f; echo $status; function f; return --zz; end; f; echo $status; return 7; echo no
+function f; break; end; f; echo $status; for i in 1 2 3; continue x; echo $i; end; echo $status; for i in 1 2; break 1; end; echo $status
+printf "%d %s\n" 1 a 2 b; printf "%d\n" x; echo $status; printf "%z\n" 1; echo $status; printf "%5.2f|%-5s|%05d\n" 3.14159 ab 42; printf "%b" "a\tb\n"; printf "%q\n" "a b"; printf "%x %o %e %c\n" 255 8 1.5 abc; printf "%s"; echo; printf "%*d\n" 5 42; printf "\q\n"; printf "%d\n" 0x1F 010 "'a"
+set_color; echo $status; set_color --zz; echo $status; set_color nosuch; echo $status; set_color red | od -c | head -2; set_color -b blue red --bold | od -c | head -2; set_color -c | count; set_color normal | od -c | head; set_color --reset | od -c | head -1; set_color f00 | od -c | head -2
+abbr; abbr --zz; echo $status; abbr -a; echo $status; abbr -a x; echo $status; abbr -a x echo hi; abbr; abbr -q x; echo $status; abbr -q nosuch; echo $status; abbr -e nosuch; echo $status; abbr --list; abbr -r x y; abbr --show; abbr --rename nosuch b; echo $status; abbr --rename y "a b"; echo $status
+abbr --add a --position anywhere --set-cursor "x%y"; abbr --add b --regex "^z" -f foo; abbr --add c --command git co; abbr --show; abbr --add d --position zz a; echo $status; abbr --add e --regex "(" x; echo $status; abbr --erase a b c; abbr --show; abbr -a "x y" z; echo $status
+trap; trap "echo x" EXIT; trap; trap -p; trap -l | head -2; trap "echo y" NOSUCH; echo $status; trap --zz; echo $status; trap - EXIT; trap
+math -s x 1; echo $status
+math -b 3 1; echo $status
+math -s 99 1/3; echo $status
+math -m zz 1; echo $status
+math -m; echo $status
+math -b; echo $status
+math -s -1 1; echo $status
+math -s max 1/3; math -s 20 1/3
+function f; eval "return 5"; echo no $status; end; f; echo $status
+function f; eval "return 5; echo no2"; echo no $status; end; f; echo $status
+eval "exit 3"; echo no
+eval "return 5"; echo no
+for i in 1 2 3; eval break; echo $i; end; echo $i
+for i in 1 2 3; eval continue; echo $i; end; echo $i
+function f; for i in 1 2; eval "return 4"; end; echo no; end; f; echo $status
+echo "return 5" | source; echo $status
+set x "return 6"; function f; eval $x; echo no; end; f; echo $status
+begin; eval "return 5"; echo no; end; echo $status
+if true; eval "return 5"; end; echo $status
+eval "false; return"; echo $status
+function f; false; eval return; echo no; end; f; echo $status
+eval "begin; return 5; end"; echo no
+echo (eval "return 5"; echo in) $status
+echo -e "\u0041 \U00000041 \x4 \0101 \1 \e[0m \y \\ \"" | od -c
+abbr -a a --command git x; abbr --show
+abbr -a a --command git --command hg x; abbr --show; abbr -a b --position command --command git x; echo $status; abbr --show
+abbr -a a --regex "(" x; echo $status; abbr -a a --regex "a.*" x; abbr --show; abbr -a "b c" --regex "a.*" x; echo $status
+abbr -a a --function f x; echo $status; abbr -a a --function; echo $status; abbr -a a --set-cursor=! "x!"; abbr --show; abbr -a a -f f; abbr --show; abbr -a a --set-cursor x; echo $status
+for i in 1 2; echo break | source; echo $i; end
+for i in 1 2; eval "echo a; break; echo b"; echo $i; end
+eval break; echo $status
+function f; break; echo a; end; f; echo $status
+for i in 1 2; for j in a b; eval "break"; end; echo $i$j; end
+for i in 1 2 3; if test $i = 2; eval "continue"; end; echo $i; end
+function f; eval "echo a; return 3" > /dev/null; echo no; end; f; echo $status
+function f; eval "set -l x 1; return 3"; echo no; end; f; echo $status
+function f; eval "function g; return 4; end; g"; echo yes $status; end; f; echo $status
+function f; eval "if true; return 3; end"; echo no; end; f; echo $status
+function f; eval "return" $argv; echo no; end; f 9; echo $status
+for i in 1 2; while true; eval "break"; end; echo $i; end
+while true; set -q done; and break; eval "set -g done 1; continue"; echo no; end; echo end
+function f; echo (return 3; echo in) $status; echo after; end; f; echo $status
+function f; set x (eval "return 3"; echo in); echo $x $status; end; f; echo $status
+abbr --zz; echo $status; abbr -r; echo $status; abbr -a a -r x -r y z; echo $status; abbr -p zz; echo $status; abbr -s -l; echo $status; abbr -l x; echo $status; abbr -r x; echo $status; abbr --set-cursor x; echo $status
+abbr e emacs -nw; abbr --show; abbr --add --position anywhere q -- -x --y; abbr; abbr -e e q; echo $status; abbr -U a b; echo $status; abbr; abbr --rename a c; abbr -l; abbr --rename a b c; echo $status; abbr --rename "" c; echo $status
+abbr -a a b; abbr -a a -c git c; abbr; abbr -e a; echo $status; abbr; abbr -q a; echo $status; abbr -e -c git a; echo $status; abbr -a z --description="hi there" x y; abbr; abbr -a w -c g h; abbr -a v -c g h; abbr --rename -c g w v; echo $status
+abbr -a a --function "x y"; echo $status; abbr -a "" b; echo $status; abbr -a a --set-cursor= b; echo $status; abbr -a a --color=zz; echo $status; abbr --regex "[" a b; echo $status; abbr -a a --function f; abbr --show; abbr -a ll "echo no"; ll; echo $status
+abbr -a a b; function f; echo $argv; end; f a; echo (a); echo $status
+echo -e "\u0041 \x41 \y \0101"; path nosuch; printf "%q\n" x; printf "%jd %zd\n" 1 2
+eval break; echo $status; eval continue; echo $status; for i in 1 2; eval 'for j in a b; break; end; echo $i$j'; end; for i in 1 2; eval "break 2"; echo $status; end
+for i in 1 2 3; eval "if test $i = 2; continue; end"; echo $i; end
+function f; eval 'function g; eval break; echo $status; end'; for i in 1 2; g; echo $i; end; end; f
+function f; for i in 1 2; begin; eval break; echo no; end; end; echo $i; end; f
+function f; eval 'eval "return 4"; echo no'; echo no; end; f; echo $status
+function f; switch a; case a; eval "return 4"; end; echo no; end; f; echo $status
+if eval "false"; echo no; else; echo yes; end; eval "true; or return 3"; echo go; eval "not true; and return 3"; echo go2
+set --path q a:b; echo a:b:c | read -d : x y; echo "[$x][$y]"; echo p:q | read -d : -a l; count $l
+/usr; pwd; ..; pwd; ./usr; pwd; /usr a; echo $status; ./nosuch; echo $status; usr; echo $status
+set d /usr; $d; echo $status; pwd; cd /; usr/; pwd; echo (/usr/bin; pwd); command /usr; echo $status

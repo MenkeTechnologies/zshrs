@@ -232,7 +232,7 @@ pub fn run(args: &[String]) -> i32 {
         }),
         "change-extension" | "extension" | "filter" | "is" | "mtime" | "resolve" | "sort" => None,
         _ => {
-            super::report::usage("path", &format!("{sub}: invalid subcommand"));
+            super::report::usage_of("path", &format!("path {sub}"), "invalid subcommand");
             return 2;
         }
     };

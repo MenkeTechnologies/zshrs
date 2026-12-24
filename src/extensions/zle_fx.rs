@@ -142,6 +142,8 @@ fn autopair_engine_active() -> bool {
     enabled()
         && engines_allowed()
         && crate::config::current().zle.autopair
+        // (fish inserts what is typed and nothing else)
+        && !crate::emulation_startup::fish_mode()
         && crate::ported::zle::zle_hist::ISEARCH_ACTIVE.load(SeqCst) == 0
         && !crate::ported::zle::zle_thingy::rthingy_nocreate("autopair-insert")
 }
