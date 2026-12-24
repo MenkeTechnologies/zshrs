@@ -336,3 +336,4 @@ set fish_trace 1; echo "a\\b" 'x\ny' \t ~ \e '' '$x'; echo *.nope; set q *.nope;
 set -l fish_trace 1; echo a; set fish_trace ""; echo b; function f; set -l fish_trace 1; echo in; end; f; echo out; fish_trace=1 echo c; fish_trace=1 f
 false; echo $status (echo x)$status; false; set z $status (echo x); echo $z; false; echo "s$status" (true) $status; false | true; echo $pipestatus $status (echo $pipestatus)
 printf '#!/no/such\\n' > a; chmod +x a; ./a; echo $status; printf '#!/no/such\\r\\n' > b; chmod +x b; ./b; echo $status; printf 'echo hi\\n' > c.fish; chmod +x c.fish; ./c.fish; echo $status; printf '\\1\\2\\0\\0j' > d; chmod +x d; ./d; echo $status
+echo a 11>f; echo $status; test -e f; echo $status; echo b 100>&1; echo after

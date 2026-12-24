@@ -2064,6 +2064,15 @@ impl Emitter {
                 checks.push(format!("__fish_error redir {} {} \"${{{v}[@]}}\"", squote(&r.op), Self::place(&r.loc, "")));
                 format!("\"${{{v}[1]}}\"")
             };
+            // (zsh's grammar has descriptors of one digit: of a higher one the file is opened,
+            // and what little reads it does without)
+            if r.fd.is_some_and(|fd| fd > 9) {
+                if !r.op.contains('&') {
+                    let op = r.op.trim_end_matches('?');
+                    self.hoists.push(format!(": {op} {target}"));
+                }
+                continue;
+            }
             out.push(' ');
             if let Some(fd) = r.fd {
                 out.push_str(&fd.to_string());
