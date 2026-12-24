@@ -63,6 +63,29 @@ where
 mod tests {
     use super::*;
 
+    /// The shell's own mask changes stay on the calling thread. `sigprocmask`
+    /// changes every thread's mask on macOS, which let helper threads run the
+    /// shell's handlers each time the shell unblocked a signal.
+    #[test]
+    fn shell_mask_changes_do_not_reach_other_threads() {
+        use crate::ported::signals::{signal_mask, signal_setmask, signal_unblock};
+        let _g = crate::test_util::global_state_lock();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let helper = spawn(move || {
+            wait.recv().unwrap();
+            unsafe {
+                let mut m: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut m);
+                libc::sigismember(&m, libc::SIGCHLD)
+            }
+        });
+        let old = signal_unblock(&signal_mask(libc::SIGCHLD));
+        go.send(()).unwrap();
+        let blocked = helper.join().unwrap();
+        signal_setmask(&old);
+        assert_eq!(blocked, 1, "SIGCHLD became deliverable to a helper thread");
+    }
+
     /// The spawned thread starts with every catchable signal blocked, and the
     /// caller's own mask is unchanged afterwards.
     #[test]

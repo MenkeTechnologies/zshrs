@@ -1041,7 +1041,7 @@ pub fn reset_dropin_fatal_signals() {
         for sig in crate::dash_mode::DROPIN_FATAL_SIGNALS {
             libc::sigaddset(&mut held, sig);
         }
-        libc::sigprocmask(libc::SIG_BLOCK, &held, &mut old);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut old);
     }
     let ignored: Vec<i32> = crate::ported::signals::sigtrapped
         .lock()
@@ -1059,7 +1059,7 @@ pub fn reset_dropin_fatal_signals() {
             crate::ported::signals_h::signal_default(sig);
         }
     }
-    unsafe { libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
 }
 
 /// The aliases this personality starts with, or `None` to leave zsh's own

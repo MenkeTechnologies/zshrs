@@ -227,7 +227,10 @@ pub fn signal_block(set: &libc::sigset_t) -> libc::sigset_t {
     // c:175
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
-        libc::sigprocmask(libc::SIG_BLOCK, set, &mut oset);
+        // !!! RUST-ONLY: C calls sigprocmask, but C zsh has one thread. On macOS
+        // sigprocmask changes the mask of EVERY thread, so unblocking a signal
+        // here made it deliverable to the helper threads too (signal_thread.rs).
+        libc::pthread_sigmask(libc::SIG_BLOCK, set, &mut oset);
     }
     oset
 }
@@ -240,7 +243,7 @@ pub fn signal_unblock(set: &libc::sigset_t) -> libc::sigset_t {
     // c:189
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
-        libc::sigprocmask(libc::SIG_UNBLOCK, set, &mut oset);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, set, &mut oset);
     }
     oset
 }
@@ -255,7 +258,7 @@ pub fn signal_unblock(set: &libc::sigset_t) -> libc::sigset_t {
 pub fn signal_setmask(set: &libc::sigset_t) -> libc::sigset_t {
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
-        libc::sigprocmask(libc::SIG_SETMASK, set, &mut oset);
+        libc::pthread_sigmask(libc::SIG_SETMASK, set, &mut oset);
     }
     oset
 }
@@ -3425,7 +3428,7 @@ mod tests {
         let _g = crate::test_util::global_state_lock();
         unsafe {
             let mut current: libc::sigset_t = std::mem::zeroed();
-            libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &mut current);
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut current);
             let new_mask = signal_mask(libc::SIGUSR2);
             let old = signal_setmask(&new_mask);
             let _ = signal_setmask(&old);
