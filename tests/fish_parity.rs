@@ -60,25 +60,38 @@ fn fish_scripts_match_fish() {
     scripts.sort();
     assert!(!scripts.is_empty(), "no fish scripts in {}", corpus.display());
 
-    let home = scratch("home");
-    let cwd = scratch("cwd");
-    let mut bad = Vec::new();
-    for script in &scripts {
-        let want = run(&reference, &["--no-config"], script, &home, &cwd);
-        let got = run(Path::new(env!("CARGO_BIN_EXE_zshrs")), &["--fish", "-f"], script, &home, &cwd);
-        if want.stdout != got.stdout || want.status != got.status {
-            bad.push(format!(
-                "{}\n  fish : {:?} {:?}\n  zshrs: {:?} {:?}",
-                script.file_name().unwrap().to_string_lossy(),
-                want.status,
-                want.stdout,
-                got.status,
-                got.stdout
-            ));
+    // Both shells run a script in the same, freshly made directories (scripts print
+    // $HOME and $PWD, and leave files behind); each script has its own, so they can
+    // run side by side.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bad = std::sync::Mutex::new(Vec::new());
+    let lanes = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        for _ in 0..lanes {
+            s.spawn(|| {
+                while let Some(script) = scripts.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let name = script.file_name().unwrap().to_string_lossy();
+                    let clean_run = |bin: &Path, args: &[&str]| {
+                        let home = scratch(&format!("{name}-home"));
+                        let cwd = scratch(&format!("{name}-cwd"));
+                        let r = run(bin, args, script, &home, &cwd);
+                        let _ = std::fs::remove_dir_all(&home);
+                        let _ = std::fs::remove_dir_all(&cwd);
+                        r
+                    };
+                    let want = clean_run(&reference, &["--no-config"]);
+                    let got = clean_run(Path::new(env!("CARGO_BIN_EXE_zshrs")), &["--fish", "-f"]);
+                    if want.stdout != got.stdout || want.status != got.status {
+                        bad.lock().unwrap().push(format!(
+                            "{name}\n  fish : {:?} {:?}\n  zshrs: {:?} {:?}",
+                            want.status, want.stdout, got.status, got.stdout
+                        ));
+                    }
+                }
+            });
         }
-    }
-    let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_dir_all(&cwd);
+    });
+    let bad = bad.into_inner().unwrap();
     assert!(bad.is_empty(), "fish divergences:\n{}", bad.join("\n"));
 }
 
