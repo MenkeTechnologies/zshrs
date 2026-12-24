@@ -547,9 +547,12 @@ fn osc_2_titles_follow_the_directory_and_the_command() {
     assert_eq!(run("true\r").len(), count, "a title with -integration-title set");
     drop(s);
 
-    // zsh and bash write no title of their own
-    for drop_in in ["--zsh", "--bash"] {
-        let mut s = Session::start_with(&h, false, &[drop_in]);
+    // zsh and bash write no title of their own. `-d`: no /etc/zsh/zshrc. Ubuntu's
+    // runs compinit, which on a host with a group-writable completion directory
+    // asks a y/n question, and that takes the first key typed here.
+    for args in [&["--zsh", "-d"][..], &["--bash"]] {
+        let drop_in = args[0];
+        let mut s = Session::start_with(&h, false, args);
         s.master.as_mut().unwrap().write_all(b"echo do''ne\r").unwrap();
         assert!(s.pump(Duration::from_secs(30), |b| has(b, b"done")), "{drop_in}: {:?}", s.tail());
         s.pump(Duration::from_millis(500), |_| false);
