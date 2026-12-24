@@ -26,6 +26,8 @@ pub mod pager;
 mod path;
 pub mod parse;
 mod random;
+pub mod jobs;
+mod function;
 pub mod report;
 pub mod highlight;
 mod history;
@@ -103,6 +105,7 @@ pub fn translate(src: &str) -> Result<String, String> {
     emitter.plain_top = emit::uses_dynamic_names(&script);
     emitter.watched_vars = watched_variables(src);
     emitter.pipes = src.contains("pipestatus");
+    emitter.events = emit::has_deferred_events(src);
     emitter.eval = EVAL.with(std::cell::Cell::take);
     emitter.plain_top |= emitter.eval.is_some();
     emit::note_path_flags(src);
@@ -132,7 +135,8 @@ fn watched_variables(src: &str) -> std::collections::HashSet<String> {
     // kept across translations, so a prompt line sees a handler defined on an earlier one
     WATCHED.with(|w| {
         let mut w = w.borrow_mut();
-        w.extend(names);
+        // (a name only known when it runs: any variable may be the one)
+        w.extend(names.into_iter().map(|n| if n.contains(['$', '(']) { emit::ANY_VARIABLE.to_string() } else { n }));
         w.clone()
     })
 }
@@ -220,6 +224,20 @@ thread_local! {
 pub fn register_all() {
     crate::native_cmds::register("__fish_translate", |argv| run_translate(argv));
     expand::register_all();
+    crate::native_cmds::register("__fish_free", |argv| free_params(&argv[1..]));
+}
+
+/// `__fish_free NAME…`: drop zsh's parameter of that name, read-only and tied ones
+/// included, so that the name is free for a variable of the user's. The shell's own state
+/// behind it stays. An ordinary variable is left alone.
+fn free_params(names: &[String]) -> i32 {
+    let mut tab = crate::ported::params::paramtab().write().unwrap();
+    for n in names {
+        if tab.get(n).is_some_and(|p| p.node.flags as u32 & crate::ported::zsh_h::PM_SPECIAL != 0) {
+            tab.remove(n);
+        }
+    }
+    0
 }
 
 /// The preamble with the path of this binary spliced into `source` and `eval`.
@@ -245,6 +263,15 @@ fn passwd_user() -> Option<String> {
         }
         Some(std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned())
     }
+}
+
+/// The system's name, which `$hostname` is whatever `HOST` the environment has.
+fn system_hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer outlives the call, which writes at most `len - 1` bytes here and
+    // leaves the last one zero.
+    unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
+    String::from_utf8_lossy(buf.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
 }
 
 /// fish's `__fish_*_dir` variables: the user's directories from the XDG settings, and the
@@ -326,6 +353,32 @@ fn env_fixups() -> String {
             }
         }
     }
+    // the same for a name that is a parameter of zsh's own; the others are hidden by
+    // `emit::zname`, which names only known at run time find in `__fish_zmap`
+    for k in emit::ZSH_SPECIAL_UPPER {
+        if let Some(v) = inherited_value(k) {
+            let (sep, value) = if emit::is_auto_pathvar(k) { (':', "(@s.:.)") } else { (' ', "") };
+            out.push_str(&format!(
+                "__fish_v='{}'; __fish_free {k}; typeset -gxT {k} __fx_{k} '{sep}'; __fx_{k}=(\"${{{value}__fish_v}}\"); unset __fish_v\n",
+                v.replace('\'', "'\\''")
+            ));
+        }
+    }
+    out.push_str("__fish_zmap+=(");
+    for k in emit::ZSH_SPECIAL_UPPER.iter().chain(emit::ZSH_SPECIAL_LOWER) {
+        let z = emit::zname(k);
+        if z.starts_with("_fish_v_") && *k != "status" {
+            out.push_str(&format!("{k} {z} "));
+        }
+    }
+    out.push_str(")\n");
+    // (zsh always has these two lists)
+    for (list, k) in [("cdpath", "CDPATH"), ("manpath", "MANPATH")] {
+        if inherited_value(k).is_none() {
+            out.push_str(&format!("unset {list}\n"));
+        }
+    }
+    out.push_str(&format!("__fish_virt_hostname=('{}')\n", system_hostname().replace('\'', "'\\''")));
     // fish sets USER from the passwd entry when the environment has none
     if let Some(user) = passwd_user() {
         out.push_str(&format!(
@@ -380,7 +433,7 @@ mod tests {
         // (a function's first lines open the block fish's error messages list and keep
         // the caller's `$status`; fish/report.rs)
         let entry = "__fish_frame function f \"${(j: :)pipestatus}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn=f __fish_xerr=0\n__fish_ret $__fish_fs\n";
-        assert_eq!(t("function f\nset -l z 1\nset -g w 2\nend"), format!("function f {{\n{entry}{{ __fish_ss=$?; local -a _fl1_z=(1) && __fish_ret $__fish_ss; }}\n{{ __fish_ss=$?; typeset -ga w=(2) && __fish_ret $__fish_ss; }}\n}}\n__fish_gset[f]=1\n__fish_fnsrc[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnlines[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnline[f]=1; __fish_fnfile[f]=\"${{__fish_srcfile:-$__fish_file}}\"\n__fish_fndesc[f]=''\n__fish_fnshadow[f]=''"));
+        assert_eq!(t("function f\nset -l z 1\nset -g w 2\nend"), format!("function f {{\n{entry}{{ __fish_ss=$?; local -a _fl1_z=(1) && __fish_ret $__fish_ss; }}\n{{ __fish_ss=$?; typeset -ga w=(2) && __fish_ret $__fish_ss; }}\n}}\n__fish_gset[f]=1\n__fish_fnsrc[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnlines[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnline[f]=1; __fish_fnfile[f]=\"${{__fish_srcfile:-$__fish_file}}\"\n__fish_fndesc[f]=''\n__fish_fnshadow[f]=''\n__fish_forget_events f"));
         // an exported list stays a list: the exported scalar is tied to the array __fx_NAME
         assert_eq!(t("set -gx E vim"), kept(&format!("{{ {}; }}", "{ _fish_x=(vim); if (( ! ${+__fx_E} )); then unset E 2>/dev/null; typeset -gxT E __fx_E ' '; fi; __fx_E=(\"${_fish_x[@]}\"); }")));
         assert_eq!(t("set -x GOPATH a b"), kept(&format!("{{ {}; }}", "{ _fish_x=(a b); if (( ! ${+__fx_GOPATH} )); then unset GOPATH 2>/dev/null; typeset -gxT GOPATH __fx_GOPATH ':'; fi; __fx_GOPATH=(\"${_fish_x[@]}\"); }")));

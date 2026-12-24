@@ -144,8 +144,8 @@ fn named_values(name: &str) -> Vec<String> {
     }
     let tied = format!("__fx_{name}");
     let z = element("__fish_lm", name)
-        .or_else(|| element("__fish_zmap", name))
         .or_else(|| getaparam(&tied).map(|_| tied))
+        .or_else(|| element("__fish_zmap", name))
         .unwrap_or_else(|| super::emit::zname(name));
     getaparam(&z).unwrap_or_else(|| getsparam(&z).into_iter().collect())
 }
@@ -168,6 +168,18 @@ fn case(argv: &[String]) -> i32 {
     i32::from(!hit)
 }
 
+/// The status `return N` or `exit N` leaves: above 255 it is 255, and a negative one
+/// counts down from 256, which `exit` does only down to -255.
+fn status_of(n: i32, exit: bool) -> u32 {
+    let rest = n.unsigned_abs() % 256;
+    match n {
+        0.. => n.min(255) as u32,
+        _ if rest == 0 => 255,
+        ..=-256 if exit => rest,
+        _ => 256 - rest,
+    }
+}
+
 /// `__fish_retarg return|exit ARG…`: the status the arguments ask for, in `__fish_rv`, or
 /// fish's usage error and 2 (`parse_return_value`, src/builtins/return.rs).
 fn return_argument(argv: &[String]) -> i32 {
@@ -185,10 +197,14 @@ fn return_argument(argv: &[String]) -> i32 {
         }
         [one] => match one.trim().parse::<i32>() {
             Ok(n) => {
-                setsparam("__fish_rv", &(n & 0xff).to_string());
+                if name == "exit" && n < 0 {
+                    eprintln!("warning: builtin exit returned invalid exit code {n}");
+                }
+                setsparam("__fish_rv", &status_of(n, name == "exit").to_string());
                 return 0;
             }
-            Err(_) => format!("{one}: invalid integer"),
+            // (fish names the first argument, a `--` included)
+            Err(_) => format!("{}: invalid integer", argv[2]),
         },
         _ => "too many arguments".to_string(),
     };
@@ -246,7 +262,14 @@ pub fn register_all() {
 
 #[cfg(test)]
 mod tests {
-    use super::{case_matches, parse_slice};
+    use super::{case_matches, parse_slice, status_of};
+
+    #[test]
+    fn statuses_outside_a_byte_become_what_fish_makes_of_them() {
+        for (n, ret, exit) in [(0, 0, 0), (255, 255, 255), (256, 255, 255), (300, 255, 255), (-1, 255, 255), (-255, 1, 1), (-256, 255, 255), (-257, 255, 1), (-300, 212, 44), (-1000, 24, 232), (i32::MIN, 255, 255)] {
+            assert_eq!((status_of(n, false), status_of(n, true)), (ret, exit), "{n}");
+        }
+    }
 
     #[test]
     fn ranges_clamp_and_reverse_as_fish_does() {

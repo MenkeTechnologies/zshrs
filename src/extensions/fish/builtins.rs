@@ -12,9 +12,13 @@ use std::io::{BufRead, Read, Write};
 
 /// Register every fish command in the native-command table.
 pub fn register_all() {
-    for name in ["string", "math", "count", "contains", "path", "random", "__fish_builtin_realpath", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize", "__fish_getopt", "__fish_history_search"] {
+    for name in ["string", "math", "count", "contains", "path", "random", "__fish_builtin_realpath", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize", "__fish_getopt", "__fish_history_search", "__fish_function_header"] {
         crate::native_cmds::register(name, move |argv| run(argv));
     }
+    for name in super::jobs::COMMANDS {
+        crate::native_cmds::register(name, move |argv| super::jobs::run(argv));
+    }
+    super::jobs::init();
 }
 
 /// Set when a command's output could not be written (its reader is gone).
@@ -70,6 +74,7 @@ fn run_command(argv: &[String]) -> i32 {
         "__fish_history_search" => super::history::run(args),
         "__fish_getopt" => super::getopt::for_function(args),
         "path" => super::path::run(args),
+        "__fish_function_header" => super::function::run(args),
         "__fish_builtin_realpath" => super::path::realpath_command(args),
         // the translation's way of setting `$?` (a function's `return`): native, as it runs
         // around nearly every command
@@ -2076,7 +2081,7 @@ fn uvar_load() -> i32 {
             let tied = format!("__fx_{name}");
             let sep = if name.ends_with("PATH") { ':' } else { ' ' };
             code.push_str(&format!(
-                "if (( ! ${{+{tied}}} )); then unset {name} 2>/dev/null; typeset -gxT {name} {tied} '{sep}'; fi; {tied}=({list})\n"
+                "if (( ! ${{+{tied}}} )); then __fish_free {name}; unset {name} 2>/dev/null; typeset -gxT {name} {tied} '{sep}'; fi; {tied}=({list})\n"
             ));
             super::emit::note_exported(name);
         } else {

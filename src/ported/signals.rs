@@ -530,6 +530,15 @@ pub extern "C" fn zhandler(sig: libc::c_int) {
         libc::SIGHUP => {
             // c:445
             if handletrap(libc::SIGHUP) == 0 {
+                // !!! RUST-ONLY: fish dies of an unhandled SIGHUP; no `fish_exit`
+                // handler runs and the status is 129.
+                if crate::extensions::emulation_startup::fish_mode() {
+                    crate::ported::signals_h::signal_default(libc::SIGHUP);
+                    unsafe {
+                        libc::raise(libc::SIGHUP);
+                        crate::ported::signals::signal_unblock(&signal_mask(libc::SIGHUP));
+                    }
+                }
                 // c:447 — `stopmsg = 1; zexit(SIGHUP, ZEXIT_SIGNAL);`
                 STOPMSG.store(1, Ordering::Relaxed);
                 // !!! DROP-IN GATE (no C counterpart) !!! bash, /bin/sh and ksh93

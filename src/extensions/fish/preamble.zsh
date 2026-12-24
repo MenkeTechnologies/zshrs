@@ -285,6 +285,7 @@ __fish_set_list() {
     __fish_uvar_list ${__nm:+-n} ${__ex:+-x} ${__lg:+-L}
     return 0
   fi
+  local __own="(${(j:|:)${(@k)__fish_zmap[(R)_fish_v_*]}})"
   __fish_cpsort "${(@k)parameters}"
   for __n in "${__srt[@]}"; do
     __k=$__n
@@ -293,22 +294,25 @@ __fish_set_list() {
       _fl<->_*) __k=${__n#_fl<->_}; [[ $__sc == g ]] && continue; [[ -n $__hasin && -z ${__in[(r)$__n]} ]] && continue ;;
       __fx_*) continue ;;
       # this function's own locals and the shell's scratch variables
-      __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__srt|__hasin|__virtual|__fn|__fv) continue ;;
+      __sc|__nm|__ex|__lg|__n|__k|__line|__v|__t|__vals|__out|__in|__srt|__hasin|__virtual|__own|__fn|__fv) continue ;;
       __fx_*|__fc<->|__fa<->|__fi<->_<->|__fish_(cs|ps|rc|nrc|nq|av|nav|srcfile|argv|argv_opts|argflags|ipf|ipf<->|ips|rrc|ipp|iph|hist_app|rz|rzn|rzw|rzs|io|iv|tw|en|erc|ix|w|qe|qc|csv|rv|lm|ss|bs|fs|fl|es|nr|incs|hs|rt|hps|ev|pss|pst|sws|swv)) continue ;;
       # every other `__` name is a user's (fish's own scripts set many), bar what this file made
       __fish_uvar_*|__fish_inh_*|__fish_(bin|cache|config|data|help|man|sysconf|user_data)_dir) continue ;;
       __*) (( ${+__fish_internal[$__n]} )) && continue; [[ $__sc == l ]] && continue ;;
-      _fish_x|_fl*|_fish_v_*|.*) continue ;;
+      _fish_v_*) __k=${__n#_fish_v_}; [[ $__sc == l ]] && continue ;;
+      _fish_x|_fl*|.*) continue ;;
+      # zsh's own parameters (their fish namesakes are `_fish_v_NAME`)
+      ${~__own}) [[ $__sc != l && ${+parameters[__fx_$__n]} == 1 ]] || continue ;;
       # zsh's own parameters, which fish does not have (unless they came from the
       # environment, as anything exported does)
-      CPUTYPE|HOST|INFOPATH|KEYTIMEOUT|LISTMAX|LOGNAME|MACHTYPE|MAILCHECK|OSTYPE|TIMEFMT|TMPPREFIX|TTY|VENDOR|ZSH_*|signals)
+      INFOPATH|ZSH_*|signals)
         [[ $__sc != l && ${parameters[$__n]} == *export* ]] || continue ;;
       chpwd_functions|precmd_functions|preexec_functions|zshexit_functions|periodic_functions|*_functions) continue ;;
       dirprev|dirnext) (( ${#${(P)__n}} )) || continue ;;
       PWD) [[ -n $__ex ]] || continue ;;
       # fish has these only when they came from the environment (zsh sets OLDPWD
       # itself, unexported)
-      SHLVL|OLDPWD) [[ $__sc != l && ${parameters[$__n]} == *export* ]] || continue ;;
+      SHLVL) [[ $__sc != l && ${parameters[$__n]} == *export* ]] || continue ;;
       path) __k=PATH; [[ $__sc == l ]] && continue ;;
       cdpath) __k=CDPATH; [[ $__sc == l ]] && continue ;;
       manpath) __k=MANPATH; [[ $__sc == l ]] && continue ;;
@@ -319,7 +323,7 @@ __fish_set_list() {
     [[ -n $__ex && $__t != *export* ]] && continue
     if [[ -n $__nm ]]; then __out+=($__k); continue; fi
     # the path variables are lists in fish: their elements, from the tied arrays
-    if [[ $__n == (PATH|CDPATH|MANPATH|FPATH) ]]; then __vals=("${(@P)${(L)__n}}")
+    if [[ $__n == (PATH|CDPATH|MANPATH) ]]; then __vals=("${(@P)${(L)__n}}")
     elif (( ${+parameters[__fx_$__n]} )); then __vals=("${(@P)${:-__fx_$__n}}")   # an exported list
     elif [[ $__t == array* ]]; then __vals=("${(@P)__n}")
     else __vals=("${(P)__n}"); fi
@@ -349,7 +353,7 @@ __fish_set_list() {
       __fish_help_dir ${__fish_help_dir[1]} __fish_man_dir ${__fish_man_dir[1]}
       __fish_sysconf_dir ${__fish_sysconf_dir[1]} __fish_user_data_dir ${__fish_user_data_dir[1]}
       argv '' fish_bind_mode default fish_killring ''
-      fish_terminal_color_theme '' history '' hostname ${HOST%%.*}
+      fish_terminal_color_theme '' history '' hostname $__fish_virt_hostname[1]
       pipestatus 0 status 0 status_generation 0 COLUMNS ${COLUMNS:-80} LINES ${LINES:-24}
       EUID $EUID IFS x
     )
@@ -424,13 +428,13 @@ __fish_set_show() {
 }
 typeset -gA __fish_abbrs __fish_fnsrc __fish_fnlines __fish_fnline __fish_fnfile __fish_aliases __fish_fndesc __fish_fnshadow
 # fish variable name -> zsh parameter, for names only known at run time (`$$name`)
-typeset -gA __fish_zmap=(PATH path CDPATH cdpath MANPATH manpath hostname HOST)
+typeset -gA __fish_zmap=(PATH path CDPATH cdpath MANPATH manpath hostname __fish_virt_hostname)
 for __n in path cdpath fpath manpath mailpath module_path signals options commands functions aliases parameters history widgets keymaps modules nameddirs userdirs galiases saliases funcstack jobtexts builtins reswords status prompt psvar watch; do
   [[ -n ${__fish_zmap[$__n]+x} ]] || __fish_zmap[$__n]=_fish_v_$__n
 done
 unset __n
 # variables fish always has that no zsh parameter stands for: readable through `$$name`
-typeset -ga __fish_virt_status_generation=(0) __fish_virt_fish_killring=() __fish_virt_history=() __fish_virt_fish_bind_mode=(default) __fish_virt_IFS=($'\n \t')
+typeset -ga __fish_virt_status_generation=(0) __fish_virt_fish_killring=() __fish_virt_history=() __fish_virt_fish_bind_mode=(default) __fish_virt_IFS=($'\n \t') __fish_virt_hostname=()
 # `--no-config` (`-f`) is also fish's private mode: fish_private_mode is 1 and
 # fish_history empty; otherwise neither is set
 [[ -o rcs ]] || typeset -ga __fish_virt_fish_private_mode=(1) __fish_virt_fish_history=('')
@@ -697,9 +701,9 @@ __fish_set_dynamic() {
     esac
   fi
   case $n in
-    PATH) n=path ;; CDPATH) n=cdpath ;; MANPATH) n=manpath ;; hostname) n=HOST ;;
+    PATH) n=path ;; CDPATH) n=cdpath ;; MANPATH) n=manpath ;; hostname) n=__fish_virt_hostname ;;
     fish_history|fish_private_mode) n=__fish_virt_$n ;;
-    path|cdpath|fpath|manpath|mailpath|module_path|signals|options|commands|functions|aliases|parameters|history|widgets|keymaps|modules|nameddirs|userdirs|galiases|saliases|funcstack|jobtexts|builtins|reswords|status|prompt|psvar|watch) n=_fish_v_$n ;;
+    *) n=${__fish_zmap[$n]-$n} ;;
   esac
   # a local in view (`__fish_lm`, emit.rs `dynamic_names`), unless the global is asked for;
   # erasing it leaves a reference to the global, which `$x` then reads
@@ -1050,7 +1054,7 @@ functions() {
     fi
     return 0
   fi
-  if [[ -n $e ]]; then for a in $n; do unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnlines[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
+  if [[ -n $e ]]; then for a in $n; do __fish_forget_events $a; unfunction -- $a 2>/dev/null; __fish_erased[$a]=1; unset "__fish_aliases[$a]" "__fish_fndesc[$a]" "__fish_fnshadow[$a]" "__fish_fnsrc[$a]" "__fish_fnlines[$a]" "__fish_fnline[$a]" "__fish_fnfile[$a]" 2>/dev/null; done; return 0; fi
   # no names lists them, as -n does
   if (( ! ${#n} )); then __fish_function_names ${alln:+-a}; return 0; fi
   if [[ -n $details ]]; then
@@ -1245,93 +1249,55 @@ __fish_time_end() {
   unfunction __fish_dur
   return $st
 }
-# background jobs by pid -> "number<TAB>command", recorded when the job starts
-typeset -gA __fish_jobtab
+# a job was started with `&`: $1 is its last process, $2 its source, the rest the names of its
+# commands (jobs.rs keeps it)
 __fish_jobreg() {
-  local n=1 p
-  for p in ${(k)__fish_jobtab}; do
-    kill -0 $p 2>/dev/null || { unset "__fish_jobtab[$p]"; continue }
-    (( ${__fish_jobtab[$p]%%$'\t'*} >= n )) && n=$(( ${__fish_jobtab[$p]%%$'\t'*} + 1 ))
-  done
-  __fish_jobtab[$1]=$n$'\t'$2
+  local ctl=0
+  [[ $__fish_job_control == full || ( $__fish_job_control == interactive && -o interactive ) ]] && ctl=1
+  __fish_job_add $1 $ctl "${@[2,-1]}"
 }
-# fish's `jobs`: newest first, `Job Group State Command` columns without a header,
-# and a status of 1 when nothing is listed
-# fish has no kill builtin: it runs the system's, after expanding `%N` to the process id of job N
-__fish_kill() {
-  local a p e
-  local -a out=()
-  for a in "$@"; do
+# `%N` among the arguments becomes the processes of job N (fish `__fish_expand_pid_args`)
+__fish_expand_pids() {
+  local a
+  __fish_ep=()
+  for a; do
     if [[ $a == %<-> ]]; then
-      p=
-      for p e in ${(kv)__fish_jobtab}; do
-        [[ ${e%%$'\t'*} == ${a#%} ]] && { out+=($p); continue 2 }
-      done
+      a=$(__fish_jobs -p $a) || return 1
+      __fish_ep+=(${(f)a})
+    else
+      __fish_ep+=("$a")
     fi
-    out+=("$a")
   done
-  command kill "${out[@]}"
 }
-# fish's disown takes process ids (the last job when none is given) and forgets the job
-disown() {
-  local p e a best= bid=-1 rc=0
-  if (( ! $# )); then
-    for p e in ${(kv)__fish_jobtab}; do
-      kill -0 $p 2>/dev/null && (( ${e%%$'\t'*} > bid )) && { bid=${e%%$'\t'*}; best=$p; }
-    done
-    [[ -n $best ]] || { print -u2 -r -- "disown: There are no suitable jobs"; return 1 }
-    unset "__fish_jobtab[$best]"
-    return 0
-  fi
-  for a in "$@"; do
-    [[ $a == <-> ]] || { print -u2 -r -- "disown: '$a' is not a valid process ID"; return 2 }
-  done
-  for a in "$@"; do
-    if (( ${+__fish_jobtab[$a]} )) && kill -0 $a 2>/dev/null; then unset "__fish_jobtab[$a]"
-    else print -u2 -r -- "disown: Could not find job '$a'"; fi
-  done
-  return 0
-}
+# fish has no kill builtin: it runs the system's
+__fish_kill() { __fish_expand_pids "$@" && command kill "${__fish_ep[@]}" }
 jobs() {
-  local mode= q= p e last= a f
-  local -a rows=() want=() c
-  while [[ ${1-} == -* ]]; do
-    case $1 in
-      --) shift; break ;;
-      -p|--pid) mode=p ;;
-      -g|--group) mode=g ;;
-      -c|--command) mode=c ;;
-      -l|--last) last=1 ;;
-      -q|--query) q=1 ;;
-      -h|--help) return 0 ;;
-    esac
-    shift
-  done
-  for p e in ${(kv)__fish_jobtab}; do
-    kill -0 $p 2>/dev/null && rows+=("${e%%$'\t'*}"$'\t'$p$'\t'"${e#*$'\t'}")
-  done
-  rows=(${(On)rows})
-  for a in "$@"; do
-    f=(${(M)rows:#*$'\t'$a$'\t'*})
-    (( ${#f} )) || { [[ -n $q ]] || print -u2 -r -- "jobs: No suitable job: $a"; return 1 }
-    want+=($f)
-  done
-  (( $# )) && rows=($want)
-  (( ${#rows} )) || { [[ -n $q || $# -gt 0 ]] || (( ZSH_SUBSHELL )) || print -r -- "jobs: There are no jobs"; return 1 }
-  [[ -n $q ]] && return 0
-  [[ -n $last ]] && rows=($rows[1])
-  [[ $mode == c ]] && ! (( ZSH_SUBSHELL )) && print -r -- Command
-  [[ -z $mode ]] && ! (( ZSH_SUBSHELL )) && print -r -- $'Job\tGroup\tState\tCommand'
-  for e in $rows; do
-    c=("${(@ps:\t:)e}")
-    case $mode in
-      p) print -r -- $c[2] ;;
-      g) print -r -- - ;;
-      c) print -r -- ${c[3]%% *} ;;
-      *) print -r -- "$c[1]"$'\t'"-"$'\t'"running"$'\t'"$c[3] &" ;;
-    esac
-  done
-  return 0
+  [[ $# == 1 && $1 == (-h|--help) ]] && { __fish_print_help jobs; return 0 }
+  __fish_jobs "$@"
+}
+__fish_builtin_bg() { __fish_job_help bg "$@" || __fish_job_bg "$@" }
+__fish_builtin_disown() { __fish_job_help disown "$@" || __fish_job_disown "$@" }
+__fish_builtin_wait() { __fish_job_help wait "$@" || __fish_job_wait "$@" }
+__fish_builtin_fg() {
+  __fish_job_help fg "$@" && return
+  __fish_job_fg "$@" || return
+  # (the engine hands over the terminal; it names the job on stdout, fish on stderr)
+  [[ -z $__fish_fg_job ]] || builtin fg %$__fish_fg_job >/dev/null
+}
+__fish_job_help() {
+  [[ $2 == (-h|--help) ]] && __fish_print_help $1
+}
+bg() { __fish_expand_pids "$@" && __fish_builtin_bg "${__fish_ep[@]}" }
+fg() { __fish_expand_pids "$@" && __fish_builtin_fg ${__fish_ep[-1]} }
+disown() { __fish_expand_pids "$@" && __fish_builtin_disown "${__fish_ep[@]}" }
+wait() { __fish_expand_pids "$@" && __fish_builtin_wait "${__fish_ep[@]}" }
+# `trap` is fish's own function, loaded on its first call
+trap() {
+  local st=$?
+  unfunction trap
+  __fish_autoload_ok trap
+  __fish_ret $st
+  trap "$@"
 }
 fish_add_path() {
   local d new=() p=
@@ -1868,9 +1834,15 @@ __fish_commandline() {
   done
   __fish_cmdline_read "${BUFFER-}" "${CURSOR--1}" "${(@)reads}"
 }
-typeset -gA __fish_events __fish_pathvars __fish_gset
+typeset -gA __fish_events __fish_evfn __fish_pathvars __fish_gset
+typeset -ga __fish_evq __fish_lblock __fish_sigq __fish_ended __fish_ep
+typeset -gi __fish_gblock=0 __fish_bd=0 __fish_sigbusy=0 __fish_exit_handlers=0
+typeset -g __fish_uf= __fish_fg_job= __fish_dn= __fish_dh= __fish_dd= __fish_ik=
+typeset -ga __fish_de __fish_dw
 # fish local name -> zsh parameter, for code that names variables at run time (emit.rs `dynamic_names`)
 typeset -gA __fish_lm
+# __fish_events: the functions of each event, by `NAME`, `var:NAME`, `sig:NAME`, `process:PID`
+# or `job:PID`; __fish_evfn: the events of each function
 __fish_on_event() {
   case $1 in
     fish_preexec) preexec_functions+=($2) ;;
@@ -1878,27 +1850,197 @@ __fish_on_event() {
     fish_exit) zshexit_functions+=($2) ;;
     *) __fish_events[$1]+="${__fish_events[$1]:+ }$2" ;;
   esac
+  __fish_evfn[$2]+=" $1"
+}
+# function $1 is erased or defined anew
+__fish_forget_events() {
+  [[ -n ${__fish_evfn[$1]+x} ]] || return 0
+  local e
+  local -a left
+  for e in ${=__fish_evfn[$1]}; do
+    case $e in
+      fish_preexec) preexec_functions=(${preexec_functions:#$1}); continue ;;
+      fish_postexec|fish_prompt) precmd_functions=(${precmd_functions:#$1}); continue ;;
+      fish_exit) zshexit_functions=(${zshexit_functions:#$1}); continue ;;
+    esac
+    left=(${=__fish_events[$e]})
+    left=(${left:#$1})
+    if (( $#left )); then
+      __fish_events[$e]="$left"
+    else
+      unset "__fish_events[$e]"
+      # (fish keeps catching a signal it had a handler for, but for those that end it)
+      [[ $e == sig:(INT|HUP|TERM) ]] && builtin trap - ${e#sig:}
+    fi
+  done
+  unset "__fish_evfn[$1]"
+}
+# run the handlers of event $1 with the other arguments, or keep it while events are blocked
+__fish_fire() {
+  local __fish_ek=$1 __fish_ef
+  shift
+  # (those held back come first)
+  (( $#__fish_evq )) && ! __fish_blocked && __fish_drain
+  if __fish_blocked; then __fish_evq+=("${(j: :)${(@q)__fish_ek}} ${(j: :)${(@q)@}}"); return 0; fi
+  for __fish_ef in ${=__fish_events[$__fish_ek]}; do "$__fish_ef" "$@"; done
+  return 0
+}
+# the user function that is running, with its depth
+__fish_user_frame() {
+  local -a f=(${funcstack:#(__fish_*|block|emit)})
+  __fish_uf=$#f:${f[1]-}
+}
+# run the events that were held back
+__fish_drain() {
+  local __fish_re
+  local -a __fish_rq=("${__fish_evq[@]}")
+  __fish_evq=()
+  for __fish_re in "${__fish_rq[@]}"; do builtin eval "__fish_fire $__fish_re"; done
+}
+# are events held back? A `block` ends with the function it was called in; __fish_lblock has
+# the frame of each and how many compound commands it is in there
+__fish_blocked() {
+  (( __fish_gblock )) && return 0
+  (( $#__fish_lblock )) || return 1
+  __fish_user_frame
+  while (( $#__fish_lblock )); do
+    [[ $__fish_uf == ${__fish_lblock[-1]% *} || ${__fish_uf%%:*} -gt ${__fish_lblock[-1]%%:*} ]] && return 0
+    shift -p __fish_lblock
+  done
+  return 1
+}
+block() {
+  local o erase= scope=
+  local -a __fish_go __fish_ga
+  __fish_getopt block eghl erase=e local=l global=g help=h -- "$@" || return
+  for o in $__fish_go; do
+    case $o in
+      h) __fish_print_help block; return 0 ;;
+      e) erase=1 ;;
+      *) scope=$o ;;
+    esac
+  done
+  if [[ -n $erase ]]; then
+    [[ -z $scope ]] || { print -u2 -r -- 'block: Can not specify scope when removing block'; return 2 }
+    (( __fish_gblock )) || { print -u2 -r -- 'block: No blocks defined'; return 1 }
+    (( --__fish_gblock ))
+    return 0
+  fi
+  __fish_user_frame
+  # (outside of everything, `--local` is global, and no option lasts until the end)
+  if [[ $scope == g ]] || [[ $scope == l && $__fish_uf == 0:* && $__fish_bd == 0 ]]; then
+    (( ++__fish_gblock ))
+  else
+    __fish_lblock+=("$__fish_uf $__fish_bd")
+    [[ $__fish_uf == 0:* ]] && zshexit_functions=(__fish_exit_unblock ${zshexit_functions:#__fish_exit_unblock})
+  fi
+  return 0
+}
+# the end of compound command number $1 of this function; with $2, events come now
+__fish_unblock() {
+  local s=$?
+  __fish_user_frame
+  while [[ -n ${__fish_lblock[-1]-} && ${__fish_lblock[-1]% *} == $__fish_uf ]] && (( ${__fish_lblock[-1]##* } >= $1 )); do
+    shift -p __fish_lblock
+  done
+  [[ -n ${2-} ]] && (( $#__fish_evq )) && ! __fish_blocked && __fish_drain
+  return $s
+}
+__fish_exit_unblock() {
+  __fish_lblock=()
+  (( $#__fish_evq )) && __fish_drain
+}
+# between statements: events that were held back, then what ended
+__fish_reap() {
+  local __fish_rs=$? __fish_re
+  local -a __fish_rps=("${pipestatus[@]}")
+  if (( ! ZSH_SUBSHELL )); then
+    (( $#__fish_evq )) && ! __fish_blocked && __fish_drain
+    if (( __fish_exit_handlers )) && __fish_exits; then
+      for __fish_re in "${__fish_ended[@]}"; do __fish_exit_event ${=__fish_re}; done
+    fi
+  fi
+  __fish_ret_pipeline -s $__fish_rs "${__fish_rps[@]}"
+}
+# `process PID STATUS`, or `job PID…` with every process of the job
+__fish_exit_event() {
+  local kind=$1 p k
+  local -a done=()
+  shift
+  if [[ $kind == process ]]; then
+    for k in $1 0; do [[ -n ${__fish_events[process:$k]+x} ]] && __fish_fire process:$k PROCESS_EXIT $1 $2; done
+  else
+    for p in "$@" 0; do [[ -n ${__fish_events[job:$p]+x} ]] && __fish_fire job:$p JOB_EXIT $p 0; done
+  fi
+  return 0
+}
+# function $1, defined at $2-$5, has an option that $6 says is wrong: it is not defined
+__fish_bad_handler() {
+  __fish_error at "${(@)@[2,5]}" "function: $6"$'\n'
+  unfunction -- $1; unset "__fish_fnsrc[$1]"
+  return 2
+}
+# `function $2 --on-job-exit $1` and `--on-process-exit`; for `caller`, the place of the
+# definition follows
+__fish_on_job() {
+  if [[ $1 == caller ]]; then
+    (( ${+__fish_incs} )) && return 0
+    __fish_bad_handler $2 "${(@)@[3,6]}" 'calling job for event handler not found'; return
+  fi
+  __fish_on_exit job $1 $2
+}
+__fish_on_process() {
+  if [[ $1 == $$ ]]; then
+    # the shell's own exit
+    zshexit_functions+=($2) __fish_evfn[$2]+=' fish_exit'
+    return 0
+  fi
+  __fish_on_exit process $1 $2
+}
+__fish_on_exit() {
+  __fish_watch_exit $2
+  __fish_exit_handlers=1
+  [[ -o interactive ]] && (( ! ${precmd_functions[(I)__fish_reap]} )) && precmd_functions+=(__fish_reap)
+  __fish_on_event $1:$2 $3
+}
+# `function $2 --on-signal $1`
+__fish_on_signal() {
+  local sig=${1#SIG}
+  __fish_on_event sig:$sig $2
+  builtin trap "__fish_signal_event $sig" $sig 2>/dev/null
+  return 0
+}
+# the handlers and wrapped commands of the function `__fish_function_header` just read the
+# header of; the place of the definition follows
+__fish_function_handlers() {
+  local k v
+  for k v in "${__fish_de[@]}"; do __fish_on_$k "$v" $__fish_dn "$@" || return; done
+  for v in "${__fish_dw[@]}"; do __fish_complete_wrap $__fish_dn "$v"; done
+  return 0
+}
+# a signal that comes while a handler runs waits for it
+__fish_signal_event() {
+  __fish_sigq+=($1)
+  (( __fish_sigbusy )) && return
+  __fish_sigbusy=1
+  while (( $#__fish_sigq )); do
+    set -- $__fish_sigq[1]
+    shift __fish_sigq
+    __fish_fire sig:$1 SIG$1
+  done
+  __fish_sigbusy=0
 }
 emit() {
   (( $# )) || { print -u2 -r -- 'emit: expected event name'; return 2; }
-  local ev=$1 f
-  shift
-  for f in ${=__fish_events[$ev]}; do $f "$@"; done
-  return 0
+  __fish_fire "$@"
 }
 # `--on-variable NAME`: only PWD can be watched (it changes through chpwd)
 __fish_on_variable() {
-  __fish_events[var:$1]+="${__fish_events[var:$1]:+ }$2"
+  __fish_on_event var:$1 $2
   [[ $1 == PWD ]] && (( ${chpwd_functions[(I)__fish_pwd_event]} )) || [[ $1 != PWD ]] || chpwd_functions+=(__fish_pwd_event)
 }
-__fish_var_event() {
-  local f
-  for f in ${=__fish_events[var:$1]}; do $f VARIABLE $2 $1; done
-}
-__fish_pwd_event() {
-  local f
-  for f in ${=__fish_events[var:PWD]}; do $f VARIABLE SET PWD; done
-}
+__fish_var_event() { __fish_fire var:$1 VARIABLE $2 $1 }
+__fish_pwd_event() { __fish_fire var:PWD VARIABLE SET PWD }
 __fish_argparse() {
   local name=${${funcstack[2,-1]:#(argparse|__fish_argparse)}[1]:-argparse} ign= stop= mu= amp= consumed= skipshort= spec s sfx short long id a o val k i c us=$'\x1f'
   local -a vals opts=() excl=()
@@ -2060,11 +2202,6 @@ __fish_argparse() {
   __fish_argv=("${(@)rest}")
   __fish_argv_opts=("${(@)opts}")
   return 0
-}
-# fish's own answers when there is nothing to act on
-fg() {
-  [[ -o interactive ]] && (( $# || ${#jobstates} )) || { print -u2 -r -- 'fg: There are no suitable jobs'; return 2; }
-  builtin fg "$@"
 }
 vared() {
   (( $# == 1 )) || { print -u2 -r -- "vared: Expected exactly one argument, got $#."; return 0; }
@@ -2441,5 +2578,5 @@ if [[ -o rcs ]]; then
   __fish_fnfile[fish_sigtrap_handler]=embedded:config.fish
   __fish_fndesc[fish_sigtrap_handler]='TRAP handler: debug prompt'
   __fish_fnshadow[fish_sigtrap_handler]=1
-  trap fish_sigtrap_handler TRAP
+  __fish_on_signal TRAP fish_sigtrap_handler
 fi

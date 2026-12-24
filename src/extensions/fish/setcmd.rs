@@ -234,7 +234,7 @@ impl Emitter {
             let z = self.zn(&name);
             text = format!("{{ {text}; __fish_st __fish_rc; (( ${{+{z}}} )) || unset '__fish_pathvars[{name}]'; __fish_ret $__fish_rc; }}");
         }
-        if !self.watched_vars.contains(&name) {
+        if !self.watched_vars.contains(&name) && !self.watched_vars.contains(super::emit::ANY_VARIABLE) {
             return text;
         }
         let what = if f.erase { "ERASE" } else { "SET" };
@@ -422,6 +422,9 @@ impl Emitter {
             (_, true) => format!("{list} {old}"),
             _ => list.clone(),
         };
+        if global_only && super::emit::ENGINE_SCALARS.contains(&name.as_str()) && z == name {
+            return Self::engine_scalar(&name, &items);
+        }
         if global_only {
             let decl = if self.fn_depth > 0 { "typeset -ga " } else { "" };
             // (a function's unsettled name for `x` refers to the global from here on)
@@ -459,6 +462,11 @@ impl Emitter {
                 return format!("{{ {settle}; {m}=({items}); }}");
             }
         }
+        if super::emit::ENGINE_SCALARS.contains(&name.as_str()) && z == name {
+            let set = Self::engine_scalar(&name, &items);
+            // (unset everywhere, it becomes a local of the function as any variable does)
+            return if self.fn_depth > 0 { format!("{{ (( ${{+{name}}} )) || local {name}; {set}; }}") } else { set };
+        }
         let assign = if f.append {
             format!("{z}+=({list})")
         } else if f.prepend {
@@ -470,6 +478,14 @@ impl Emitter {
             return format!("{{ {}; {assign}; }}", Self::auto_settle(&z, &name));
         }
         assign
+    }
+
+    /// Assign a parameter of the engine's own: one text, and a size only when it is one.
+    fn engine_scalar(name: &str, items: &str) -> String {
+        if matches!(name, "COLUMNS" | "LINES") {
+            return format!("{{ __fish_rv=({items}); [[ $#__fish_rv == 1 && $__fish_rv[1] != <1-> ]] || {name}=$__fish_rv[1]; }}");
+        }
+        format!("{{ __fish_rv=({items}); {name}=\"${{(j: :)__fish_rv}}\"; }}")
     }
 
     /// `--path` / `--unpath`, when given.
@@ -728,14 +744,19 @@ impl Emitter {
             let decl = if already {
                 String::new()
             } else {
-                format!("local -xT {name} {tied} {sep}; ")
+                format!("{}local -xT {name} {tied} {sep}; ", free_special(name).unwrap_or_default())
             };
             self.map_local(name, &tied);
             return format!("{{ _fish_x=({items}); {decl}{tied}=(\"${{_fish_x[@]}}\"); }}");
         }
+        // (the engine follows an assignment to its own parameter: `~`, the locale)
+        if super::emit::ENGINE_SCALARS.contains(&name) && z == name {
+            return format!("{{ {}; typeset -gx {name}; }}", Self::engine_scalar(name, &items));
+        }
         super::emit::note_exported(name);
+        let free = free_special(name).unwrap_or_else(|| format!("unset {name} 2>/dev/null; "));
         format!(
-            "{{ _fish_x=({items}); if {tie_when}; then unset {name} 2>/dev/null; typeset -gxT {name} {tied} {sep}; fi; {tied}=(\"${{_fish_x[@]}}\"); }}"
+            "{{ _fish_x=({items}); if {tie_when}; then {free}typeset -gxT {name} {tied} {sep}; fi; {tied}=(\"${{_fish_x[@]}}\"); }}"
         )
     }
 
@@ -942,6 +963,12 @@ impl Emitter {
         let mine = self.scope_locals().join(" ");
         format!("{{ __fish_av=(\"${{argv[@]}}\"); __fish_set_list --in='{mine}' {}; }}", flags.join(" "))
     }
+}
+
+/// What must run before `name` can be tied to an exported list: zsh keeps some of its own
+/// parameters read-only or tied to a list of theirs.
+fn free_special(name: &str) -> Option<String> {
+    super::emit::ZSH_SPECIAL_UPPER.contains(&name).then(|| format!("__fish_free {name}; "))
 }
 
 /// fish's refusal of option combinations that contradict each other (`builtins/set.rs`

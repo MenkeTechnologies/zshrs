@@ -193,6 +193,8 @@ pub enum Cmd {
         lines: String,
         /// Line the definition starts on.
         line: usize,
+        /// The header, for an error about its options.
+        loc: Loc,
     },
     Begin {
         body: Script,
@@ -236,6 +238,8 @@ pub struct Job {
     /// Each command and the pipe that follows it (the last one's is unused).
     pub cmds: Vec<(Cmd, Pipe)>,
     pub bg: bool,
+    /// The source of a background job, which `jobs` shows.
+    pub src: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -348,11 +352,11 @@ impl Parser {
         }
         let line = self.line_at(c.job.span.start);
         let group = Cmd::Begin { body: out, redirs: Vec::new() };
-        Ok(vec![Stmt { conn, job: Job { line, negate: false, timed: false, cmds: vec![(group, Pipe::Out)], bg: false } }])
+        Ok(vec![Stmt { conn, job: Job { line, negate: false, timed: false, cmds: vec![(group, Pipe::Out)], bg: false, src: String::new() } }])
     }
 
     fn job(&mut self, j: &syntax::Job) -> PResult<Job> {
-        let mut job = Job { line: self.line_at(j.span.start), negate: false, timed: j.timed, cmds: Vec::new(), bg: j.background };
+        let mut job = Job { line: self.line_at(j.span.start), negate: false, timed: j.timed, cmds: Vec::new(), bg: j.background, src: if j.background { self.text(j.span) } else { String::new() } };
         for stage in &j.stages {
             // `not` in front of any statement of a pipeline turns the status of the job
             // around, a second one turns it back (`populate_not_process`)
@@ -457,6 +461,7 @@ impl Parser {
                     body_src: self.function_body(header, *span),
                     lines: self.text(Span { start: first, end: last }),
                     line: self.line_at(span.start),
+                    loc: self.loc(span.start, header.last().map_or(span.end, |h| h.end + 1)),
                 }
             }
         })

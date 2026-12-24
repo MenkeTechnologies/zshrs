@@ -7084,6 +7084,8 @@ impl ShellExecutor {
                     Ok(status) => {
                         use std::os::unix::process::ExitStatusExt as _;
                         drop(_wait_guard);
+                        // (for fish's exit handlers; a no-op until one exists)
+                        crate::fish::jobs::foreground_exit(pid as i32, status.into_raw());
                         // c:Src/jobs.c:645-650 — update_job reports the finished job.
                         crate::exec_jobs::foreground_job_report(
                             status.into_raw(),

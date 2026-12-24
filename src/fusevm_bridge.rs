@@ -18682,13 +18682,14 @@ fn waitpid_eintr(pid: libc::pid_t) -> Option<i32> {
         let mut status: i32 = 0;
         let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
         if rc >= 0 {
+            crate::fish::jobs::foreground_exit(pid, status);
             return Some(status);
         }
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         if err != libc::EINTR {
             // The SIGCHLD reaper collected this child first; take the
             // status it recorded instead of reporting a clean exit.
-            return crate::reaped_status::take(pid);
+            return crate::reaped_status::take(pid).inspect(|st| crate::fish::jobs::foreground_exit(pid, *st));
         }
     }
 }
