@@ -800,9 +800,9 @@ impl Parser {
             'u' => Ok(Some(self.hex_escape(4, c))),
             'U' => Ok(Some(self.hex_escape(8, c))),
             'c' => match self.peek() {
-                Some(l) if l.is_ascii_alphabetic() => {
+                Some(l @ '@'..='~') => {
                     self.i += 1;
-                    simple(char::from((l.to_ascii_lowercase() as u8) - b'a' + 1))
+                    simple(char::from(l as u8 & 0x1f))
                 }
                 _ => simple('c'),
             },

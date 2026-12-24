@@ -3207,10 +3207,13 @@ fn source_emulation_startup_files(
     source_emulation_files(executor, is_login, is_interactive, no_rcs);
     // fish's `-C`, and every `-c` but the last (fish/cli.rs)
     for command in zsh::fish::cli::take_commands() {
+        // (an error in it is shown in its own text)
+        zsh::ported::params::setsparam("__fish_src", &command);
         match csh_input(&command) {
             Ok(text) => drop(executor.execute_script(&text)),
             Err(msg) => eprintln!("{msg}"),
         }
+        zsh::ported::params::setsparam("__fish_src", "");
     }
 }
 
@@ -3228,7 +3231,12 @@ fn source_emulation_files(
         return;
     }
     let privileged = zsh::ported::options::opt_state_get("privileged").unwrap_or(false);
-    for path in zsh::emulation_startup::startup_files(is_login, is_interactive, privileged) {
+    let files = zsh::emulation_startup::startup_files(is_login, is_interactive, privileged);
+    if let Some(text) = zsh::emulation_startup::fish_startup(&files) {
+        let _ = executor.execute_script(&text);
+        return;
+    }
+    for path in files {
         // `source_from_memory`, NOT `source_file_with_zwc`: the latter
         // walks the file line by line with a brace/paren balance
         // heuristic, which cannot parse a multi-line `if … fi`. macOS's

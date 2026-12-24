@@ -326,3 +326,13 @@ if eval "false"; echo no; else; echo yes; end; eval "true; or return 3"; echo go
 set --path q a:b; echo a:b:c | read -d : x y; echo "[$x][$y]"; echo p:q | read -d : -a l; count $l
 /usr; pwd; ..; pwd; ./usr; pwd; /usr a; echo $status; ./nosuch; echo $status; usr; echo $status
 set d /usr; $d; echo $status; pwd; cd /; usr/; pwd; echo (/usr/bin; pwd); command /usr; echo $status
+set fish_trace 1; if true; echo y; else; echo n; end; if false; else if true; echo z; else; echo q; end; if false; else; echo e; end; if not true; end
+set fish_trace 1; for i in 1 2; if true; break; end; end; for i in; end; for i in (echo q); echo (echo $i) >/dev/null; end; while true; begin; break; end; end
+set fish_trace 1; switch b; case a; echo a; case b; echo b; end; switch (echo h); case x; case '*'; end; begin; echo p; end | cat; begin; echo a; end 2>/dev/null
+function f; if test $argv[1] = 1; return 3; end; eval "echo b"; end; set fish_trace 1; f 1; echo $status; f 2; f 2 | cat; begin; f 1; end; A=1 f 1; A=(f 1) f 2; set -e fish_trace; f 1
+set fish_trace 1; echo a | cat | cat; echo (echo a; echo b) | cat | string upper; true && echo t; false; or echo o; not true; command true; builtin true; echo a >/dev/null 2>&1
+function g --on-event e; echo g; end; set fish_trace 1; emit e; function 'a b' --description 'x y' -a q; end; echo 'echo c "$argv"' | source - d; eval "echo e; echo f"
+set fish_trace 1; echo "a\\b" 'x\ny' \t ~ \e '' '$x'; echo *.nope; set q *.nope; count $q; $nope a; set c echo x; $c y; (echo echo) z; false | true; echo $pipestatus $status
+set -l fish_trace 1; echo a; set fish_trace ""; echo b; function f; set -l fish_trace 1; echo in; end; f; echo out; fish_trace=1 echo c; fish_trace=1 f
+false; echo $status (echo x)$status; false; set z $status (echo x); echo $z; false; echo "s$status" (true) $status; false | true; echo $pipestatus $status (echo $pipestatus)
+printf '#!/no/such\\n' > a; chmod +x a; ./a; echo $status; printf '#!/no/such\\r\\n' > b; chmod +x b; ./b; echo $status; printf 'echo hi\\n' > c.fish; chmod +x c.fish; ./c.fish; echo $status; printf '\\1\\2\\0\\0j' > d; chmod +x d; ./d; echo $status

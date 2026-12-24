@@ -12,7 +12,7 @@ use std::io::{BufRead, Read, Write};
 
 /// Register every fish command in the native-command table.
 pub fn register_all() {
-    for name in ["string", "math", "count", "contains", "path", "random", "__fish_builtin_realpath", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize", "__fish_indent", "__fish_getopt", "__fish_history_search", "__fish_function_header"] {
+    for name in ["string", "math", "count", "contains", "path", "random", "__fish_builtin_realpath", "__fish_printf", "__fish_uvar_load", "__fish_uvar_write", "__fish_history_delete", "__fish_inherited", "__fish_rusage", "__fish_test", "__fish_ret", "__fish_ret_pipeline", "set_color", "__fish_escape_var", "__fish_uvar_list", "__fish_colorize", "__fish_indent", "__fish_key", "__fish_path_changed", "__fish_getopt", "__fish_history_search", "__fish_function_header"] {
         crate::native_cmds::register(name, move |argv| run(argv));
     }
     for name in super::jobs::COMMANDS {
@@ -63,6 +63,16 @@ pub fn take_pipestatus_replay() -> Option<Vec<i32>> {
     PIPESTATUS_REPLAY.with(|r| r.borrow_mut().take())
 }
 
+/// The status to return for a command that leaves `$?` and `$pipestatus` as they are.
+pub(super) fn keep_statuses() -> i32 {
+    let status = crate::ported::builtin::LASTVAL.load(std::sync::atomic::Ordering::Relaxed);
+    let all: Vec<i32> = crate::ported::params::getaparam("pipestatus").unwrap_or_default().iter().filter_map(|s| s.parse().ok()).collect();
+    if !all.is_empty() {
+        PIPESTATUS_REPLAY.with(|r| *r.borrow_mut() = Some(all));
+    }
+    status
+}
+
 fn run_command(argv: &[String]) -> i32 {
     let args = &argv[1..];
     match argv[0].as_str() {
@@ -97,6 +107,8 @@ fn run_command(argv: &[String]) -> i32 {
         "__fish_uvar_list" => uvar_list(args),
         "__fish_colorize" => super::highlight::run(argv),
         "__fish_indent" => super::indent::run(argv),
+        "__fish_key" => super::key::run(argv),
+        "__fish_path_changed" => super::complete::function_path_changed(),
         "__fish_escape_var" => {
             crate::ported::params::setsparam("__fish_ev", &escape_variable(args));
             0
@@ -1307,7 +1319,7 @@ fn str_shorten(o: &Opts, out: &mut Out) -> i32 {
     i32::from(nsub == 0)
 }
 
-fn escape(s: &str, style: &str) -> String {
+pub(super) fn escape(s: &str, style: &str) -> String {
     match style {
         "url" => s
             .bytes()

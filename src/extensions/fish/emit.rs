@@ -156,6 +156,16 @@ pub struct Emitter {
     subst_frames: usize,
     /// An `eval` was emitted: a name that is no local here may be one it made.
     after_eval: bool,
+    /// The commands are to be traced (see trace.rs).
+    pub(super) trace: bool,
+    /// The blocks around the command being emitted, within its function or substitution.
+    trace_depth: usize,
+    /// The commands of the pipeline being emitted are traced ahead of it.
+    trace_ahead: bool,
+    /// The command being emitted has `NAME=value` in front.
+    trace_assigned: bool,
+    /// What ends each open block, with its depth and whether it is a loop.
+    trace_open: Vec<(usize, &'static str, bool)>,
 }
 
 /// One lexical scope. fish scopes `set -l` to the enclosing block (`if`, `while`,
@@ -492,6 +502,9 @@ impl Emitter {
 
     /// A local of the script's top level.
     fn declare_top_local(&mut self, name: &str) -> String {
+        if name == "fish_trace" {
+            return name.to_string();
+        }
         if let Some(n) = self.eval {
             self.eval_locals = true;
             let m = format!("_fle{n}_{name}");
@@ -564,6 +577,10 @@ impl Emitter {
 
     /// Register `name` as local to the innermost block and return its zsh name.
     pub(super) fn declare_block_local(&mut self, name: &str) -> String {
+        // (the shell reads it, so it keeps its name)
+        if name == "fish_trace" {
+            return name.to_string();
+        }
         if let Some(m) = self.scopes.last().and_then(|f| f.vars.get(name)) {
             return m.clone();
         }
@@ -627,10 +644,14 @@ impl Emitter {
         // in a function that may run nothing, a body that runs a command records that it
         // did, keeping the status the body starts with
         let mark = self.track_ran && !may_run_nothing(s);
+        self.trace_depth += 1;
+        let ahead = std::mem::take(&mut self.trace_ahead);
         let track = self.track_ran;
         self.track_ran = track && !mark;
         self.scopes.push(Frame::default());
         let mut t = self.script(s);
+        self.trace_ahead = ahead;
+        self.trace_depth -= 1;
         let frame = self.scopes.pop().unwrap_or_default();
         // the block's locals leave `__fish_lm` with it (see `dynamic_names`)
         if self.dynamic_names() && !frame.vars.is_empty() {
@@ -655,7 +676,83 @@ impl Emitter {
         self.script(&stmts.to_vec())
     }
 
+    /// The job, after the trace of a pipeline's commands: they run at once, so their own
+    /// lines would come in any order.
     fn job(&mut self, j: &Job) -> String {
+        if !self.trace {
+            return self.job_inner(j);
+        }
+        let plain = |w: &Word| !has_glob(std::slice::from_ref(w));
+        let ahead = (j.cmds.len() > 1 || j.bg)
+            && j.cmds.iter().all(|(c, _)| match c {
+                Cmd::Simple { words, .. } => words.iter().all(|w| plain(w) && Self::assignment_parts(w).is_none()) && Self::index_error(words).is_none(),
+                Cmd::WithEnv { .. } | Cmd::Function { .. } => false,
+                _ => true,
+            });
+        let mut j = j.clone();
+        let outer = std::mem::replace(&mut self.trace_ahead, ahead);
+        let outer_depth = self.trace_depth;
+        let mut text = String::new();
+        if ahead {
+            let hoists = std::mem::take(&mut self.hoists);
+            for (c, _) in &mut j.cmds {
+                if let Cmd::Simple { words, .. } = c {
+                    self.run_substitutions(words);
+                }
+            }
+            let stages: Vec<String> = j
+                .cmds
+                .iter()
+                .map(|(c, _)| match c {
+                    Cmd::Simple { words, .. } => {
+                        let (program, words) = Self::traced_words(words);
+                        let words = words.iter().map(|w| self.word_list(w)).collect::<Vec<_>>().join(" ");
+                        if program { format!("{} {words}", squote(super::trace::PROGRAM)) } else { words }
+                    }
+                    _ => squote(super::trace::BLOCK),
+                })
+                .collect();
+            for h in std::mem::replace(&mut self.hoists, hoists) {
+                text.push_str(&format!("{h}; "));
+            }
+            // (what the words needed first has replaced `$?`)
+            let trace = format!("__fish_trace -p {outer_depth} {}", stages.join(&format!(" {} ", squote(super::trace::NEXT))));
+            text = if text.is_empty() { trace } else { format!("__fish_ps=$?; {text}__fish_ret $__fish_ps; {trace}") };
+        }
+        let job = self.job_inner(&j);
+        self.trace_ahead = outer;
+        if text.is_empty() { job } else { format!("{{ {text}\n{job}\n}}") }
+    }
+
+    /// A command's words as the trace shows them, without `command` or `builtin` in front;
+    /// whether it was `command`.
+    fn traced_words(words: &[Word]) -> (bool, &[Word]) {
+        let decorated = words.len() > 1 && words[0].loc.is_none() && words[1].loc.is_some();
+        (decorated && words[0].bare() == Some("command"), &words[usize::from(decorated)..])
+    }
+
+    /// Each word that holds a substitution becomes the list it gave, run ahead: once, for the
+    /// trace and the command.
+    fn run_substitutions(&mut self, words: &mut [Word]) {
+        for w in words.iter_mut().filter(|w| holds_substitution(w)) {
+            let list = self.word_list(w);
+            self.hoist_id += 1;
+            self.hoists.push(format!("__fc{}=({list})", self.hoist_id));
+            w.parts = vec![Part::Raw(format!("\"${{__fc{}[@]}}\"", self.hoist_id))];
+        }
+    }
+
+    fn traced(&self, what: &str) -> String {
+        format!("__fish_trace {} {what}", self.trace_depth)
+    }
+
+    /// The blocks that `break`, `continue` or `return` leaves end here.
+    fn traced_ends(&self, all: bool) -> String {
+        let open = self.trace_open.iter().rev().take_while(|(_, _, is_loop)| all || !is_loop);
+        open.map(|(depth, end, _)| format!("; __fish_trace {depth} end {end}")).collect()
+    }
+
+    fn job_inner(&mut self, j: &Job) -> String {
         // an expansion error in any command of a pipeline keeps the whole job from starting
         // (populate_job_from_job_node, src/parse_execution.rs, expands every process before
         // exec_job), and a `not` in front does not invert its 121
@@ -743,6 +840,26 @@ impl Emitter {
             out = format!("if {test}; then {out}\nelse {failed}; fi");
             out = format!("{{ {out}; }}");
         }
+        // (nor does it start when a wildcard in any of them matches nothing)
+        let globs: Vec<&Word> = j.cmds.iter().flat_map(|(c, _)| match c {
+            Cmd::Simple { words, .. } if j.cmds.len() > 1 && !matches!(command_name(c).as_str(), "set" | "count") => &words[..],
+            _ => &[],
+        }).filter(|w| has_glob(std::slice::from_ref(*w)) && !holds_substitution(w)).collect();
+        let (tests, ifs) = self.glob_tests(&globs);
+        if ifs > 0 {
+            out = if self.pipes {
+                format!("{{ __fish_gs=$? __fish_np=(124 124); {tests}se __fish_ret $__fish_gs; {out}\n__fish_np=($? \"${{pipestatus[@]}}\")\nfi; __fish_ret_pipeline -s \"${{__fish_np[@]}}\"; }}")
+            } else {
+                format!("{{ __fish_gs=$?; {tests}se __fish_ret $__fish_gs; {out}\nfi; }}")
+            };
+        }
+        if let Some(check) = self.ready_check(j) {
+            out = if self.pipes {
+                format!("{{ {check}; case $__fish_rd in 0) {out}\n__fish_np=($? \"${{pipestatus[@]}}\") ;; *) __fish_np=($__fish_rd $__fish_rd) ;; esac; __fish_ret_pipeline -s \"${{__fish_np[@]}}\"; }}")
+            } else {
+                format!("{{ {check}; case $__fish_rd in 0) {out}\n;; *) __fish_ret $__fish_rd ;; esac; }}")
+            };
+        }
         // (a command that was not found keeps 127: its handler sets `__fish_xerr`, while
         // one that ran and returned 127, `command -q NAME`, is inverted like any other)
         if wrap_not {
@@ -766,6 +883,46 @@ impl Emitter {
             return format!("{{ __fish_time_begin; {out}; __fish_time_end $?; }}");
         }
         out
+    }
+
+    /// What finds out whether the commands of a job are there, for a job that starts more than
+    /// one or opens files first (ready.rs). `None` when they are all builtins.
+    fn ready_check(&mut self, j: &Job) -> Option<String> {
+        let opens = matches!(j.cmds.first(), Some((Cmd::Simple { redirs, .. }, _)) if !redirs.is_empty());
+        if j.cmds.len() < 2 && !j.bg && !opens {
+            return None;
+        }
+        let mut items = String::new();
+        for (c, _) in &j.cmds {
+            let Cmd::Simple { words, .. } = c else { continue };
+            let assigned = words.iter().map_while(Self::assignment_parts).map(|(name, _)| name).collect::<Vec<_>>();
+            // (`PATH=… cmd` is looked up there)
+            if assigned.iter().any(|name| name == "PATH") {
+                return None;
+            }
+            let words = &words[assigned.len()..];
+            let decorated = words.len() > 1 && words[0].loc.is_none() && words[1].loc.is_some();
+            let decoration = if decorated { words[0].bare().unwrap_or("") } else { "" };
+            let words = &words[usize::from(decorated)..];
+            let Some((command, args)) = words.split_first() else { continue };
+            let Some(at) = command.loc.as_deref() else { continue };
+            let builtin = |n: &str| n.starts_with("__fish_") || super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == n);
+            let known = match command.text() {
+                Some(name) => name.is_empty() || !matches!(decoration, "command" | "exec") && builtin(&name),
+                None => !is_dynamic_command(command) || !command.parts.iter().all(is_plain_part),
+            };
+            if known || decoration == "builtin" {
+                continue;
+            }
+            let mut all = vec![command];
+            // (for the user's `fish_command_not_found`, when finding them out does nothing)
+            if args.iter().all(|w| w.parts.iter().all(is_plain_part)) && !has_glob(args) {
+                all.extend(args);
+            }
+            let all: Vec<String> = all.into_iter().map(|w| self.word_list(w)).collect();
+            items.push_str(&format!(" {} '{} {} {}' {} $'\\x1f'", quote_lit(decoration), at.line, at.col, at.len, all.join(" ")));
+        }
+        (!items.is_empty()).then(|| format!("__fish_ready{items}"))
     }
 
     /// The first external command of a job whose redirections may not open, with the test
@@ -798,6 +955,36 @@ impl Emitter {
     /// variable, so an output of no lines gives no words while blank lines inside the
     /// output stay words (`${(f)…}` alone can do only one of the two).
     fn cmd(&mut self, c: &Cmd) -> String {
+        let (kind, redirs) = match c {
+            Cmd::If { redirs, .. } => ("if", redirs),
+            Cmd::While { redirs, .. } => ("while", redirs),
+            Cmd::For { redirs, .. } => ("for", redirs),
+            Cmd::Switch { redirs, .. } => ("switch", redirs),
+            Cmd::Begin { redirs, .. } => ("begin", redirs),
+            _ => return self.cmd_untraced(c),
+        };
+        if !self.trace {
+            return self.cmd_untraced(c);
+        }
+        // (a block that is a process of its own is one level more, under a line without words)
+        let ahead = std::mem::take(&mut self.trace_ahead);
+        let own = ahead || !redirs.is_empty();
+        let mut lead = if own && !ahead { format!("{}\n", self.traced(&squote(super::trace::BLOCK))) } else { String::new() };
+        self.trace_depth += usize::from(own);
+        if matches!(kind, "if" | "while" | "begin") {
+            lead.push_str(&self.traced(kind));
+            lead.push('\n');
+        }
+        self.trace_open.push((self.trace_depth, kind, matches!(kind, "while" | "for")));
+        let text = self.cmd_untraced(c);
+        self.trace_open.pop();
+        let text = format!("{{ {lead}{text}\n{}\n}}", self.traced(&format!("end {kind}")));
+        self.trace_depth -= usize::from(own);
+        self.trace_ahead = ahead;
+        text
+    }
+
+    fn cmd_untraced(&mut self, c: &Cmd) -> String {
         // (a compound command takes the pipe itself: the commands inside it do not)
         self.piped_in = std::mem::take(&mut self.piped_in) && matches!(c, Cmd::Simple { .. });
         if !self.events || !holds_block(c) {
@@ -894,12 +1081,18 @@ impl Emitter {
                 let mut out = String::new();
                 for (n, (cond, body)) in arms.iter().enumerate() {
                     out.push_str(if n == 0 { "if " } else { "\nelif " });
+                    if n > 0 && self.trace {
+                        out.push_str(&format!("{}\n", self.traced("else if")));
+                    }
                     out.push_str(&self.cond(cond));
                     out.push_str("\nthen\n");
                     out.push_str(&self.body(body));
                 }
                 if let Some(e) = els {
                     out.push_str("\nelse\n");
+                    if self.trace {
+                        out.push_str(&format!("{}\n", self.traced("else")));
+                    }
                     out.push_str(&self.body(e));
                 }
                 out.push_str("\nfi");
@@ -970,8 +1163,9 @@ impl Emitter {
                 }
                 self.hoist_id += 1;
                 let it = format!("__fc{}", self.hoist_id);
+                let traced = if self.trace { format!("{}\n", self.traced("for \"${__fish_fl[@]}\"")) } else { String::new() };
                 let text = format!(
-                    "{{ __fish_fs=$?; __fish_fl=({})\n__fish_ret $__fish_fs; {declare}\nif (( $#__fish_fl )); then __fish_ret $__fish_fs\nfor {it} in \"${{__fish_fl[@]}}\"\ndo\n{{ __fish_st __fish_fs; {v}=(\"${it}\"); __fish_ret $__fish_fs; }}\n{event}{body}\ndone\nelse __fish_ret $__fish_fs; fi\n}}",
+                    "{{ __fish_fs=$?; __fish_fl=({})\n__fish_ret $__fish_fs; {traced}{declare}\nif (( $#__fish_fl )); then __fish_ret $__fish_fs\nfor {it} in \"${{__fish_fl[@]}}\"\ndo\n{{ __fish_st __fish_fs; {v}=(\"${it}\"); __fish_ret $__fish_fs; }}\n{event}{body}\ndone\nelse __fish_ret $__fish_fs; fi\n}}",
                     items.join(" ").replace("$?", "$__fish_fs")
                 );
                 let text = self.with_redirs(&text, redirs);
@@ -1010,6 +1204,9 @@ impl Emitter {
                 out.push_str(&format!(
                     "if (( ${{#__fish_swv}} > 1 )); then __fish_error switch ${{#__fish_swv}} {place}; __fish_ret 2; else __fish_ret $__fish_sws\n"
                 ));
+                if self.trace {
+                    out.push_str(&format!("{}\n", self.traced("switch \"${__fish_swv[@]}\"")));
+                }
                 // patterns that expand (a variable, a substitution, an unquoted `*`, which
                 // matches files first) are a command's arguments, one test per `case`
                 if cases.iter().any(|(pats, _)| pats.iter().any(|p| p.text().is_none())) {
@@ -1038,7 +1235,14 @@ impl Emitter {
                 out.push_str("(*) __fish_ret $? ;;\nesac\nfi; }");
                 self.with_redirs(&out, redirs)
             }
-            Cmd::Function { header, body, src, body_src, lines, line, loc, recursion, .. } => self.function(header, body, [src, body_src, lines], *line, loc, recursion.as_ref()),
+            Cmd::Function { header, body, src, body_src, lines, line, loc, recursion, .. } => {
+                let text = self.function(header, body, [src, body_src, lines], *line, loc, recursion.as_ref());
+                if !self.trace {
+                    return text;
+                }
+                let words: Vec<String> = header.iter().filter(|w| !holds_substitution(w)).map(|w| self.word_list(w)).collect();
+                format!("{{ {}\n{text}\n}}", self.traced(&format!("function {}", words.join(" "))))
+            }
             Cmd::WithEnv { assigns, inner } => {
                 // the assignments live for the duration of the compound command
                 let vars: Vec<String> = assigns.iter().filter_map(|w| self.assignment(w)).collect();
@@ -1152,6 +1356,7 @@ impl Emitter {
         self.fn_depth += 1;
         let outer_eval = std::mem::take(&mut self.after_eval);
         let outer_loops = std::mem::take(&mut self.loops);
+        let outer_trace = (std::mem::take(&mut self.trace_depth), std::mem::take(&mut self.trace_open));
         // the body is the function's own scope: its locals are `local`, under names no
         // function it calls can see
         // (`--no-scope-shadowing` keeps the locals of where it is defined in view)
@@ -1218,7 +1423,8 @@ impl Emitter {
         inner.insert_str(
             0,
             &format!(
-                "__fish_frame function {own} \"${{(j: :)pipestatus}}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn={own} __fish_xerr=0{temps}\n"
+                "__fish_frame function {own} \"${{(j: :)pipestatus}}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn={own} __fish_xerr=0{temps}{}\n",
+                if self.trace { " __fish_td=$(( __fish_tl + 2 ))" } else { "" }
             ),
         );
         // (the declarations above have reset `$?`: the caller's status, kept in
@@ -1234,6 +1440,7 @@ impl Emitter {
         self.fn_depth -= 1;
         self.after_eval = outer_eval;
         self.loops = outer_loops;
+        (self.trace_depth, self.trace_open) = outer_trace;
         let mut out = format!("function {q} {{\n{inner}\n}}");
         // what `functions NAME`, `type` and `funcsave` show: the definition as written, with
         // the header line in fish's canonical spelling
@@ -1334,7 +1541,18 @@ impl Emitter {
         if globs.iter().any(|w| w.parts.iter().any(|p| matches!(p, Part::Cmd(..)))) {
             return isolate_glob(text, &first.map(report).unwrap_or_default());
         }
-        let mut out = String::from("{ __fish_gs=$?; ");
+        let (tests, ifs) = self.glob_tests(globs);
+        if ifs == 0 {
+            return isolate_glob(text, "");
+        }
+        format!("{{ __fish_gs=$?; {tests}se __fish_ret $__fish_gs; {text}\nfi; }}")
+    }
+
+    /// `if`s, up to the `el` of an `else`, that report the first of `globs` without a match and
+    /// give 124; and how many there are.
+    fn glob_tests(&mut self, globs: &[&Word]) -> (String, usize) {
+        let report = |at: &Loc| format!("__fish_error wildcard {} {} {} {}", at.line, at.col, at.len, squote(&at.text));
+        let mut out = String::new();
         for w in globs {
             let Some(at) = w.loc.as_deref() else { continue };
             let word = self.word_list(w);
@@ -1345,15 +1563,64 @@ impl Emitter {
                 report(at)
             ));
         }
-        let ifs = globs.iter().filter(|w| w.loc.is_some()).count();
-        if ifs == 0 {
-            return isolate_glob(text, "");
-        }
-        out.push_str(&format!("se __fish_ret $__fish_gs; {text}\nfi; }}"));
-        out
+        (out, globs.iter().filter(|w| w.loc.is_some()).count())
     }
 
+    /// A simple command, after its trace.
     fn simple(&mut self, words: &[Word], redirs: &[Redir]) -> String {
+        // words expand in order: `$status` before a substitution is the last command's
+        if let Some(sub) = words.iter().position(holds_substitution).filter(|_| self.status_as.is_none()) {
+            let early: Vec<usize> = (0..sub).filter(|&i| words[i].parts.iter().any(names_status)).collect();
+            if !early.is_empty() {
+                self.hoist_id += 1;
+                let kept = format!("$__fc{}", self.hoist_id);
+                self.hoists.push(if self.pipes {
+                    format!("{}=$? __fish_sp=(\"${{pipestatus[@]}}\"); __fish_ret_pipeline -s {kept} \"${{__fish_sp[@]}}\"", &kept[1..])
+                } else {
+                    format!("{}=$?; __fish_ret {kept}", &kept[1..])
+                });
+                let mut words = words.to_vec();
+                for i in early {
+                    words[i].parts = vec![Part::Raw(self.word_list(&words[i]).replace("$?", &kept))];
+                }
+                return self.simple(&words, redirs);
+            }
+        }
+        let assigned = if std::mem::take(&mut self.trace_assigned) { "-a " } else { "" };
+        let n = words.iter().take_while(|w| Self::assignment_parts(w).is_some()).count();
+        let shown = Self::traced_words(&words[n..]).1;
+        let name = shown.first().and_then(Word::text).unwrap_or_default();
+        // (`exec` has no line, nor what the translation adds)
+        if !self.trace || self.trace_ahead || n > 0 || shown.is_empty() || name.starts_with("__fish_case") || words[0].bare() == Some("exec") || Self::index_error(words).is_some() {
+            return self.simple_untraced(words, redirs);
+        }
+        // a substitution runs once, for the line and the command
+        let mut words = words.to_vec();
+        self.run_substitutions(&mut words);
+        let shown = Self::traced_words(&words).1;
+        let unnamed = is_dynamic_command(&shown[0]);
+        let list: Vec<String> = shown.iter().map(|w| self.word_list(w)).collect();
+        let mut trace = self.traced(&format!("{assigned}{}", list.join(" ")));
+        if unnamed || has_glob(shown) {
+            // (a command that a wildcard without a match stops has no line, nor has one that
+            // expands to nothing)
+            let lenient = matches!(name.as_str(), "set" | "count");
+            let needed = shown.iter().zip(&list).enumerate().filter(|(n, (w, _))| *n == 0 && unnamed || !lenient && has_glob(std::slice::from_ref(*w)));
+            let found: String = needed.map(|(_, (_, text))| format!("() {{ (( $# )) }} {text} && ")).collect();
+            trace = format!("__fish_tst=$?; () {{ builtin setopt localoptions nullglob; {found}{trace} }} \"$@\"; __fish_ret $__fish_tst").replace("$?", "$__fish_tst").replacen("$__fish_tst", "$?", 1);
+        }
+        let ends = match name.as_str() {
+            "break" | "continue" => self.traced_ends(false),
+            "return" => self.traced_ends(true),
+            _ => String::new(),
+        };
+        self.trace_ahead = true;
+        let text = self.simple_untraced(&words, redirs);
+        self.trace_ahead = false;
+        format!("{{ {trace}{ends}\n{text}\n}}")
+    }
+
+    fn simple_untraced(&mut self, words: &[Word], redirs: &[Redir]) -> String {
         let piped_in = std::mem::take(&mut self.piped_in);
         if let Some(err) = Self::index_error(words) {
             return err;
@@ -1369,6 +1636,7 @@ impl Emitter {
                 ..Word::default()
             };
             self.fn_depth += 1;
+            self.trace_depth += 1;
             self.scopes.push(Frame::default());
             let sets: Vec<String> = words[..n]
                 .iter()
@@ -1389,10 +1657,14 @@ impl Emitter {
                 .collect();
             self.piped_in = piped_in;
             let command = Cmd::Simple { words: words[n..].to_vec(), redirs: Vec::new() };
+            self.trace_assigned = self.trace;
             let text = self.hoisted(&command, |s| s.simple(&words[n..], redirs));
+            self.trace_assigned = false;
             self.scopes.pop();
             self.fn_depth -= 1;
-            return format!("() {{\n{}\n{text}\n}} \"$@\"", sets.join("\n"));
+            self.trace_depth -= 1;
+            let before = if self.trace { "__fish_trace -o\n" } else { "" };
+            return format!("() {{\n{before}{}\n{text}\n}} \"$@\"", sets.join("\n"));
         }
         // leading `NAME=value` words are environment assignments for this command
         let mut prefix = Vec::new();
@@ -1976,7 +2248,9 @@ impl Emitter {
         // in `__fish_npa` by the prologue below, as a function's does)
         let entry = std::mem::replace(&mut self.entry_pending, true);
         self.subst_frames += 1;
+        let open = std::mem::take(&mut self.trace_open);
         let inner = self.body(s);
+        self.trace_open = open;
         self.subst_frames -= 1;
         self.entry_pending = entry;
         self.status_as = status_as;
@@ -2590,4 +2864,22 @@ fn temporaries(text: &str) -> String {
         i = start + 3;
     }
     names.iter().map(|n| format!(" {n}")).collect()
+}
+
+/// Does the word run something: a substitution, in quotes or not?
+pub(super) fn holds_substitution(w: &Word) -> bool {
+    w.parts.iter().any(|p| match p {
+        Part::Cmd(..) => true,
+        Part::Double(ds) => ds.iter().any(|d| matches!(d, DPart::Cmd(..))),
+        _ => false,
+    })
+}
+
+/// Does the part read `$status`?
+fn names_status(p: &Part) -> bool {
+    match p {
+        Part::Var(v) => v.name == "status",
+        Part::Double(ds) => ds.iter().any(|d| matches!(d, DPart::Var(v) if v.name == "status")),
+        _ => false,
+    }
 }

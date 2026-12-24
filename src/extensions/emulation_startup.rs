@@ -266,8 +266,6 @@ const SYS_SUID_PROFILE: &str = "/etc/suid_profile";
 /// csh's system-wide rc and login files (tcsh(1) "Startup and shutdown").
 const SYS_CSHRC: &str = "/etc/csh.cshrc";
 
-/// fish's system-wide configuration file.
-const SYS_FISH_CONFIG: &str = "/etc/fish/config.fish";
 const SYS_CSH_LOGIN: &str = "/etc/csh.login";
 const SYS_CSH_LOGOUT: &str = "/etc/csh.logout";
 
@@ -497,30 +495,13 @@ fn files_for(p: Personality, c: &Ctx) -> Vec<PathBuf> {
             }
         }
 
-        // fish(1): "/etc/fish/config.fish", then the user's `conf.d` snippets
-        // (sorted by file name) and `config.fish`, under `$XDG_CONFIG_HOME/fish`
-        // or `~/.config/fish`. fish reads them for every invocation, login or not.
+        // fish(1): the `conf.d` snippets, then the system's `config.fish` and the user's.
+        // fish reads them for every invocation, login or not.
         Personality::Fish => {
             if c.privileged {
                 return files;
             }
-            files.extend(sys_file(SYS_FISH_CONFIG));
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|v| PathBuf::from(v).join("fish"))
-                .or_else(|| c.home.map(|h| h.join(".config").join("fish")));
-            if let Some(dir) = base {
-                let mut snippets: Vec<PathBuf> = std::fs::read_dir(dir.join("conf.d"))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|x| x == "fish"))
-                    .collect();
-                snippets.sort();
-                files.extend(snippets);
-                files.push(dir.join("config.fish"));
-            }
+            files.extend(crate::fish::complete::config_files());
         }
     }
     files
@@ -823,6 +804,18 @@ pub fn emits_fish_marks() -> bool {
 /// the text as typed, recorded by `csh_line` once it translates. zsh's
 /// `mark_output` takes no command.
 pub static FISH_MARK_CMDLINE: Mutex<String> = Mutex::new(String::new());
+/// A line has been typed and its `fish_preexec` is to come.
+static FISH_LINE_NEW: AtomicBool = AtomicBool::new(false);
+
+/// What `preexec` gets at an event of a line typed at the `--fish` prompt: the line, at the
+/// first event of its translation, and nothing (`Some(None)`) at the others. `None` elsewhere.
+pub fn fish_preexec_line() -> Option<Option<String>> {
+    if !fish_mode() || !crate::ported::zsh_h::interact() {
+        return None;
+    }
+    let first = FISH_LINE_NEW.swap(false, Ordering::Relaxed);
+    Some(first.then(|| FISH_MARK_CMDLINE.lock().map(|l| l.clone()).unwrap_or_default()))
+}
 
 /// The line last typed at a `--fish` prompt and the part of its translation
 /// the history has not yet taken. fish records a line as typed, once: the
@@ -1266,13 +1259,19 @@ pub fn csh_line(line: &str) -> Option<String> {
         if line.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
             return None;
         }
-        match csh_input(&pending, translate_partial) {
+        let result = csh_input(&pending, translate_partial);
+        if fish_mode() {
+            let more = matches!(&result, Err(msg) if needs_more_input(msg));
+            crate::ported::params::setsparam("__fish_pl", if more { "1" } else { "" });
+        }
+        match result {
             Ok(text) => {
                 // fish's OSC 133;C and title report the line as typed
                 if fish_mode() && crate::ported::zsh_h::interact() {
                     if let Ok(mut typed) = FISH_MARK_CMDLINE.lock() {
                         typed.clone_from(&pending);
                     }
+                    FISH_LINE_NEW.store(true, Ordering::Relaxed);
                     // (the lexer reads it with a newline at the end; input.rs)
                     let rest = if text.ends_with('\n') { text.clone() } else { format!("{text}\n") };
                     if let Ok(mut h) = FISH_HISTORY.lock() {
@@ -1417,12 +1416,15 @@ pub fn run_init_scripts() {
     source_startup_files();
     // fish's `-C`, and every `-c` but the last (fish/cli.rs)
     for command in crate::fish::cli::take_commands() {
+        // (an error in it is shown in its own text)
+        crate::ported::params::setsparam("__fish_src", &command);
         match csh_input(&command, translate_script) {
             Ok(text) => {
                 let _ = crate::ported::exec::execute_script_zsh_pipeline(&text);
             }
             Err(msg) => eprintln!("{msg}"),
         }
+        crate::ported::params::setsparam("__fish_src", "");
     }
 }
 
@@ -1437,9 +1439,37 @@ fn source_startup_files() {
         crate::ported::zsh_h::interact(),
         crate::ported::zsh_h::isset(crate::ported::zsh_h::PRIVILEGED),
     );
+    if let Some(text) = fish_startup(&files) {
+        let _ = crate::ported::exec::execute_script_zsh_pipeline(&text);
+        return;
+    }
     for f in files {
         source_startup_file(&f);
     }
+}
+
+/// `--fish`: what runs its startup files, by its own `source`, so that messages, functions and
+/// bindings name the file they come from. `None` for the other drop-ins.
+pub fn fish_startup(files: &[PathBuf]) -> Option<String> {
+    if !fish_mode() {
+        return None;
+    }
+    let mut text = String::from("() {\nlocal __fish_init=1 __fish_file= __fish_at= __fish_bt=\n");
+    for file in files.iter().filter(|f| f.is_file()) {
+        // (share/config.fish is what sources the snippets, at this line)
+        let (from, at, inside) = if file.parent().is_some_and(|d| d.ends_with("conf.d") || d.ends_with("vendor_conf.d")) {
+            ("embedded:config.fish", 164, "$'source\\x1e\\x1e\\x1eembedded:config.fish'")
+        } else {
+            ("", 0, "")
+        };
+        text.push_str(&format!(
+            "__fish_file={from} __fish_at='{at} 0 0' __fish_bt={inside}\nsource -- '{}'\n",
+            file.to_string_lossy().replace('\'', "'\\''")
+        ));
+    }
+    // (`$status` starts at 0 whatever the last of them left)
+    text.push_str("}\n__fish_ret 0\n");
+    Some(text)
 }
 
 /// Source the selected drop-in's logout files on the way out of a login

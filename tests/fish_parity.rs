@@ -119,6 +119,45 @@ fn startup_files_are_read_in_fish_order() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "a b config\n");
 }
 
+/// What startup files define, print and get wrong is placed in them, and snippets of the
+/// vendors' directories are read after the user's, one of each name.
+#[test]
+fn startup_files_are_named_as_in_fish() {
+    let Some(reference) = fish() else { return };
+    let home = scratch("rcname");
+    let dir = home.join(".config/fish");
+    let vendor = home.join("share/fish/vendor_conf.d");
+    std::fs::create_dir_all(dir.join("conf.d")).unwrap();
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::write(dir.join("conf.d/a.fish"), "echo user a; status filename\n").unwrap();
+    std::fs::write(vendor.join("a.fish"), "echo vendor a\n").unwrap();
+    std::fs::write(vendor.join("z.fish"), "echo vendor z\n").unwrap();
+    std::fs::write(
+        dir.join("config.fish"),
+        "function from_config\n    status stack-trace\nend\nfrom_config\nbind ctrl-g from_config\nnosuch_command_x\nfalse\n",
+    )
+    .unwrap();
+    let run = |bin: &Path, lead: &[&str]| {
+        let out = Command::new(bin)
+            .args(lead)
+            .args(["-C", "nosuch_command_y", "-c", "echo $status; functions -D from_config; bind --user; status filename"])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("TERM", "dumb")
+            .env("LC_ALL", "C.UTF-8")
+            .env("XDG_DATA_DIRS", home.join("share"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn shell");
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let theirs = run(&reference, &[]);
+    let ours = run(Path::new(env!("CARGO_BIN_EXE_zshrs")), &["--fish"]);
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(ours, theirs);
+}
+
 /// A syntax error anywhere stops the script before its first command, status 127.
 #[test]
 fn a_syntax_error_runs_nothing() {

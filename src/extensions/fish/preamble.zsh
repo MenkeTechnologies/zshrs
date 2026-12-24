@@ -29,7 +29,7 @@ __fish_echo() {
 # where the running code is, for fish's error messages (fish/report.rs): the blocks it is
 # in, its file (the script's, a sourced file's, a function's own), the command being
 # run, the source a function or substitution came from, and the last expansion error
-typeset -g __fish_file=${ZSH_SCRIPT-} __fish_at= __fish_srcfn= __fish_src= __fish_xe=0 __fish_xerr=0 __fish_xa= __fish_xt= __fish_nf= __fish_nfile= __fish_handover= __fish_prompt_st=0 __fish_prompt_ps=0 __fish_ran=0
+typeset -g __fish_tl=0 __fish_td=0 __fish_file=${ZSH_SCRIPT-} __fish_at= __fish_srcfn= __fish_src= __fish_xe=0 __fish_xerr=0 __fish_xa= __fish_xt= __fish_nf= __fish_nfile= __fish_handover= __fish_prompt_st=0 __fish_prompt_ps=0 __fish_ran=0
 typeset -ga __fish_npa=()
 typeset -g __fish_bt=
 # `CMD || __fish_st VAR`: the status of CMD into VAR (where the text cannot say `$?`)
@@ -1548,59 +1548,36 @@ typeset -gA __fish_widgets=(
   undo undo redo redo repaint redisplay cancel __fish_cancel beginning-of-history beginning-of-history
   end-of-history end-of-history
 )
-__fish_keyname() {
-  case $1 in
-    ctrl-?) builtin print -rn -- "^${(U)1[6]}" ;;
-    alt-?) builtin print -rn -- $'\e'"${1[5]}" ;;
-    up) builtin print -rn -- $'\e[A' ;; down) builtin print -rn -- $'\e[B' ;;
-    right) builtin print -rn -- $'\e[C' ;; left) builtin print -rn -- $'\e[D' ;;
-    home) builtin print -rn -- $'\e[H' ;; end) builtin print -rn -- $'\e[F' ;;
-    delete) builtin print -rn -- $'\e[3~' ;; ppage) builtin print -rn -- $'\e[5~' ;; npage) builtin print -rn -- $'\e[6~' ;;
-    backspace) builtin print -rn -- $'\x7f' ;; tab) builtin print -rn -- $'\t' ;;
-    enter) builtin print -rn -- $'\r' ;; escape) builtin print -rn -- $'\e' ;;
-    *) builtin print -rn -- $1 ;;
-  esac
-}
 integer __fish_nbinds=0
-# the bindings a script made, as `bind` lists them: "mode US sets-mode US key US commands US file"
-# (commands joined by \x02), in the order made
+# the bindings, as `bind` lists them: "mode US sets-mode US key US commands US file US preset"
+# (the key as fish names it)
+# (commands joined by \x02; preset is 1 for one of fish's own; then the key as given), in the order made
 typeset -ga __fish_binds
-# fish's name for a key given as the characters it sends (`\cx`, `\ex`) or as a name
-__fish_bind_canon() {
-  local k=$1 c
-  if (( ${#k} == 1 )); then
-    c=$(( #k ))
-    case $c in
-      9) builtin print -rn -- tab; return ;; 13) builtin print -rn -- enter; return ;; 27) builtin print -rn -- escape; return ;;
-      32) builtin print -rn -- space; return ;; 127) builtin print -rn -- backspace; return ;; 0) builtin print -rn -- ctrl-space; return ;;
-    esac
-    (( c >= 1 && c <= 26 )) && { builtin print -rn -- "ctrl-${(#)$(( c + 96 ))}"; return }
-  elif [[ ${k[1]} == $'\e' && ${#k} == 2 ]]; then builtin print -rn -- "alt-${k[2]}"; return
+# the widget a key had before a script bound it, by "keymap key"
+typeset -gA __fish_key_was
+# which of fish's functions the presets are to come from, once something asks for them
+typeset -g __fish_presets_from= __fish_binding_presets=
+# fish's own table for the key bindings in use, by running its function: only the table is
+# filled, since the keys are the editor's already
+__fish_load_presets() {
+  local n=$__fish_presets_from body
+  [[ -n $n ]] || return 0
+  __fish_presets_from=
+  body=${functions[$n]}
+  builtin unfunction -- $n
+  if __fish_autoload $n 2>/dev/null; then
+    __fish_binding_presets=1
+    __fish_binds=("${(@)__fish_binds:#*$'\x1f'1$'\x1f'*}")
+    $n >/dev/null 2>&1
+    __fish_binding_presets=
   fi
-  builtin print -rn -- "$k"
+  functions[$n]=$body
 }
-# fish's preset bindings, which every listing begins with
-__fish_bind_presets="bind --preset '' self-insert
-bind --preset enter execute
-bind --preset tab complete
-bind --preset ctrl-c cancel-commandline
-bind --preset ctrl-d exit
-bind --preset ctrl-e bind
-bind --preset ctrl-s pager-toggle-search
-bind --preset ctrl-u backward-kill-line
-bind --preset backspace backward-delete-char
-bind --preset up up-line
-bind --preset down down-line
-bind --preset right forward-char
-bind --preset left backward-char
-bind --preset ctrl-p up-line
-bind --preset ctrl-n down-line
-bind --preset ctrl-b backward-char
-bind --preset ctrl-f forward-char
-bind --preset \\e\\[A up-line
-bind --preset \\e\\[B down-line
-bind --preset \\e\\[C forward-char
-bind --preset \\e\\[D backward-char"
+# fish's preset bindings outside an interactive shell: KEY FUNCTION
+for __n __k in "''" self-insert 'enter' execute 'tab' complete 'ctrl-c' cancel-commandline 'ctrl-d' exit 'ctrl-e' bind 'ctrl-s' pager-toggle-search 'ctrl-u' backward-kill-line 'backspace' backward-delete-char 'up' up-line 'down' down-line 'right' forward-char 'left' backward-char 'ctrl-p' up-line 'ctrl-n' down-line 'ctrl-b' backward-char 'ctrl-f' forward-char '\e\[A' up-line '\e\[B' down-line '\e\[C' forward-char '\e\[D' backward-char; do
+  __fish_binds+=("default"$'\x1f'"default"$'\x1f'"$__n"$'\x1f'"$__k"$'\x1f'$'\x1f'1$'\x1f')
+done
+builtin unset __n __k
 # `bind --function-names` and `bind --key-names`
 __fish_bind_functions="accept-autosuggestion
 and
@@ -1749,22 +1726,45 @@ __fish_bind_fmt() {
   local cmd line
   local -a fs=("${(@ps:\x1f:)1}")
   line=bind
+  [[ -n $fs[6] ]] && line+=' --preset'
   [[ $fs[1] != default ]] && line+=" -M $fs[1]"
   [[ $fs[2] != $fs[1] ]] && line+=" -m $fs[2]"
-  line+=" $(string escape -- "$fs[3]")"
-  for cmd in "${(@ps:\x02:)fs[4]}"; do line+=" $(string escape -- "$cmd")"; done
+  line+=" $fs[3]"
+  # (plain words, nearly all of them, need no escaping)
+  for cmd in "${(@ps:\x02:)fs[4]}"; do
+    if [[ -z $cmd || $cmd == *[^a-zA-Z0-9_-]* ]]; then line+=" $(string escape -- "$cmd")"; else line+=" $cmd"; fi
+  done
   builtin print -r -- $line
 }
-# every binding, grouped under the file that made it (the full listing)
+# the bindings (of mode $2, if $1), fish's own for $3 = 1, each under the file that made it
 __fish_bind_list() {
   local rec file=
   local -a fs
   for rec in "${__fish_binds[@]}"; do
     fs=("${(@ps:\x1f:)rec}")
-    [[ -n $1 && $fs[1] != $2 ]] && continue
+    [[ $fs[6] != "$3" || -n $1 && $fs[1] != $2 ]] && continue
     [[ $fs[5] != $file ]] && { file=$fs[5]; builtin print -r -- "# Defined in $file:"; }
     __fish_bind_fmt $rec
   done
+}
+# the editor's keymap for a mode, when it has one
+__fish_bind_keymap() {
+  case $1 in
+    default) [[ ${fish_key_bindings-} == fish_vi_key_bindings ]] && builtin print -rn vicmd || builtin print -rn main ;;
+    insert) builtin print -rn viins ;;
+    visual) builtin print -rn visual ;;
+  esac
+}
+# the key $2 of mode $1 does again what it did before it was bound
+__fish_bind_restore() {
+  # ($2: what the key sends)
+  local w=$(__fish_bind_keymap $1) key=$2 was k
+  [[ -n $w && -n $key ]] || return 0
+  k=$w$'\x1f'$key
+  was=${__fish_key_was[$k]-}
+  if [[ -n $was && $was != undefined-key ]]; then builtin bindkey -M $w -- "$key" $was 2>/dev/null
+  else builtin bindkey -M $w -r -- "$key" 2>/dev/null; fi
+  return 0
 }
 __fish_bind() {
   builtin setopt localoptions extendedglob
@@ -1796,8 +1796,10 @@ __fish_bind() {
       u) user=1 ;;
       k) builtin print -u2 -r -- "bind: the -k/--key syntax is no longer supported. See \`bind --help\` and \`bind --key-names\`"; return 2 ;;
       L)
-        builtin print -r -- default
-        for rec in "${__fish_binds[@]}"; do f=("${(@ps:\x1f:)rec}"); builtin print -rl -- $f[1] $f[2]; done | command awk '!s[$0]++ && $0 != "default"'
+        __fish_load_presets
+        pos=(default)
+        for rec in "${__fish_binds[@]}"; do f=("${(@ps:\x1f:)rec}"); pos+=($f[1] $f[2]); done
+        () { local LC_ALL=C; builtin print -rl -- ${(ou)@} } $pos
         return 0 ;;
     esac
     (( i++ ))
@@ -1807,60 +1809,66 @@ __fish_bind() {
   if [[ -n $help ]]; then __fish_print_help bind; return 0; fi
   if [[ -n $names ]]; then builtin print -r -- "$__fish_bind_functions"; return 0; fi
   if [[ -n $keys ]]; then builtin print -r -- "$__fish_bind_keynames"; return 0; fi
-  if [[ -n $erase$all && -n $erase ]] && (( ! ${#__fp} )); then
+  [[ -n $__fish_binding_presets ]] || __fish_load_presets
+  if [[ -n $erase ]] && (( ! ${#__fp} )); then
     # `bind -e -a`: all of them, or those of a mode
     [[ -n $all ]] || return 0
-    __fp=()
-    [[ -z $preset || -n $user ]] && for rec in "${__fish_binds[@]}"; do
+    for rec in "${__fish_binds[@]}"; do
       f=("${(@ps:\x1f:)rec}")
-      if [[ -n $modegiven && $f[1] != $mode ]]; then __fp+=("$rec"); else builtin bindkey -r -- "$(__fish_keyname "$f[3]")" 2>/dev/null; fi
+      if [[ ( -n $modegiven && $f[1] != $mode ) || ( -n $f[6] && -z $preset ) || ( -z $f[6] && -n $preset && -z $user ) ]]; then
+        pos+=("$rec")
+      elif [[ -z $__fish_binding_presets ]]; then
+        { __fish_key "$f[7]" && __fish_bind_restore $f[1] "$__fish_kb"; }
+      fi
     done
-    __fish_binds=("${__fp[@]}")
+    __fish_binds=("${pos[@]}")
     return 0
   fi
   if (( ! ${#__fp} )); then
-    [[ -n $preset || -z $user$modegiven ]] && builtin print -r -- "$__fish_bind_presets"
+    [[ -n $preset || -z $user ]] && __fish_bind_list "$modegiven" "$mode" 1
     [[ -n $preset && -z $user ]] || __fish_bind_list "$modegiven" "$mode"
     return 0
   fi
-  if (( ${#__fp} )); then
-    k=$(__fish_bind_canon "${__fp[1]}")
-    if [[ $k == [a-z]##-* ]] && [[ ${k%%-*} != (ctrl|alt|shift|super|hyper|meta) ]]; then
-      builtin print -u2 -r -- "bind: unknown modifier '${k%%-*}' in '$k'"; return 1
+  __fish_key "${__fp[1]}" || return 1
+  k=$__fish_kn
+  # where the user's binding of the key is, and fish's
+  local -i mine=0 theirs=0
+  # (the patterns are made here: in a subscript $'\x1f' is not a separator)
+  rec=$mode$'\x1f*\x1f'${(b)k}$'\x1f*\x1f*\x1f'
+  pos=($rec$'\x1f*' ${rec}1$'\x1f*')
+  mine=${__fish_binds[(I)$pos[1]]}
+  theirs=${__fish_binds[(I)$pos[2]]}
+  if [[ -n $erase ]]; then
+    found=
+    if [[ -n $preset ]] && (( theirs )); then
+      __fish_binds[theirs]=(); found=1
+      (( mine > theirs )) && (( mine-- ))
     fi
-    found=0
-    for i in {1..${#__fish_binds}}; do
-      f=("${(@ps:\x1f:)__fish_binds[i]}")
-      [[ $f[1] == $mode && $f[3] == $k ]] && { found=$i; break }
-    done
-    if [[ -n $erase ]]; then
-      (( found )) && __fish_binds[found]=()
-      (( found )) || { builtin print -u2 -r -- "bind: No binding found for key '$k'"; return 1 }
-    elif (( ${#__fp} == 1 )); then
-      if [[ $mode == default && ( -n $preset || -z $user ) ]]; then
-        for rec in "${(f)__fish_bind_presets}"; do
-          [[ ${${(z)rec}[3]} == $(string escape -- "$k") ]] && { builtin print -r -- $rec; keys=1; }
-        done
-      fi
-      if (( found )) && [[ -z $preset || -n $user ]]; then __fish_bind_fmt $__fish_binds[found]; keys=1; fi
-      [[ -n $keys ]] && return 0
-      [[ -n $silent ]] || builtin print -u2 -r -- "bind: No binding found for key '$k'"; return 1
-    else
-      rec="$mode"$'\x1f'"$sets"$'\x1f'"$k"$'\x1f'"${(pj:\x02:)${(@)__fp[2,-1]}}"$'\x1f'"${__fish_srcfile:-$__fish_file}"
-      if (( found )); then __fish_binds[found]=$rec; else __fish_binds+=("$rec"); fi
-    fi
+    if [[ -z $preset || -n $user ]] && (( mine )); then __fish_binds[mine]=(); mine=0 found=1; fi
+    [[ -n $found ]] || { builtin print -u2 -r -- "bind: No binding found for key$__fish_ks"; return 1 }
+    (( mine )) || __fish_bind_restore $mode "$__fish_kb"
+    return 0
   fi
-  key=$(__fish_keyname "${__fp[1]}")
+  if (( ${#__fp} == 1 )); then
+    [[ -n $preset || -z $user ]] && (( theirs )) && { __fish_bind_fmt $__fish_binds[theirs]; keys=1; }
+    [[ -z $preset || -n $user ]] && (( mine )) && { __fish_bind_fmt $__fish_binds[mine]; keys=1; }
+    [[ -n $keys ]] && return 0
+    [[ -n $silent ]] || builtin print -u2 -r -- "bind: No binding found for key$__fish_ks"
+    return 1
+  fi
+  found=$mine
+  [[ -n $preset && -z $user ]] && found=$theirs
+  rec="$mode"$'\x1f'"$sets"$'\x1f'"$k"$'\x1f'"${(pj:\x02:)${(@)__fp[2,-1]}}"$'\x1f'"${__fish_srcfile:-$__fish_file}"$'\x1f'"${${preset:+1}:-}"$'\x1f'"${__fp[1]}"
+  if (( found )); then __fish_binds[found]=$rec; else __fish_binds+=("$rec"); fi
+  # (the user's own binding of the key stays the one in force)
+  [[ -n $__fish_binding_presets || -n $preset && $mine != 0 ]] && return 0
+  key=$__fish_kb
   [[ -n $key ]] || return 0
-  # (the engine's keymap for the mode, when it has one)
-  case $mode in
-    default) [[ ${fish_key_bindings-} == fish_vi_key_bindings ]] && w=vicmd || w=main ;;
-    insert) w=viins ;;
-    visual) w=visual ;;
-    *) return 0 ;;
-  esac
+  w=$(__fish_bind_keymap $mode)
+  [[ -n $w ]] || return 0
   pos=(-M $w)
-  if [[ -n $erase ]]; then builtin bindkey $pos -r -- "$key" 2>/dev/null; return 0; fi
+  k=$w$'\x1f'$key
+  (( ${+__fish_key_was[$k]} )) || __fish_key_was[$k]=${"$(builtin bindkey $pos -- "$key" 2>/dev/null)"##* }
   builtin shift __fp
   if (( ${#__fp} == 1 )); then
     cmd=$__fp[1]
@@ -1912,12 +1920,41 @@ typeset -gA __fish_lm
 # or `job:PID`; __fish_evfn: the events of each function
 __fish_on_event() {
   case $1 in
-    fish_preexec) preexec_functions+=($2) ;;
-    fish_postexec|fish_prompt) precmd_functions+=($2) ;;
-    fish_exit) zshexit_functions+=($2) ;;
-    *) __fish_events[$1]+="${__fish_events[$1]:+ }$2" ;;
+    fish_preexec) __fish_hook preexec __fish_at_preexec ;;
+    fish_postexec) __fish_hook preexec __fish_at_preexec; __fish_hook precmd __fish_at_prompt ;;
+    fish_prompt) __fish_hook precmd __fish_at_prompt ;;
+    fish_exit|process:$$) __fish_hook zshexit __fish_at_exit ;;
   esac
+  __fish_events[$1]+="${__fish_events[$1]:+ }$2"
   __fish_evfn[$2]+=" $1"
+}
+# the engine's hook $1 calls $2 from now on
+__fish_hook() {
+  local -a f=("${(@P)${:-${1}_functions}}")
+  (( ${f[(I)$2]} )) || builtin eval "${1}_functions+=($2)"
+}
+# the engine's hooks, as fish's events: with the command line, or the status the shell ends with
+__fish_at_preexec() { typeset -g __fish_rl=$1; __fish_fire fish_preexec "$1" }
+__fish_at_prompt() {
+  # (a line that is not complete goes on in the same editor)
+  [[ -z ${__fish_pl-} ]] || return 0
+  local line=${__fish_rl-}
+  if [[ -n ${__fish_rl+x} ]]; then
+    builtin unset __fish_rl
+    __fish_ret ${__fish_prompt_st:-0}
+    __fish_fire fish_postexec "$line"
+  fi
+  __fish_ret ${__fish_prompt_st:-0}
+  __fish_fire fish_prompt
+}
+__fish_at_exit() {
+  # (it comes from no file)
+  local __fish_xs=$? __fish_file=
+  __fish_lblock=()
+  __fish_ret $__fish_xs
+  __fish_fire process:$$ PROCESS_EXIT $$ $__fish_xs
+  __fish_ret $__fish_xs
+  __fish_fire fish_exit $__fish_xs
 }
 # function $1 is erased or defined anew
 __fish_forget_events() {
@@ -1925,11 +1962,6 @@ __fish_forget_events() {
   local e
   local -a left
   for e in ${=__fish_evfn[$1]}; do
-    case $e in
-      fish_preexec) preexec_functions=(${preexec_functions:#$1}); continue ;;
-      fish_postexec|fish_prompt) precmd_functions=(${precmd_functions:#$1}); continue ;;
-      fish_exit) zshexit_functions=(${zshexit_functions:#$1}); continue ;;
-    esac
     left=(${=__fish_events[$e]})
     left=(${left:#$1})
     if (( $#left )); then
@@ -1944,12 +1976,15 @@ __fish_forget_events() {
 }
 # run the handlers of event $1 with the other arguments, or keep it while events are blocked
 __fish_fire() {
-  local __fish_ek=$1 __fish_ef
+  # (the handlers see the status there was)
+  local __fish_es=$? __fish_ek=$1 __fish_ef __fish_tn=1
   builtin shift
   # (those held back come first)
   (( $#__fish_evq )) && ! __fish_blocked && __fish_drain
   if __fish_blocked; then __fish_evq+=("${(j: :)${(@q)__fish_ek}} ${(j: :)${(@q)@}}"); return 0; fi
-  for __fish_ef in ${=__fish_events[$__fish_ek]}; do "$__fish_ef" "$@"; done
+  # (a stack trace ends at the handler, called on line 1 of the file)
+  local __fish_bt= __fish_at='1 0 0'
+  for __fish_ef in ${=__fish_events[$__fish_ek]}; do __fish_ret $__fish_es; "$__fish_ef" "$@"; done
   return 0
 }
 # the user function that is running, with its depth
@@ -2059,8 +2094,7 @@ __fish_on_job() {
 __fish_on_process() {
   if [[ $1 == $$ ]]; then
     # the shell's own exit
-    zshexit_functions+=($2) __fish_evfn[$2]+=' fish_exit'
-    return 0
+    __fish_on_event process:$$ $2; return
   fi
   __fish_on_exit process $1 $2
 }
@@ -2110,15 +2144,17 @@ __fish_on_variable() {
   __fish_on_event var:$1 $2
   [[ $1 == PWD ]] && (( ${chpwd_functions[(I)__fish_pwd_event]} )) || [[ $1 != PWD ]] || chpwd_functions+=(__fish_pwd_event)
 }
-__fish_var_event() { __fish_fire var:$1 VARIABLE $2 $1 }
+# ($3: the status, when it is not that of the assignment)
+__fish_var_event() { __fish_ret ${3:-${__fish_rc:-0}}; __fish_fire var:$1 VARIABLE $2 $1 }
 __fish_pwd_event() { __fish_fire var:PWD VARIABLE SET PWD }
 vared() {
   (( $# == 1 )) || { builtin print -u2 -r -- "vared: Expected exactly one argument, got $#."; return 0; }
   builtin vared "$@"
 }
-fish_vi_key_bindings() { builtin bindkey -v; typeset -g fish_key_bindings=fish_vi_key_bindings; return 0 }
-fish_default_key_bindings() { builtin bindkey -e; typeset -g fish_key_bindings=fish_default_key_bindings; return 0 }
-fish_hybrid_key_bindings() { builtin bindkey -e; typeset -g fish_key_bindings=fish_hybrid_key_bindings; return 0 }
+fish_vi_key_bindings() { builtin bindkey -v; typeset -g fish_key_bindings=fish_vi_key_bindings __fish_presets_from=fish_vi_key_bindings; return 0 }
+fish_default_key_bindings() { builtin bindkey -e; typeset -g fish_key_bindings=fish_default_key_bindings __fish_presets_from=fish_default_key_bindings; return 0 }
+fish_hybrid_key_bindings() { builtin bindkey -e; typeset -g fish_key_bindings=fish_hybrid_key_bindings __fish_presets_from=fish_hybrid_key_bindings; return 0 }
+[[ -o interactive ]] && __fish_presets_from=fish_default_key_bindings
 # fish's own fish_config loads on first use; this stands in when no fish is installed
 __fish_status_file get-file functions/fish_config.fish >/dev/null 2>&1 || fish_config() { return 0 }
 # `complete` reached indirectly (`set c complete …; $c …`); a literal `complete`
@@ -2134,7 +2170,35 @@ command_not_found_handler() {
     __fish_ret $__fish_hs
     "$@"; return
   fi
-  __fish_error unknown "$1"; __fish_xerr=127; return 127
+  __fish_not_found "$@"
+}
+# the user's `fish_command_not_found`, when there is one, says it instead of the shell: to the
+# shell's own standard error, as every message about a command that cannot start
+__fish_not_found() {
+  local __fish_d
+  if [[ -z ${functions[fish_command_not_found]+x} && -z ${__fish_erased[fish_command_not_found]+x} ]]; then
+    for __fish_d in "${fish_function_path[@]}"; do
+      [[ $__fish_d == $__fish_data_dir/* || ! -r $__fish_d/fish_command_not_found.fish ]] && continue
+      __fish_autoload fish_command_not_found; break
+    done
+  fi
+  if [[ -n ${functions[fish_command_not_found]+x} ]]; then
+    local __fish_was=$__fish_at
+    fish_command_not_found "$@" >&$__fish_sfd 2>&$__fish_sfd
+    __fish_at=$__fish_was
+    __fish_error unknown-at
+  else
+    __fish_error unknown "$1"
+  fi
+  __fish_xerr=127; return 127
+}
+# `$1`: may a function be loaded for it? (ready.rs, for a command that is not there)
+__fish_unready() {
+  local __fish_al=$1
+  builtin shift
+  if [[ -n $__fish_al ]] && __fish_autoload_ok "$1"; then __fish_rd=0; return 0; fi
+  __fish_not_found "$@"
+  __fish_rd=127
 }
 __fish_cl_words() { (( $# )) && builtin print -rl -- "$@"; return 0 }
 # a command whose name has characters zsh's lookup takes for something else
@@ -2164,7 +2228,7 @@ source() {
   (( $# )) && builtin shift
   local __fish_srcfile=$__f
   # the block fish's error messages list, and the file the code comes from
-  local __fish_bt="source"$'\x1e'"$__fish_file"$'\x1e'"${__fish_at%% *}"$'\x1e'"$__f"${__fish_bt:+$'\x1d'$__fish_bt} __fish_file=$__f __fish_srcfn= __fish_src= __fish_xerr=0
+  local __fish_bt="source"$'\x1e'"$__fish_file"$'\x1e'"${__fish_at%% *}"$'\x1e'"$__f"${__fish_bt:+$'\x1d'$__fish_bt} __fish_file=$__f __fish_srcfn= __fish_src= __fish_xerr=0 __fish_td=$(( ${__fish_tl:-0} + 2 ))
   __fish_translate source "$__f" || return
   () { builtin eval "$__fish_tr" } "$@"
 }
@@ -2174,7 +2238,7 @@ __fish_eval_text() {
   local __fish_lp=$1
   builtin shift
   # (an error in it is shown in its own text)
-  local __fish_tr= __fish_srcfn= __fish_src="$*"
+  local __fish_tr= __fish_srcfn= __fish_src="$*" __fish_td=$(( ${__fish_tl:-0} + 1 ))
   # (the locals in view, which the code may name: emit.rs `dynamic_names`)
   __fish_translate eval "$*" "${(j: :)${(@kv)__fish_lm}}" $__fish_lp || return
   # (nothing here: the text makes a local, and the caller runs it)
@@ -2203,6 +2267,9 @@ __fish_run() {
   fi
   # (a directory alone is a `cd` to it)
   if [[ $# == 1 && $1 == (..|/*|./*|../*|~*|*/) ]] && __fish_is_dir "$1"; then cd -- "$1"; return; fi
+  # (one that is not there: reported here, in the shell itself)
+  __fish_ready "$__fish_dec" "$__fish_at" "$@" $'\x1f'
+  [[ $__fish_rd == 0 ]] || return $__fish_rd
   case $__fish_dec in
     command) __fish_ret $__fish_ds; command "$@"; return ;;
     exec) __fish_ret $__fish_ds; exec "$@"; return ;;
@@ -2259,7 +2326,8 @@ if [[ -o interactive ]]; then
   # fish_tab_title's as OSC 1; then SGR 0. Before a command ($1 = the line) a
   # written title is followed by a carriage return.
   __fish_write_title() {
-    local t w=
+    # (nothing it runs is traced, nor what the prompt runs)
+    local t w= __fish_tn=1
     if (( $+functions[fish_title] )) || __fish_autoload_ok fish_title 2>/dev/null; then
       t=${(j::)${(f)"$(fish_title ${1:+"$1"})"}}
     else
@@ -2328,7 +2396,7 @@ __fish_status_file get-file functions/fish_prompt.fish >/dev/null 2>&1 ||
   fish_prompt() { builtin print -rn -- "${USER}@${HOST%%.*} ${PWD/#$HOME/~}> " }
 __fish_prompt_render() {
   builtin setopt local_options extended_glob
-  local o
+  local o __fish_tn=1
   # the prompt reads the status and pipeline statuses of the line just run, which zsh's
   # own hooks have replaced by now: __fish_save_status kept them. (PROMPT calls this in
   # the shell, not a subshell, as fish does: the globals the prompt sets, such as

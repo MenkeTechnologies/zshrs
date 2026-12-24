@@ -250,6 +250,9 @@ impl Emitter {
         let Some((name, None)) = args.get(at).and_then(|w| self.set_target(w)) else {
             return text;
         };
+        if name == "fish_function_path" {
+            text = format!("{{ {text}; __fish_path_changed; __fish_st __fish_rc; (( $#__fish_stale )) && builtin unfunction -- \"${{__fish_stale[@]}}\"; __fish_ret $__fish_rc; }}");
+        }
         // `--path` / `--unpath` make it a path variable or not from now on; erasing it
         // drops that, and the next variable of the name goes by its name again
         if f.path || f.unpath {
@@ -262,7 +265,12 @@ impl Emitter {
         if !self.watched_vars.contains(&name) && !self.watched_vars.contains(super::emit::ANY_VARIABLE) {
             return text;
         }
-        let what = if f.erase { "ERASE" } else { "SET" };
+        // (`set` leaves `$status` alone unless a substitution in it sets one: `set_cmd`)
+        let what = match (f.erase, args.iter().any(super::emit::holds_substitution)) {
+            (true, _) => "ERASE",
+            (_, true) => "SET",
+            _ => "SET $__fish_ss",
+        };
         format!(
             "{{ {text}; __fish_st __fish_rc; (( ${{+__fish_events[var:{name}]}} )) && __fish_var_event {name} {what}; __fish_ret $__fish_rc; }}"
         )

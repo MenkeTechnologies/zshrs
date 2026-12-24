@@ -129,6 +129,14 @@ pub fn run_preexec_hook(event_src: Option<&str>) {
     if preexec_fn.is_none() && preexec_hook.is_none() {
         return;
     }
+    // `--fish`: once for a line, however many events its translation is
+    if let Some(line) = crate::extensions::emulation_startup::fish_preexec_line() {
+        if let Some(line) = line {
+            crate::ported::utils::callhookfunc("preexec", Some(&vec!["preexec".to_string(), line]), 1, std::ptr::null_mut());
+            errflag.fetch_and(!ERRFLAG_ERROR, Ordering::SeqCst);
+        }
+        return;
+    }
     let mut args: Vec<String> = Vec::new(); // c:191 newlinklist()
     args.push("preexec".to_string()); // c:192
     {
@@ -1308,6 +1316,10 @@ pub fn autoload_def_file(name: &str) -> Option<String> {
 /// the original `eno` or the `errno` from a failed open/read (c:632/634).
 #[allow(non_snake_case)]
 pub fn zexecve_recover(pth: &str, argv: &[String], eno: i32) -> Result<(String, Vec<String>), i32> {
+    // `--fish` has its own rule, and reports a refusal itself (fish/report.rs `exec_failure`)
+    if let Some(instead) = crate::fish::report::retry(pth, argv, eno) {
+        return instead;
+    }
     if eno == libc::ENOEXEC || eno == libc::ENOENT {
         // c:534
         let cpth = match std::ffi::CString::new(pth) {
@@ -7121,8 +7133,11 @@ impl ShellExecutor {
         // == ENOEXEC) ? 126 : 127);`. Emitted directly rather than through
         // `zerr`: C prints from the doomed child, so the parent's errflag is
         // never raised and the script continues.
+        if let Some(status) = crate::fish::report::exec_failure(cmd, &argv, eno) {
+            return Ok(status);
+        }
         if eno != 0 && crate::extensions::emulation_startup::fish_mode() {
-            return Ok(crate::fish::report::not_executable(eno, cmd));
+            return Ok(crate::fish::report::not_executable(eno, cmd, args));
         }
         if eno != 0 {
             eprintln!(

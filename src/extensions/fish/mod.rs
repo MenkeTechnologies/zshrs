@@ -33,15 +33,18 @@ mod read;
 mod string_args;
 pub mod jobs;
 mod function;
+pub mod ready;
 pub mod report;
 pub mod highlight;
 mod math;
 mod history;
 mod indent;
+mod key;
 pub mod set_color;
 pub mod setcmd;
 pub mod syntax;
 pub mod term;
+mod trace;
 mod ulimit;
 mod test;
 
@@ -121,6 +124,8 @@ pub fn translate(src: &str) -> Result<String, String> {
     emitter.loops = usize::from(LOOP.with(std::cell::Cell::take));
     emit::note_path_flags(src);
     emit::note_ifs(src);
+    trace::note(src);
+    emitter.trace = trace::wanted();
     // `eval` text sees the locals of the code that runs it
     let pairs = LOCALS.with(|l| l.borrow().clone());
     if !pairs.is_empty() {
@@ -249,6 +254,8 @@ thread_local! {
 pub fn register_all() {
     crate::native_cmds::register("__fish_translate", |argv| run_translate(argv));
     abbr::register_all();
+    trace::register_all();
+    ready::register_all();
     expand::register_all();
     crate::native_cmds::register("__fish_readn", |argv| read::run(argv));
     crate::native_cmds::register("__fish_free", |argv| free_params(&argv[1..]));
@@ -321,10 +328,10 @@ fn install_dirs() -> String {
         }
     }
     format!(
-        "__fish_bin_dir=('{}') __fish_data_dir=('{}') __fish_help_dir=('{}') __fish_man_dir=('{}') __fish_sysconf_dir=('{}')\n\
+        "__fish_sfd={} __fish_bin_dir=('{}') __fish_data_dir=('{}') __fish_help_dir=('{}') __fish_man_dir=('{}') __fish_sysconf_dir=('{}')\n\
          __fish_config_dir=(${{XDG_CONFIG_HOME:-$HOME/.config}}/fish) __fish_cache_dir=(${{XDG_CACHE_HOME:-$HOME/.cache}}/fish) \
          __fish_user_data_dir=(${{XDG_DATA_HOME:-$HOME/.local/share}}/fish)\n",
-        q(&bin), q(&data), q(&help), q(&man), q(&sysconf)
+        report::stderr_fd(), q(&bin), q(&data), q(&help), q(&man), q(&sysconf)
     )
 }
 

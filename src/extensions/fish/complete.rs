@@ -107,6 +107,8 @@ struct Store {
     loaded: BTreeMap<String, Loaded>,
     /// functions with no `<name>.fish` anywhere
     fn_missing: BTreeSet<String>,
+    /// The functions autoloaded, with the file of each.
+    fn_loaded: std::collections::BTreeMap<String, String>,
 }
 
 fn store() -> std::sync::MutexGuard<'static, Store> {
@@ -1979,7 +1981,23 @@ pub fn autoload_function(name: &str) -> bool {
         store().fn_missing.insert(name.to_string());
         return false;
     };
-    source_fish(&text, &origin) && crate::ported::utils::getshfunc(name).is_some()
+    let defined = source_fish(&text, &origin) && crate::ported::utils::getshfunc(name).is_some();
+    if defined {
+        store().fn_loaded.insert(name.to_string(), origin);
+    }
+    defined
+}
+
+/// `$fish_function_path` was set: the autoloaded functions that have another file now, or none, in
+/// `__fish_stale`, to be loaded again when next called.
+pub(super) fn function_path_changed() -> i32 {
+    let loaded = std::mem::take(&mut store().fn_loaded);
+    store().fn_missing.clear();
+    let (stale, kept): (Vec<_>, Vec<_>) =
+        loaded.into_iter().partition(|(name, origin)| find_script("functions", &format!("{name}.fish")).is_none_or(|(_, now)| now != *origin));
+    store().fn_loaded = kept.into_iter().collect();
+    crate::ported::params::setaparam("__fish_stale", stale.into_iter().map(|(name, _)| name).collect());
+    super::builtins::keep_statuses()
 }
 
 // ---------------------------------------------------------------------------
@@ -2238,6 +2256,23 @@ fn vendor_dirs(kind: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The files read when the shell starts: every `conf.d` snippet (the user's, the system's, then
+/// the vendors', the first of a name winning), the system's `config.fish` and the user's.
+pub(crate) fn config_files() -> Vec<std::path::PathBuf> {
+    let user = std::path::PathBuf::from(env_dir("XDG_CONFIG_HOME", ".config")).join("fish");
+    let system = std::path::PathBuf::from(fish_data().map_or("/etc/fish".to_string(), |d| d.sysconf.clone()));
+    let dirs = [user.join("conf.d"), system.join("conf.d")].into_iter().chain(vendor_dirs("conf").into_iter().map(Into::into));
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for dir in dirs {
+        let mut here: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        here.retain(|p| p.extension().is_some_and(|x| x == "fish") && !files.iter().any(|f| f.file_name() == p.file_name()));
+        here.sort();
+        files.extend(here);
+    }
+    files.extend([system.join("config.fish"), user.join("config.fish")]);
+    files
 }
 
 /// `$fish_function_path` / `$fish_complete_path` when the shell set them,

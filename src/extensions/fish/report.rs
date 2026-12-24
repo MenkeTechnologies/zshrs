@@ -101,6 +101,11 @@ fn run(argv: &[String]) -> i32 {
                 backtrace("", line, col, len, &source_line(line))
             )
         }
+        // (after a `fish_command_not_found` of the user's: only where it is)
+        "unknown-at" => {
+            let (line, col, len) = at();
+            backtrace("", line, col, len, &source_line(line))
+        }
         // `status print-stack-trace`, on stdout
         "trace" => {
             print!("{}", stack_trace());
@@ -154,21 +159,100 @@ pub fn try_target(target: &str, writes: bool) -> Option<String> {
     }
 }
 
+/// The interpreter a script's `#!` line names; `None` without one.
+fn interpreter(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path).ok()?.take(1024).read_to_end(&mut head).ok()?;
+    let line = head.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(line);
+    // (a carriage return stays: it is what is wrong with it)
+    Some(line.trim_start_matches([' ', '\t']).split([' ', '\t']).next().unwrap_or_default().to_string())
+}
+
+/// What to run instead of a file the kernel refused, under `--fish`: `sh` when its `#!` line
+/// names nothing, nothing when it names an interpreter or the file is a fish script. `None`
+/// leaves a file without the line to the shell's own rule, which is fish's too.
+pub fn retry(path: &str, argv: &[String], errno: i32) -> Option<Result<(String, Vec<String>), i32>> {
+    if !crate::extensions::emulation_startup::fish_mode() {
+        return None;
+    }
+    match interpreter(path) {
+        _ if path.ends_with(".fish") => Some(Err(errno)),
+        Some(i) if i.is_empty() => {
+            let args = ["sh", path].into_iter().map(String::from).chain(argv.iter().skip(1).cloned()).collect();
+            Some(Ok(("/bin/sh".into(), args)))
+        }
+        found => found.map(|_| Err(errno)),
+    }
+}
+
+/// `execve` gave `errno` for a file that is there and marked executable: say why, and give the
+/// status (`safe_report_exec_error`, fork_exec/postfork.rs). `None` for anything else.
+pub fn exec_failure(cmd: &str, argv: &[String], errno: i32) -> Option<i32> {
+    use std::os::unix::ffi::OsStrExt;
+    if !crate::extensions::emulation_startup::fish_mode() {
+        return None;
+    }
+    let path = if cmd.contains('/') {
+        cmd.to_string()
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(cmd)).find(|p| is_program(p))?.to_string_lossy().into_owned()
+    };
+    if !is_program(std::path::Path::new(&path)) {
+        return None;
+    }
+    let (why, status) = match errno {
+        libc::E2BIG => {
+            // SAFETY: a query without arguments
+            let limit = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+            let env: usize = std::env::vars_os().map(|(n, v)| n.as_bytes().len() + v.as_bytes().len() + 2).sum();
+            let size = env + argv.iter().map(|a| a.len() + 1).sum::<usize>();
+            let hint = if env >= limit / 2 {
+                "\nexec: Hint: Your exported variables take up over half the limit. Try erasing or unexporting variables."
+            } else {
+                ""
+            };
+            (format!("the total size of the argument list and exported variables ({size}) exceeds the OS limit of {limit}.{hint}"), 1)
+        }
+        libc::ENOEXEC => {
+            let what = if path.ends_with(".fish") {
+                "fish scripts require an interpreter directive (must start with '#!/path/to/fish')."
+            } else {
+                "Maybe the interpreter directive (#! line) is broken?"
+            };
+            shell_stderr(&format!("exec: Failed to execute process: '{path}' the file could not be run by the operating system.\nexec: {what}\n"));
+            return Some(126);
+        }
+        libc::EACCES | libc::ENOENT => {
+            let status = if errno == libc::EACCES { 126 } else { 127 };
+            match interpreter(&path).filter(|i| !i.is_empty()) {
+                Some(i) if i.ends_with('\r') => (" The file uses Windows line endings (\\r\\n). Run dos2unix or similar to fix it.".to_string(), status),
+                Some(i) if std::path::Path::new(&i).is_dir() => (format!("The file specified the interpreter '{i}', which is a directory."), status),
+                Some(i) if !is_program(std::path::Path::new(&i)) => (format!("The file specified the interpreter '{i}', which is not an executable command."), status),
+                _ if errno == libc::ENOENT => ("The file exists and is executable. Check the interpreter or linker?".to_string(), status),
+                _ => ("The file could not be accessed.".to_string(), status),
+            }
+        }
+        _ => return None,
+    };
+    shell_stderr(&format!("exec: Failed to execute process '{path}': {why}\n"));
+    Some(status)
+}
+
+fn is_program(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// A command that is there and cannot run (parse_execution.rs `handle_command_not_found`),
 /// or that the system refused to run (`exec_external_command`): fish's status for it.
-pub fn not_executable(errno: i32, cmd: &str) -> i32 {
-    if errno == libc::ENOEXEC {
-        eprintln!("exec: Failed to execute process '{cmd}':");
-        eprintln!("exec: The file is marked as an executable but could not be run by the operating system.");
-        return 126;
-    }
+pub fn not_executable(errno: i32, cmd: &str, args: &[String]) -> i32 {
     let msg = if errno == libc::ENOTDIR {
         format!("Unknown command. A component of '{cmd}' is not a directory.")
     } else if errno == libc::ENOENT {
-        shell_stderr(&{
-            let (line, col, len) = at();
-            format!("fish: Unknown command: {}\n{}", super::complete::escape(cmd), backtrace("", line, col, len, &source_line(line)))
-        });
+        let words: Vec<String> = std::iter::once(cmd.to_string()).chain(args.iter().cloned()).collect();
+        crate::ported::exec::execstring(&format!("__fish_not_found {}", super::ready::quoted(&words)), 1, 0, "fish");
         return 127;
     } else {
         format!("Unknown command. '{cmd}' exists but is not an executable file.")
@@ -204,6 +288,15 @@ pub(super) fn usage_of(cmd: &str, name: &str, msg: &str) {
 /// The shell's own standard error, kept when the shell starts (close-on-exec, so no
 /// command inherits it).
 static SHELL_STDERR: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+
+/// Its descriptor (negative when standard error is closed).
+pub(super) fn stderr_fd() -> i32 {
+    // SAFETY: duplicating a descriptor touches no memory
+    let fd = *SHELL_STDERR.get_or_init(|| unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 10) });
+    // (the shell's redirections may name it)
+    crate::ported::utils::addmodulefd(fd, crate::ported::zsh_h::FDT_EXTERNAL);
+    fd
+}
 
 /// Write an error report where fish writes one: to the shell's standard error, which
 /// the redirections of the command or block it happened in do not move
@@ -302,7 +395,7 @@ fn cd_error(argv: &[String]) -> i32 {
 }
 
 /// The text of line `line` of the source the running code was parsed from.
-fn source_line(line: usize) -> String {
+pub(super) fn source_line(line: usize) -> String {
     let nth = |src: &str, n: usize| src.split('\n').nth(n.saturating_sub(1)).unwrap_or("").to_string();
     // (a stand-in for a function of fish's says what the line is)
     let quoted = var("__fish_quoted");
@@ -409,6 +502,8 @@ pub(super) fn stack_trace() -> String {
         }
         if !file.is_empty() {
             out.push_str(&format!("\tcalled on line {line} of file {}\n", presentable(file)));
+        } else if !var("__fish_init").is_empty() {
+            out.push_str("\tcalled during startup\n");
         }
     }
     out
@@ -556,7 +651,7 @@ pub(super) fn current_line() -> String {
 
 pub fn register_all() {
     // SAFETY: fcntl on the process's own fd 2; a failure leaves -1, and reports go to fd 2
-    SHELL_STDERR.get_or_init(|| unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 10) });
+    stderr_fd();
     START_DIR.get_or_init(|| std::env::current_dir().unwrap_or_default());
     crate::native_cmds::register("__fish_cd_error", |argv| cd_error(argv));
     crate::native_cmds::register("__fish_frame", |argv| frame(argv));

@@ -4367,6 +4367,12 @@ pub fn execute(args: &mut Vec<String>, flags: u32, defpath: i32) {
             // appends " (os error N)" and keeps the capital, so `~`
             // printed `Permission denied (os error 13): /Users/wizard`
             // where zsh prints `permission denied: /Users/wizard`).
+            // !!! RUST-ONLY !!! !!! FISH-MODE GATE !!! — fish words this itself (fish/report.rs)
+            if let Some(code) = crate::fish::report::exec_failure(&arg0, &argv, lerrno) {
+                unsafe {
+                    libc::_exit(code);
+                }
+            }
             zerr(&format!(
                 "{}: {}",
                 crate::ported::utils::zsh_errno_msg(lerrno),
@@ -4478,6 +4484,12 @@ pub fn execute(args: &mut Vec<String>, flags: u32, defpath: i32) {
                     stop = true;
                 }
             }
+        }
+    }
+    // !!! RUST-ONLY !!! !!! FISH-MODE GATE !!! — fish words this itself (fish/report.rs)
+    if let Some(code) = crate::fish::report::exec_failure(&arg0, &argv, eno) {
+        unsafe {
+            libc::_exit(code);
         }
     }
     // c:871-881 — final error reporting.

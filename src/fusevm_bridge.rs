@@ -4224,6 +4224,9 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         // ENOENT → `command not found: <cmd>`. Lowercase strerror
         // first letter unless EIO. Bug #140 in docs/BUGS.md.
         let errno = err.raw_os_error().unwrap_or(libc::ENOENT);
+        if let Some(code) = crate::fish::report::exec_failure(&cmd, &[], errno) {
+            crate::atexit_teardown::exit(code);
+        }
         let has_slash = cmd.contains('/');
         if !has_slash && errno == libc::ENOENT {
             crate::ported::utils::zerr(&format!("command not found: {}", crate::ported::utils::nicedupstring(&cmd)));
@@ -19575,6 +19578,9 @@ fn exec_execute(
         }
     };
     drop(_wait_guard);
+    if let Some(status) = crate::fish::report::exec_failure(cmd, &argv, eno) {
+        return status;
+    }
     // c:871-881
     if eno != 0 {
         crate::ported::utils::zerr(&format!(
