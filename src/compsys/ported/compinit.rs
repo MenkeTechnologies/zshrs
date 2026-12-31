@@ -1301,16 +1301,12 @@ pub fn merge_bundled_registrations(tables: &mut DumpTables) -> usize {
             }
         }
         for pat in pats {
-            tables
-                .patcomps
-                .entry(pat.clone())
-                .or_insert_with(|| file.name.clone());
+            let (key, func) = pattern_entry(pat, &file.name);
+            tables.patcomps.entry(key).or_insert(func);
         }
         for pat in postpats {
-            tables
-                .postpatcomps
-                .entry(pat.clone())
-                .or_insert_with(|| file.name.clone());
+            let (key, func) = pattern_entry(pat, &file.name);
+            tables.postpatcomps.entry(key).or_insert(func);
         }
     }
     // sh:523 — every registered completer is `autoload -rUz`'d.
@@ -1608,15 +1604,22 @@ pub struct CompInitResult {
 /// - `#compdef -k style key` - key bindings
 /// - `#compdef -K widget style key` - widget key bindings
 fn parse_first_line(line: &str) -> CompFileDef {
-    let line = line.trim();
+    // sh:533 — `IFS=$' \t' read -rA _i_line`. Only space and tab separate
+    // words, so a CR stays in the last one, and separators at the end of the
+    // line leave a final EMPTY word: `#compdef foo ` registers `_comps[foo]`
+    // and `_comps[]`.
+    let is_sep = |c: char| c == ' ' || c == '\t';
+    let mut words: Vec<&str> = line.split(is_sep).filter(|w| !w.is_empty()).collect();
+    if line.ends_with(is_sep) {
+        words.push("");
+    }
+    // sh:534-536 — `_i_tag=$_i_line[1]; shift _i_line; case $_i_tag in`: the
+    // tag is a whole word, so `#compdefx` is not one.
+    let Some((&tag, parts)) = words.split_first() else {
+        return CompFileDef::None;
+    };
 
-    if let Some(rest) = line.strip_prefix("#compdef") {
-        let rest = rest.trim();
-        if rest.is_empty() {
-            return CompFileDef::None;
-        }
-
-        let parts: Vec<&str> = rest.split_whitespace().collect();
+    if tag == "#compdef" {
         if parts.is_empty() {
             return CompFileDef::None;
         }
@@ -1693,11 +1696,20 @@ fn parse_first_line(line: &str) -> CompFileDef {
                 }
             }
         }
-    } else if let Some(rest) = line.strip_prefix("#autoload") {
-        let opts: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
-        CompFileDef::Autoload(opts)
+    } else if tag == "#autoload" {
+        CompFileDef::Autoload(parts.iter().map(|s| s.to_string()).collect())
     } else {
         CompFileDef::None
+    }
+}
+
+/// sh:394-398 / sh:401-405 — the `_patcomps` / `_postpatcomps` entry one
+/// pattern word makes. `(#b)(*)=(*)` is greedy, so `pat=service` splits at the
+/// LAST `=` and the value becomes `=service=func`.
+fn pattern_entry(word: &str, func: &str) -> (String, String) {
+    match word.rsplit_once('=') {
+        Some((pat, service)) => (pat.to_string(), format!("={service}={func}")),
+        None => (word.to_string(), func.to_string()),
     }
 }
 
@@ -1756,7 +1768,7 @@ fn scan_file(path: &Path) -> Option<CompFile> {
     let body = crate::script_bytes::read_script_file(path).ok()?;
 
     // Parse first line for directive
-    let first_line = body.lines().next().unwrap_or("");
+    let first_line = body.split('\n').next().unwrap_or("");
     let def = parse_first_line(first_line);
 
     Some(CompFile {
@@ -2065,13 +2077,15 @@ pub fn compinit(fpath: &[PathBuf]) -> CompInitResult {
                         // c:compinit sh:396 — `_patcomps[$1]="$func"`. Pattern
                         // compdefs go to `_patcomps` ONLY, never `_comps`.
                         for pat in pats {
-                            result.patcomps.insert(pat.clone(), file.name.clone());
+                            let (key, func) = pattern_entry(pat, &file.name);
+                            result.patcomps.insert(key, func);
                         }
                     }
                     CompDef::PostPattern(pats) => {
                         // c:compinit sh:403 — `_postpatcomps[$1]="$func"`.
                         for pat in pats {
-                            result.postpatcomps.insert(pat.clone(), file.name.clone());
+                            let (key, func) = pattern_entry(pat, &file.name);
+                            result.postpatcomps.insert(key, func);
                         }
                     }
                     // One header feeding several tables (sh:384-420). Each
@@ -2112,10 +2126,12 @@ pub fn compinit(fpath: &[PathBuf]) -> CompInitResult {
                             }
                         }
                         for pat in patterns {
-                            result.patcomps.insert(pat.clone(), file.name.clone());
+                            let (key, func) = pattern_entry(pat, &file.name);
+                            result.patcomps.insert(key, func);
                         }
                         for pat in postpatterns {
-                            result.postpatcomps.insert(pat.clone(), file.name.clone());
+                            let (key, func) = pattern_entry(pat, &file.name);
+                            result.postpatcomps.insert(key, func);
                         }
                     }
                     CompDef::KeyBinding { style, keys } => {
@@ -3107,23 +3123,12 @@ pub fn compdef(args: &[String]) -> i32 {
                 }
                 with_state(|s| match effective_type {
                     SpecType::Pattern => {
-                        // sh:393-398 — `key=val` rewrites to `=val=func`
-                        if let Some(eq) = arg.find('=') {
-                            let key = arg[..eq].to_string();
-                            let val = arg[eq + 1..].to_string();
-                            put(&mut s.patcomps, &mut s.dirty.patcomps, key, format!("={}={}", val, func));
-                        } else {
-                            put(&mut s.patcomps, &mut s.dirty.patcomps, arg.clone(), func.clone());
-                        }
+                        let (key, entry) = pattern_entry(&arg, &func);
+                        put(&mut s.patcomps, &mut s.dirty.patcomps, key, entry);
                     }
                     SpecType::PostPattern => {
-                        if let Some(eq) = arg.find('=') {
-                            let key = arg[..eq].to_string();
-                            let val = arg[eq + 1..].to_string();
-                            put(&mut s.postpatcomps, &mut s.dirty.postpatcomps, key, format!("={}={}", val, func));
-                        } else {
-                            put(&mut s.postpatcomps, &mut s.dirty.postpatcomps, arg.clone(), func.clone());
-                        }
+                        let (key, entry) = pattern_entry(&arg, &func);
+                        put(&mut s.postpatcomps, &mut s.dirty.postpatcomps, key, entry);
                     }
                     _ => {
                         // sh:407-419  normal: cmd or cmd=svc
@@ -3298,6 +3303,37 @@ mod tests {
             ),
             "the cached body is the autoload path's lossless decode"
         );
+    }
+
+    /// sh:533 `IFS=$' \t' read -rA`: the word list zsh 5.9.3 gets from each
+    /// header, read back as the commands it registers.
+    #[test]
+    fn header_words_split_as_read_ra_splits_them() {
+        let commands = |line: &str| match parse_first_line(line) {
+            CompFileDef::CompDef(CompDef::Commands(cmds)) => cmds,
+            _ => Vec::new(),
+        };
+        assert_eq!(commands("#compdef foo  bar"), ["foo", "bar"]);
+        // Trailing separators leave one empty word, which is `_comps[]`.
+        assert_eq!(commands("#compdef foo "), ["foo", ""]);
+        assert_eq!(commands("#compdef foo \t "), ["foo", ""]);
+        // CR and VT are not in that IFS.
+        assert_eq!(commands("#compdef foo\r"), ["foo\r"]);
+        assert_eq!(commands("#compdef a\x0bb"), ["a\x0bb"]);
+        assert_eq!(commands(" #compdef foo"), ["foo"]);
+        // sh:536 compares the whole first word with the tag.
+        assert!(matches!(parse_first_line("#compdefx foo"), CompFileDef::None));
+        assert!(matches!(parse_first_line("#autoloadx"), CompFileDef::None));
+        assert!(matches!(parse_first_line("#compdef"), CompFileDef::None));
+    }
+
+    /// sh:394 / sh:401 — `(#b)(*)=(*)` is greedy, so the split is at the last `=`.
+    #[test]
+    fn pattern_words_with_a_service_split_at_the_last_equals() {
+        let entry = |w| pattern_entry(w, "_f");
+        assert_eq!(entry("x*"), ("x*".into(), "_f".into()));
+        assert_eq!(entry("x*=y"), ("x*".into(), "=y=_f".into()));
+        assert_eq!(entry("a=b=svc"), ("a=b".into(), "=svc=_f".into()));
     }
 
     #[test]

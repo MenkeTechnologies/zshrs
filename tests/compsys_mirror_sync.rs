@@ -73,3 +73,32 @@ fn dump_load_brings_the_mirror_up_to_the_running_comps() {
     assert_eq!(mirror_rows(&home), m, "dump load re-fills the mirror");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// compdump sh:44 writes `for _d_f in ${(ok)_comps}`, so a dump lists its keys
+/// in the shell's own `(ok)` order. The native writer sorted them by byte.
+#[test]
+fn explicit_dump_lists_keys_in_the_shells_ok_order() {
+    let dir = std::env::temp_dir().join(format!("zshrs-dump-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fdir = dir.join("fn");
+    std::fs::create_dir_all(&fdir).unwrap();
+    std::fs::write(fdir.join("_order"), "#compdef Zeta alpha _under -dash Mail mail a.out a_b\n").unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let dump = dir.join("dump");
+
+    let expected = zshrs(
+        &home,
+        &format!(
+            "export LC_ALL=en_US.UTF-8; fpath=({}); autoload -Uz compinit; compinit -u -d {}; \
+             for k in ${{(ok)_comps}}; do print -r -- \"${{(qq)k}} ${{(qq)_comps[$k]}}\"; done",
+            fdir.display(),
+            dump.display()
+        ),
+    );
+    let text = std::fs::read_to_string(&dump).expect("compinit -d writes the dump");
+    let _ = std::fs::remove_dir_all(&dir);
+    let body = text.split("\n_comps=(\n").nth(1).and_then(|t| t.split("\n)\n").next()).unwrap_or("");
+    assert!(expected.contains("'alpha' '_order'"), "compinit registered nothing: {expected:?}");
+    assert_eq!(body, expected.trim_end());
+}

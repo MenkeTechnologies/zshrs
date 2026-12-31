@@ -151,6 +151,8 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use super::compinit::{CompFileDef, CompInitResult};
+use crate::ported::sort::{strmetasort, zstrcmp};
+use crate::ported::zsh_h::SORTIT_ANYOLDHOW;
 
 /// Dump compinit state to `dump_path` using the upstream zsh
 /// `.zcompdump` format so a zshrs-generated dump is consumable by
@@ -557,14 +559,25 @@ fn autoload_dump_names(fpath: &[PathBuf]) -> Vec<String> {
             .collect(),
         Err(_) => return Vec::new(),
     };
-    defined.sort(); // sh:108 `${(o…)…}`
+    // sh:108 — each directory's glob is ordered by `zstrcmp` (glob.c:945),
+    // the locale's collation, not by byte value.
+    strmetasort(&mut defined, SORTIT_ANYOLDHOW as u32, None);
     let mut out = Vec::new();
     for dir in fpath {
-        for name in &defined {
-            if dir.join(name).is_file() {
-                out.push(name.clone()); // sh:108 `(N:t)`
-            }
-        }
+        // The glob matches the names `readdir` returns. Asking the
+        // filesystem for `dir/_CAT` instead finds `_cat` where names are
+        // case-insensitive (the macOS default) and lists it twice.
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let present: std::collections::HashSet<std::ffi::OsString> =
+            entries.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        out.extend(
+            defined
+                .iter()
+                .filter(|name| present.contains(std::ffi::OsStr::new(name.as_str())))
+                .cloned(),
+        ); // sh:108 `(N:t)`
     }
     out
 }
@@ -639,7 +652,11 @@ pub fn compdump_live(
             writeln!(file)?;
             writeln!(file, "{}=(", name)?;
             let mut sorted: Vec<(&String, &String)> = entries.iter().collect();
-            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            // sh:44 `${(ok)_comps}` — `(o)` orders by the locale's collation.
+            // An empty key is dropped, because that expansion is unquoted;
+            // sh:68 quotes the `_compautos` one, which keeps it.
+            sorted.retain(|(k, _)| !k.is_empty() || name == "_compautos");
+            sorted.sort_by(|a, b| zstrcmp(a.0, b.0, SORTIT_ANYOLDHOW as u32));
             for (k, v) in sorted {
                 writeln!(file, "{} {}", qq(k), qq(v))?; // sh:45
             }
@@ -687,7 +704,7 @@ pub fn compdump_live(
         // sh:127-130 — one `autoload -Uz <opts> <name>` per `_compautos`
         // entry, in `${(ok@)}` order.
         let mut compautos_sorted: Vec<(&String, &String)> = tables.compautos.iter().collect();
-        compautos_sorted.sort_by(|a, b| a.0.cmp(b.0));
+        compautos_sorted.sort_by(|a, b| zstrcmp(a.0, b.0, SORTIT_ANYOLDHOW as u32));
         for (name, opts) in compautos_sorted {
             writeln!(file, "autoload -Uz {} {}", opts, name)?; // sh:129
         }
@@ -966,5 +983,21 @@ mod tests {
             .collect();
         assert!(stray.is_empty(), "temp file leaked: {:?}", stray);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// sh:108's glob matches directory entries by their exact name. On a
+    /// case-insensitive filesystem a stat of `_zzCASE` finds `_zzcase`, which
+    /// put every completer with a case twin in the autoload list twice.
+    #[test]
+    fn autoload_names_match_directory_entries_exactly() {
+        let dir = std::env::temp_dir().join(format!("zshrs-dump-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("_zzcase"), "#compdef zzcase\n").unwrap();
+        super::super::compinit::register_autoload_stubs(["_zzcase", "_zzCASE"]);
+
+        let names = autoload_dump_names(&[dir.clone()]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(names, ["_zzcase"]);
     }
 }
