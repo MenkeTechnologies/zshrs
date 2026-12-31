@@ -62569,3 +62569,28 @@ less teardown that frees memory, so the window is far smaller.
 While the shell is exiting, `zhandler` queues a signal instead of
 dispatching it, as it already does for a busy allocator or job table.
 Measured in the same container afterwards: 0 hangs in 600 runs.
+
+## #1220 — a `return` run by `eval` in a condition, an `&&`/`||` list or after `!` does not leave the function
+
+**Status:** open. Found by a `--fish` probe; the engine does it under `--zsh` too.
+
+```
+a(){ if eval 'return 4'; then :; fi; echo no; }; a; echo $?
+```
+
+zsh 5.9.2 prints `4`. zshrs prints `no` and `0`. The same goes for
+`if { eval 'return 4'; }`, `eval 'return 4' && :`, `eval 'return 4' || :` and
+`! eval 'return 4'` (each goes on to the next command), and for
+`while eval 'return 4'; do :; done`. `if return 4` and a plain
+`eval 'return 4'` are right.
+
+## #1221 — `--fish`: a local made by `eval` is lost behind a block's exported local, and an exported global shows through an unexported local
+
+**Status:** open. Found by `parity-fuzz --shell fish --count 3000 --seed 600000`
+(seeds 601251 and 601671).
+
+- After `eval 'set -l n 8'`, a block with `set -lx n 1` ends with `$n` unset
+  (fish: `8`). The local is known only at run time, and the end of the block
+  puts back what the translator knows.
+- `set -l v 1; set -gx v 2; sh -c 'echo "[$v]"'` prints `[2]`. fish prints `[]`:
+  the unexported local hides the global from commands.

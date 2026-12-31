@@ -257,7 +257,12 @@ impl Emitter {
         // drops that, and the next variable of the name goes by its name again
         if f.path || f.unpath {
             let kind = if f.path { ":" } else { "' '" };
-            text = format!("{text}; __fish_pathvars[{name}]={kind}");
+            // (the flag is the variable's, not the name's: a local in view keeps its own)
+            let keep = match self.local_of(&name).filter(|_| f.global && !f.local) {
+                Some(l) => format!("(( ${{+__fish_pathvars[{l}]}} )) || __fish_pathvars[{l}]=${{__fish_pathvars[{name}]-{}}}; ", if super::emit::is_auto_pathvar(&name) { ":" } else { "' '" }),
+                None => String::new(),
+            };
+            text = format!("{text}; {keep}__fish_pathvars[{name}]={kind}");
         } else if f.erase && super::emit::path_flags_seen() {
             let z = self.zn(&name);
             text = format!("{{ {text}; __fish_st __fish_rc; (( ${{+{z}}} )) || builtin unset '__fish_pathvars[{name}]'; __fish_ret $__fish_rc; }}");
@@ -306,7 +311,7 @@ impl Emitter {
             return format!("__fish_set_dynamic ${{${{__fish_at::={}}}:+}} {}", self.set_at, all.join(" "));
         };
         // fish variable names are letters, digits and underscores
-        if !f.query && !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !f.query && (name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')) {
             return self.set_usage(&format!("{name}: invalid variable name. See `help language#shell-variable-and-function-names`"));
         }
         if super::emit::READ_ONLY.contains(&name.as_str()) && !f.query && !f.list && !f.show && !f.names {
@@ -350,10 +355,15 @@ impl Emitter {
                         let show = |z: &str| format!("__fish_set_show {z} {}", squote(&n));
                         // a local and the global it hides are both described, local first
                         // (`show`, builtins/set.rs:683)
-                        match self.local_of(&n).filter(|l| *l != global && !self.auto_locals.contains(l)) {
+                        match self.local_of(&n).filter(|l| (*l != global || self.export_slot(&n).is_some()) && !self.auto_locals.contains(l)) {
                             // (an exported local hides the global from the engine too)
-                            Some(l) if l.starts_with("__fx_") => format!("{} local", show(&l)),
+                            Some(l) if l.starts_with("__fx_") => match self.global_slot(&n) {
+                                Some(slot) => format!("{} local; __fish_lx_show {slot} {}", show(&l), squote(&n)),
+                                None => format!("{} local", show(&l)),
+                            },
+
                             Some(l) => format!("{{ {}; __fish_rc=$?; {} && __fish_rc=0; __fish_ret $__fish_rc; }}", show(&l), show(&global)),
+                            None if self.fn_depth == 0 && super::emit::is_top_local_export(&n) => format!("{} local", show(&global)),
                             None => show(&self.zn(&n)),
                         }
                     })
@@ -396,9 +406,11 @@ impl Emitter {
                     continue;
                 }
                 let t = match n.as_str() {
+                    // (the global a block's exported local hides is in its slot)
+                    _ if f.global && !f.local && self.global_slot(&n).is_some() => format!("${{#${{{}[1]#U}}}}", self.global_slot(&n).unwrap_or_default()),
                     "argv" => "1".to_string(),
                     // fish's own variables, which no zsh parameter stands for (`_` is not set)
-                    "_" => "0".to_string(),
+                    "_" | "" => "0".to_string(),
                     // `-l` asks for a local: a name that resolves to the plain global is local only when a function declared it
                     "status" | "status_generation" | "fish_killring" | "fish_bind_mode" | "history" | "pipestatus" | "hostname" | "fish_pid" | "COLUMNS"
                     | "LINES" | "EUID"
@@ -481,11 +493,12 @@ impl Emitter {
         }
 
         if f.unexport {
-            let unexport = self.unexport(&name, &z, &f);
-            let text = self.store(&name, z, values, list, &f);
+            let hidden = f.global && !f.local && self.global_slot(&name).is_some();
+            let unexport = if hidden { String::new() } else { self.unexport(&name, &z, &f) };
+            let text = self.store(&name, z, list, &f);
             return format!("{unexport}{text}");
         }
-        self.store(&name, z, values, list, &f)
+        self.store(&name, z, list, &f)
     }
 
     /// `set -u NAME …`: takes the parameter children see out of the environment, ahead of
@@ -494,25 +507,41 @@ impl Emitter {
         let tied = format!("__fx_{name}");
         let local = if f.global && !f.local { None } else { self.local_of(name) };
         match local {
-            Some(l) if l == tied && self.in_local_scope() => format!("typeset +x {name}; "),
+            Some(l) if l == tied && self.in_local_scope() && self.export_slot(name).is_none() => format!("typeset +x {name}; "),
             Some(l) if l != tied => String::new(),
-            _ if f.local && self.in_local_scope() => String::new(),
+            _ if f.local && self.in_local_scope() && self.export_slot(name).is_none() => String::new(),
             _ if z == tied || matches!(name, "PATH" | "CDPATH" | "MANPATH") => format!("typeset -g +x {name}; "),
             _ => format!("typeset -g +x {z}; "),
         }
     }
 
     /// The assignment of `set NAME value…`, to the scope the flags ask for.
-    fn store(&mut self, name: &str, mut z: String, values: &[Word], list: String, f: &SetFlags) -> String {
+    fn store(&mut self, name: &str, mut z: String, list: String, f: &SetFlags) -> String {
         // `-g` (and `-U`) write the global even where a local of that name is in view,
         // which keeps hiding it (`EnvStackImpl::set`, env/impl/environment.rs:660)
         let global_only = f.global && !f.local;
+        // the global a block's exported local hides is in its slot until the block ends
+        if let Some(slot) = self.global_slot(name).filter(|_| global_only) {
+            let shown = self.zn(name);
+            let old = format!("${{{shown}+\"${{{shown}[@]}}\"}}");
+            let items = match (f.append, f.prepend) {
+                (true, _) => format!("{old} {list}"),
+                (_, true) => format!("{list} {old}"),
+                _ => list,
+            };
+            if f.export {
+                super::emit::note_exported(name);
+            }
+            let kind = if f.export { "T" } else if Self::global_of(name).starts_with("__fx_") { "F" } else if Self::global_of(name).starts_with("_fish_v_") { "V" } else { "A" };
+            let exported = if f.export { "exported" } else if f.unexport { "unexported" } else { "''" };
+            return format!("__fish_lx_global {slot} {kind} {exported} {items}");
+        }
         if global_only {
             z = Self::global_of(name);
         }
         // (`--path` / `--unpath` on an exported list keeps it exported, joined anew)
         if f.export || (!f.unexport && (f.path || f.unpath) && z.starts_with("__fx_")) {
-            return self.set_export(name, &z, values, &list, (f.local, f.append, f.prepend), Self::path_flag(f));
+            return self.set_export(name, &z, &list, f);
         }
         // `-a` / `-p` start from the value `$x` shows, whatever scope it is in, and store
         // the result in the scope asked for (`new_var_values`, builtins/set.rs:852)
@@ -778,6 +807,12 @@ impl Emitter {
             return if idx.is_some() { "__fish_ret 1" } else { "__fish_ret 4" }.into();
         };
         let Some(i) = idx else {
+            if let Some(slot) = self.export_slot(name).filter(|_| local.as_deref() == Some(z.as_str())) {
+                self.unmap_local(name);
+                // (`__fish_lm` names what is in view now)
+                let names = if self.dynamic_names() { format!("; {}", self.reregister(name)) } else { String::new() };
+                return format!("if (( ${{+{z}}} )); then __fish_lx_pop {slot} {name}{names}; else __fish_ret 4; fi");
+            }
             if local.as_deref() == Some(z.as_str()) && !self.unmap_local(name) {
                 // the erase runs in a nested block or behind `and`/`or`, so whether `$x`
                 // is the next scope out afterwards is known only at run time: the local
@@ -804,8 +839,14 @@ impl Emitter {
 
     /// `set -x NAME value…`: zsh exports scalars, so the list is joined the way fish
     /// writes it into the environment.
-    fn set_export(&mut self, name: &str, z: &str, values: &[Word], list: &str, scope: (bool, bool, bool), path: Option<bool>) -> String {
-        let (local, append, prepend) = scope;
+    fn set_export(&mut self, name: &str, z: &str, list: &str, f: &SetFlags) -> String {
+        let (local, append, prepend) = (f.local, f.append, f.prepend);
+        let path = Self::path_flag(f);
+        let scope = if f.global && !local { None } else { self.export_scope(name, local) };
+        // an exported local of a block is the global parameter until the block ends, when
+        // what it was comes back: functions and commands the block runs see it, as in fish
+        let block = scope.filter(|at| !f.function && self.is_block_scope(*at));
+        let local = local || scope.is_some();
         let decl = if local && self.in_local_scope() { "local -x" } else { "typeset -gx" };
         // a path variable is exported joined with `:` (`EnvVar::delimiter`, env/var.rs:235)
         let sep = match path_kind(name, path) {
@@ -814,7 +855,7 @@ impl Emitter {
             PathKind::AtRunTime => format!("\"${{__fish_pathvars[{name}]-{}}}\"", if is_auto_pathvar(name) { ":" } else { " " }),
         };
         // (`--path` / `--unpath` on an exported list ties it again with the new separator)
-        let tie_when = if path.is_some() { "true".to_string() } else { format!("(( ! ${{+__fx_{name}}} ))") };
+        let tie_when = if path.is_some() { "true".to_string() } else { format!("[[ ${{(t){name}}} != *tied* || ${{+__fx_{name}}} == 0 ]]") };
         // `path`, `cdpath`, `manpath` are tied to their exported scalars already
         if matches!(name, "PATH" | "CDPATH" | "MANPATH") {
             let old = format!("\"${{{z}[@]}}\"");
@@ -825,7 +866,9 @@ impl Emitter {
             };
             // in a function `-l` hides the global until the function returns; the list is
             // evaluated before the declaration, so it can still read the old value
-            return if local && self.in_local_scope() {
+            return if let Some(at) = block {
+                format!("{{ _fish_x=({items}); {}{z}=(\"${{_fish_x[@]}}\"); }}", self.declare_export(name, at, None))
+            } else if local && self.in_local_scope() {
                 format!("local -a {z}=({items})")
             } else {
                 format!("{z}=({items})")
@@ -840,6 +883,20 @@ impl Emitter {
             (_, true) => format!("{list} {old}"),
             _ => list.to_string(),
         };
+        if let Some(at) = block {
+            if super::emit::ENGINE_SCALARS.contains(&name) && z == name {
+                let push = self.declare_export(name, at, None);
+                return format!("{{ {push}{}; typeset -gx {name}; }}", Self::engine_scalar(name, &items));
+            }
+            let push = self.declare_export(name, at, Some(&tied));
+            let free = free_special(name).unwrap_or_default();
+            // (functions the block calls read a reserved name from its own parameter)
+            let global = Self::global_of(name);
+            let plain = if global.starts_with("_fish_v_") { format!("; typeset -ga {global}=(\"${{_fish_x[@]}}\")") } else { String::new() };
+            return format!(
+                "{{ _fish_x=({items}); {push}if {tie_when}; then {free}builtin unset {name} {tied} 2>/dev/null; typeset -gxT {name} {tied} {sep}; else typeset -gx {name}; fi; {tied}=(\"${{_fish_x[@]}}\"){plain}; }}"
+            );
+        }
         if local && self.in_local_scope() {
             let already = self.is_mapped(name, &tied);
             let decl = if already {
@@ -855,7 +912,10 @@ impl Emitter {
             return format!("{{ {}; typeset -gx {name}; }}", Self::engine_scalar(name, &items));
         }
         super::emit::note_exported(name);
-        let free = free_special(name).unwrap_or_else(|| format!("builtin unset {name} 2>/dev/null; "));
+        if self.fn_depth == 0 {
+            super::emit::note_top_local_export(name, f.local);
+        }
+        let free = free_special(name).unwrap_or_else(|| format!("builtin unset {name} {tied} 2>/dev/null; "));
         format!(
             "{{ _fish_x=({items}); if {tie_when}; then {free}typeset -gxT {name} {tied} {sep}; else typeset -gx {name}; fi; {tied}=(\"${{_fish_x[@]}}\"); }}"
         )

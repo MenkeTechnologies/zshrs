@@ -425,31 +425,99 @@ __fish_read_set() {
 }
 
 __fish_set_show() {
-  local z=$1 n=$2 t kind=${3-global} exp=unexported cnt
-  local -a vals
-  [[ ${+parameters[$z]} == 1 ]] || return 0
-  t=${(Pt)z}
-  [[ $z == _fl* ]] && kind=local
-  [[ $t == *export* || ( $z == __fx_* && ${(Pt)n} == *export* ) ]] && exp=exported
-  if [[ $t == array* ]]; then vals=("${(@P)z}")
-  elif [[ $exp == exported ]]; then
-    if __fish_is_pathvar $n; then vals=("${(@s.:.)${(P)z}}"); else vals=("${(P)z}"); fi
-  else vals=("${(P)z}"); fi
-  local what="with ${#vals} elements" orig
-  case $n in
+  # (names of its own: the variable shown may be called anything)
+  local __fish_lz=$1 __fish_ln=$2 __fish_lt __fish_lk=${3-global} __fish_lx=${4-unexported} __fish_lo __fish_li
+  local -a __fish_lvals
+  [[ ${+parameters[$__fish_lz]} == 1 ]] || return 0
+  __fish_lt=${(Pt)__fish_lz}
+  [[ $__fish_lz == _fl* ]] && __fish_lk=local
+  [[ $__fish_lt == *export* || ( $__fish_lz == __fx_* && ${(Pt)__fish_ln} == *export* ) ]] && __fish_lx=exported
+  if [[ $__fish_lt == array* ]]; then __fish_lvals=("${(@P)__fish_lz}")
+  elif [[ $__fish_lx == exported ]] && __fish_is_pathvar $__fish_ln $__fish_lz; then __fish_lvals=("${(@s.:.)${(P)__fish_lz}}")
+  else __fish_lvals=("${(P)__fish_lz}"); fi
+  local __fish_lw="with ${#__fish_lvals} elements"
+  case $__fish_ln in
     PATH|CDPATH|MANPATH)
-      [[ ${(Pt)n} == *export* || ${(t)PATH} == *export* ]] && exp=exported
-      what="a path variable with ${#vals} elements" ;;
-    *) __fish_is_pathvar $n && what="a path variable with ${#vals} elements" ;;
+      [[ ${(Pt)__fish_ln} == *export* || ${(t)PATH} == *export* ]] && __fish_lx=exported
+      __fish_lw="a path variable with ${#__fish_lvals} elements" ;;
+    *) __fish_is_pathvar $__fish_ln $__fish_lz && __fish_lw="a path variable with ${#__fish_lvals} elements" ;;
   esac
-  case $n in
-    FISH_VERSION|PWD|SHLVL|_|fish_kill_signal|fish_killring|fish_pid|history|hostname|pipestatus|status|status_generation|version) what+=' (read-only)' ;;
+  case $__fish_ln in
+    FISH_VERSION|PWD|SHLVL|_|fish_kill_signal|fish_killring|fish_pid|history|hostname|pipestatus|status|status_generation|version) __fish_lw+=' (read-only)' ;;
   esac
-  builtin print -r -- "\$${n}: set in $kind scope, $exp, $what"
-  local i
-  for (( i = 1; i <= ${#vals}; i++ )); do __fish_show_value "${vals[i]}"; builtin print -r -- "\$${n}[$i]: |$__fish_shown|"; done
-  [[ $exp == exported ]] && orig=$(__fish_inherited $n) && __fish_show_value "$orig" && builtin print -r -- "\$${n}: originally inherited as |$__fish_shown|"
+  builtin print -r -- "\$${__fish_ln}: set in $__fish_lk scope, $__fish_lx, $__fish_lw"
+  for (( __fish_li = 1; __fish_li <= ${#__fish_lvals}; __fish_li++ )); do __fish_show_value "${__fish_lvals[__fish_li]}"; builtin print -r -- "\$${__fish_ln}[$__fish_li]: |$__fish_shown|"; done
+  [[ $__fish_lx == exported ]] && __fish_lo=$(__fish_inherited $__fish_ln) && __fish_show_value "$__fish_lo" && builtin print -r -- "\$${__fish_ln}: originally inherited as |$__fish_shown|"
   return 0
+}
+# `set -lx NAME` in a block. The array SLOT keeps what NAME was, for the end of the block:
+# U nothing, P a path list, E a parameter of the engine's, T a list tied to its exported
+# scalar, F the list of one no longer tied, A an array, V one in `_fish_v_NAME`, S a scalar; then whether it was
+# exported, and the values. A name the engine has a use for is kept in `_fish_v_NAME`.
+__fish_lx_push() {
+  local __fish_ls=$1 __fish_ln=$2 __fish_lx=unexported __fish_lf=__fx_$2
+  local __fish_lt=${(Pt)__fish_ln}
+  [[ $__fish_lt == *export* ]] && __fish_lx=exported
+  case $__fish_ln in
+    PATH|CDPATH|MANPATH) __fish_lf=${(L)__fish_ln}; set -A $__fish_ls P $__fish_lx "${(@P)__fish_lf}"; return ;;
+    HOME|TERM|COLUMNS|LINES|LANG|LC_*)
+      if [[ -n $__fish_lt ]]; then set -A $__fish_ls E $__fish_lx "${(P)__fish_ln}"; else set -A $__fish_ls U; fi
+      return ;;
+  esac
+  # (a parameter tied by the engine, `FIGNORE`, is none of fish's)
+  local __fish_lp=_fish_v_$__fish_ln
+  if [[ $__fish_lt == *tied* && ${+parameters[$__fish_lf]} == 1 ]]; then set -A $__fish_ls T $__fish_lx "${(@P)__fish_lf}"
+  elif (( ${+parameters[$__fish_lf]} )); then set -A $__fish_ls F $__fish_lx "${(@P)__fish_lf}"
+  elif (( ${+parameters[$__fish_lp]} )); then set -A $__fish_ls V unexported "${(@P)__fish_lp}"
+  elif [[ -z $__fish_lt || $__fish_lt == *special* ]]; then set -A $__fish_ls U
+  elif [[ $__fish_lt == array* ]]; then set -A $__fish_ls A $__fish_lx "${(@P)__fish_ln}"
+  else set -A $__fish_ls S $__fish_lx "${(P)__fish_ln}"
+  fi
+}
+# (does nothing for an empty SLOT: the declaration never ran, or the variable was erased)
+__fish_lx_pop() {
+  local __fish_ls=$1 __fish_ln=$2 __fish_lx=+x __fish_lp=' ' __fish_lf=__fx_$2
+  local -a __fish_lv=("${(@P)__fish_ls}")
+  (( $#__fish_lv )) || return 0
+  set -A $__fish_ls
+  [[ $__fish_lv[2] == exported ]] && __fish_lx=-x
+  case $__fish_lv[1] in
+    P) set -A ${(L)__fish_ln} "${(@)__fish_lv[3,-1]}"; return ;;
+    E) typeset -g $__fish_lx $__fish_ln="$__fish_lv[3]"; return ;;
+    T)
+      if [[ ${(Pt)__fish_ln} != *tied* ]]; then
+        __fish_is_pathvar $__fish_ln && __fish_lp=:
+        builtin unset $__fish_ln $__fish_lf 2>/dev/null
+        typeset -gxT $__fish_ln $__fish_lf $__fish_lp
+      fi
+      typeset -g $__fish_lx $__fish_ln
+      set -A $__fish_lf "${(@)__fish_lv[3,-1]}"
+      return ;;
+  esac
+  builtin unset $__fish_ln $__fish_lf _fish_v_$__fish_ln 2>/dev/null
+  case $__fish_lv[1] in
+    V) typeset -ga _fish_v_$__fish_ln; set -A _fish_v_$__fish_ln "${(@)__fish_lv[3,-1]}" ;;
+    F) typeset -ga $__fish_lf; set -A $__fish_lf "${(@)__fish_lv[3,-1]}" ;;
+    A) typeset -ga $__fish_ln; set -A $__fish_ln "${(@)__fish_lv[3,-1]}" ;;
+    S) typeset -g $__fish_lx $__fish_ln="$__fish_lv[3]" ;;
+  esac
+  return 0
+}
+# `set -g NAME` there: SLOT KIND exported|unexported|'' VALUE… (KIND for one that was unset
+# or is a list now)
+__fish_lx_global() {
+  local __fish_ls=$1 __fish_lk=$2 __fish_lx=$3
+  local -a __fish_lv=("${(@P)__fish_ls}")
+  [[ $__fish_lv[1] == [PET] && $__fish_lx != exported ]] && __fish_lk=$__fish_lv[1]
+  set -A $__fish_ls $__fish_lk ${__fish_lx:-${__fish_lv[2]:-unexported}} "${@[4,-1]}"
+}
+# `set -S NAME`: the global the block's local hides
+__fish_lx_show() {
+  local -a __fish_lv=("${(@P)1}")
+  (( $#__fish_lv > 1 )) || return 0
+  local __fish_lx=$__fish_lv[2]
+  __fish_lv=("${(@)__fish_lv[3,-1]}")
+  __fish_set_show __fish_lv $2 global $__fish_lx
 }
 # `set -S`: all of them
 __fish_set_show_all() {
@@ -523,6 +591,8 @@ __fish_accept_line() { __fish_expand_abbr 0 execute; builtin zle .accept-line }
 # ` `); otherwise the name decides (variable_should_auto_pathvar,
 # env/impl/environment.rs:46).
 __fish_is_pathvar() {
+  # (a second argument is the parameter it is in, which may have a flag of its own)
+  [[ -n $2 ]] && (( ${+__fish_pathvars[$2]} )) && { [[ ${__fish_pathvars[$2]} == : ]]; return }
   (( ${+__fish_pathvars[$1]} )) && { [[ ${__fish_pathvars[$1]} == : ]]; return }
   [[ $1 == *PATH || $1 == LANGUAGE ]]
 }

@@ -469,8 +469,8 @@ mod tests {
         let entry = "__fish_frame function f \"${(j: :)pipestatus}\" \"$@\"; local __fish_fs=$? __fish_bt=$__fish_nf __fish_file=$__fish_nfile __fish_srcfn=f __fish_xerr=0\n__fish_ret $__fish_fs\n";
         assert_eq!(t("function f\nset -l z 1\nset -g w 2\nend"), format!("function f {{\n{entry}{{ __fish_ss=$?; local -a _fl1_z=(1) && __fish_ret $__fish_ss; }}\n{{ __fish_ss=$?; typeset -ga w=(2) && __fish_ret $__fish_ss; }}\n}}\n__fish_gset[f]=1\n__fish_fnsrc[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnlines[f]='function f\nset -l z 1\nset -g w 2\nend'; __fish_fnline[f]=1; __fish_fnfile[f]=\"${{__fish_srcfile:-$__fish_file}}\"\n__fish_fndesc[f]=''\n__fish_fnshadow[f]=''\n__fish_forget_events f"));
         // an exported list stays a list: the exported scalar is tied to the array __fx_NAME
-        assert_eq!(t("set -gx E vim"), kept(&format!("{{ {}; }}", "{ _fish_x=(vim); if (( ! ${+__fx_E} )); then builtin unset E 2>/dev/null; typeset -gxT E __fx_E ' '; else typeset -gx E; fi; __fx_E=(\"${_fish_x[@]}\"); }")));
-        assert_eq!(t("set -x GOPATH a b"), kept(&format!("{{ {}; }}", "{ _fish_x=(a b); if (( ! ${+__fx_GOPATH} )); then builtin unset GOPATH 2>/dev/null; typeset -gxT GOPATH __fx_GOPATH ':'; else typeset -gx GOPATH; fi; __fx_GOPATH=(\"${_fish_x[@]}\"); }")));
+        assert_eq!(t("set -gx E vim"), kept(&format!("{{ {}; }}", "{ _fish_x=(vim); if [[ ${(t)E} != *tied* || ${+__fx_E} == 0 ]]; then builtin unset E __fx_E 2>/dev/null; typeset -gxT E __fx_E ' '; else typeset -gx E; fi; __fx_E=(\"${_fish_x[@]}\"); }")));
+        assert_eq!(t("set -x GOPATH a b"), kept(&format!("{{ {}; }}", "{ _fish_x=(a b); if [[ ${(t)GOPATH} != *tied* || ${+__fx_GOPATH} == 0 ]]; then builtin unset GOPATH __fx_GOPATH 2>/dev/null; typeset -gxT GOPATH __fx_GOPATH ':'; else typeset -gx GOPATH; fi; __fx_GOPATH=(\"${_fish_x[@]}\"); }")));
     }
 
     #[test]

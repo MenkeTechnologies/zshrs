@@ -154,6 +154,10 @@ pub struct Emitter {
     pub(super) eval_locals: bool,
     /// The loops around, up to the function's body.
     pub(super) loops: usize,
+    /// In the condition of an `if` or `while`: what a `return` there gives. The statement
+    /// takes no branch and leaves its own status, whatever `return` was given. `!` after a
+    /// `not`, which inverts what it was given.
+    cond_status: Option<String>,
     /// How many of the open scopes are substitutions', which are no blocks.
     subst_frames: usize,
     /// An `eval` was emitted: a name that is no local here may be one it made.
@@ -179,12 +183,18 @@ pub struct Emitter {
 struct Frame {
     vars: std::collections::HashMap<String, String>,
     barrier: bool,
+    /// The scope of `NAME=value` in front of a command: a zsh function of its own, whose
+    /// `local`s end with it.
+    anon: bool,
     /// The function body names variables at run time (`set $name`, `$$name`, `eval`):
     /// its locals are recorded in `__fish_lm` (see `Emitter::dynamic_names`).
     plain: bool,
     /// A function body: fish's function scope, where `set -f` and a `set` of a name
     /// that is neither local nor global put the variable.
     func: bool,
+    /// The block's exported locals: the fish name and the parameter that keeps what the
+    /// name was, put back when the block ends (`__fish_lx_push`, preamble.zsh).
+    exports: Vec<(String, String)>,
     /// Declarations the function body starts with (see `function_auto_local`).
     entry: Vec<String>,
 }
@@ -204,6 +214,22 @@ thread_local! {
     /// array cannot be exported. Kept across translations like [`TOP_LOCALS`].
     static TOP_EXPORTED: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+thread_local! {
+    /// Names exported with `set -lx` outside blocks and functions: locals of the script,
+    /// which `set -S` says.
+    static TOP_LOCAL_EXPORTS: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Remember whether the script's own `name` is an exported local.
+pub(super) fn note_top_local_export(name: &str, local: bool) {
+    TOP_LOCAL_EXPORTS.with(|t| if local { t.borrow_mut().insert(name.to_string()) } else { t.borrow_mut().remove(name) });
+}
+
+pub(super) fn is_top_local_export(name: &str) -> bool {
+    TOP_LOCAL_EXPORTS.with(|t| t.borrow().contains(name))
 }
 
 /// Remember that `name` is an exported list from now on.
@@ -554,6 +580,81 @@ impl Emitter {
         self.scopes.last().is_some_and(|f| f.vars.get(name).is_some_and(|m| m == to))
     }
 
+    /// The status a `return` of `given` leaves here (see `cond_status`).
+    fn return_status(&self, given: &str) -> String {
+        match self.cond_status.as_deref() {
+            None => given.to_string(),
+            Some("!") => format!("$(( ! {given} ))"),
+            // (a failed condition gives back what the loop had; a true one is 0)
+            Some(kept) if kept != "0" => format!("$(( {given} ? {kept} : 0 ))"),
+            Some(s) => s.to_string(),
+        }
+    }
+
+    /// The slot that has the global `name`, when a block's exported local hides it: the
+    /// outermost block's.
+    pub(super) fn global_slot(&self, name: &str) -> Option<String> {
+        self.export_slot(name)?;
+        let from = self.scopes.iter().rposition(|f| f.barrier).unwrap_or(0);
+        self.scopes[from..].iter().find_map(|f| f.exports.iter().find(|(n, _)| n == name)).map(|(_, slot)| slot.clone())
+    }
+
+    /// The slot of `name` when what is in view is a block's exported local.
+    pub(super) fn export_slot(&self, name: &str) -> Option<String> {
+        for f in self.scopes.iter().rev() {
+            if let Some((_, slot)) = f.exports.iter().find(|(n, _)| n == name) {
+                return Some(slot.clone());
+            }
+            if f.barrier || f.vars.contains_key(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The scope an exported local of `name` goes in: the innermost for `set -lx`, the one
+    /// that has the local for a `set -x` of it.
+    pub(super) fn export_scope(&self, name: &str, local: bool) -> Option<usize> {
+        if local {
+            return self.scopes.len().checked_sub(1);
+        }
+        let from = self.scopes.iter().rposition(|f| f.barrier).unwrap_or(0);
+        (from..self.scopes.len()).rev().find(|i| self.scopes[*i].vars.contains_key(name))
+    }
+
+    /// Is the scope a block, and not a function's body?
+    pub(super) fn is_block_scope(&self, at: usize) -> bool {
+        !self.scopes[at].barrier && !self.scopes[at].anon
+    }
+
+    /// Declare `name` an exported local of the block `at`: what must run ahead of the
+    /// assignment. `to` is the parameter it is read from, unless it keeps its own name.
+    pub(super) fn declare_export(&mut self, name: &str, at: usize, to: Option<&str>) -> String {
+        if self.scopes[at].exports.iter().any(|(n, _)| n == name) {
+            return String::new();
+        }
+        self.local_id += 1;
+        let slot = format!("__fxs{}", self.local_id);
+        let outer = self.zn(name);
+        self.scopes[at].exports.push((name.to_string(), slot.clone()));
+        if let Some(to) = to {
+            self.scopes[at].vars.insert(name.to_string(), to.to_string());
+            self.register(name, to);
+        }
+        // (a slot of the function's own: it may call itself)
+        let decl = if self.in_local_scope() { "local -a" } else { "typeset -ga" };
+        let push = format!("{decl} {slot}=(); __fish_lx_push {slot} {name}");
+        if !self.guarded {
+            return format!("{push}; ");
+        }
+        // when the declaration is skipped, `$x` still reads what was in view
+        self.pre_chain.push(match to {
+            Some(to) if to != outer => format!("__fish_st __fish_rc; {push}; (( ${{+{outer}}} )) && typeset -ga {to}=(\"${{{outer}[@]}}\"); __fish_ret $__fish_rc"),
+            _ => format!("__fish_st __fish_rc; {push}; __fish_ret $__fish_rc"),
+        });
+        String::new()
+    }
+
     /// Make `name` refer to the zsh parameter `to` in the innermost scope.
     pub(super) fn map_local(&mut self, name: &str, to: &str) {
         if let Some(f) = self.scopes.last_mut() {
@@ -660,8 +761,22 @@ impl Emitter {
             let mut names: Vec<&String> = frame.vars.keys().collect();
             names.sort();
             let restore: Vec<String> = names.into_iter().map(|n| self.reregister(n)).collect();
-            // (keeping the block's status)
-            t.push_str(&format!("\n__fish_st __fish_bs; {}; __fish_ret $__fish_bs", restore.join("; ")));
+            // (keeping the block's status, and `$pipestatus` where it is read)
+            t.push_str(&if self.pipes {
+                format!("\n__fish_bp=($? \"${{pipestatus[@]}}\"); {}; __fish_ret_pipeline -s \"${{__fish_bp[@]}}\"", restore.join("; "))
+            } else {
+                format!("\n__fish_st __fish_bs; {}; __fish_ret $__fish_bs", restore.join("; "))
+            });
+        }
+        if !frame.exports.is_empty() {
+            let pops: Vec<String> = frame.exports.iter().rev().map(|(n, slot)| format!("__fish_lx_pop {slot} {n}")).collect();
+            let pops = pops.join("; ");
+            // (`always`: `break`, `continue` and `return` leave the block too)
+            t = if self.pipes {
+                format!("{{ {t}\n__fish_lp=($? \"${{pipestatus[@]}}\"); }} always {{ {pops}; }}; __fish_ret_pipeline -s \"${{__fish_lp[@]}}\"")
+            } else {
+                format!("{{ {t}\n}} always {{ {pops}; }}")
+            };
         }
         self.track_ran = track;
         if t.trim().is_empty() {
@@ -772,6 +887,10 @@ impl Emitter {
         let mut stages = Vec::new();
         // `not` inverts a status, but 127 (command not found) stays 127 in fish
         let wrap_not = j.negate && !j.bg;
+        let inverts = wrap_not && self.cond_status.is_none();
+        if inverts {
+            self.cond_status = Some("!".into());
+        }
         if j.negate && !wrap_not {
             out.push_str("! ");
         }
@@ -818,6 +937,9 @@ impl Emitter {
                     q = quote_lit(name)
                 );
             }
+        }
+        if inverts {
+            self.cond_status = None;
         }
         // a builtin that writes to a pipe nobody reads any more is not ended by it, as a
         // command is, and gives 0
@@ -1099,7 +1221,12 @@ impl Emitter {
                     if n > 0 && self.trace {
                         out.push_str(&format!("{}\n", self.traced("else if")));
                     }
+                    let first = self.cond_status.is_none();
+                    self.cond_status.get_or_insert_with(|| "0".into());
                     out.push_str(&self.cond(cond));
+                    if first {
+                        self.cond_status = None;
+                    }
                     out.push_str("\nthen\n");
                     out.push_str(&self.body(body));
                 }
@@ -1115,10 +1242,27 @@ impl Emitter {
             }
             Cmd::While { cond, body, redirs } => {
                 let release = self.loop_release(body);
+                let mut before = String::new();
                 // (a `break` in the condition is the enclosing loop's)
-                let cond = self.cond(cond);
+                let cond = if self.cond_status.is_some() {
+                    self.cond(cond)
+                } else {
+                    // (0 before the first turn, then the status of the body's last command)
+                    self.hoist_id += 1;
+                    let kept = format!("__fish_ws{}", self.hoist_id);
+                    self.cond_status = Some(kept.clone());
+                    let text = self.cond(cond);
+                    self.cond_status = None;
+                    if text.contains(&kept) {
+                        before = format!("__fish_ret $? ${{${{{kept}::=-1}}:+}}\n");
+                        format!("{{ __fish_wn=$?; {kept}=$(( {kept} < 0 ? 0 : __fish_wn )); __fish_ret $__fish_wn; {text}\n}}")
+                    } else {
+                        text
+                    }
+                };
                 self.loops += 1;
                 let text = format!("while {cond}\ndo\n{release}{}\ndone", self.body(body));
+                let text = if before.is_empty() { text } else { format!("{{ {before}{text}\n}}") };
                 self.loops -= 1;
                 self.with_redirs(&text, redirs)
             }
@@ -1264,7 +1408,7 @@ impl Emitter {
                 // the assignments live for the duration of the compound command
                 let vars: Vec<String> = assigns.iter().filter_map(|w| self.assignment(w)).collect();
                 self.fn_depth += 1;
-                self.scopes.push(Frame::default());
+                self.scopes.push(Frame { anon: true, ..Frame::default() });
                 let text = self.cmd(inner);
                 self.scopes.pop();
                 self.fn_depth -= 1;
@@ -1304,6 +1448,8 @@ impl Emitter {
                 let lit = |c: char| match c {
                     c if c.is_ascii_alphanumeric() || c == '_' => c.to_string(),
                     c if (c as u32) < 0x20 => format!("$'\\x{:02x}'", c as u32),
+                    // (zsh drops an escaped blank at the end of a pattern)
+                    ' ' => "' '".to_string(),
                     c => format!("\\{c}"),
                 };
                 let mut out = String::new();
@@ -1373,6 +1519,7 @@ impl Emitter {
         self.fn_depth += 1;
         let outer_eval = std::mem::take(&mut self.after_eval);
         let outer_loops = std::mem::take(&mut self.loops);
+        let outer_cond = self.cond_status.take();
         let outer_trace = (std::mem::take(&mut self.trace_depth), std::mem::take(&mut self.trace_open));
         // the body is the function's own scope: its locals are `local`, under names no
         // function it calls can see
@@ -1457,6 +1604,7 @@ impl Emitter {
         self.fn_depth -= 1;
         self.after_eval = outer_eval;
         self.loops = outer_loops;
+        self.cond_status = outer_cond;
         (self.trace_depth, self.trace_open) = outer_trace;
         let mut out = format!("function {q} {{\n{inner}\n}}");
         // what `functions NAME`, `type` and `funcsave` show: the definition as written, with
@@ -1654,7 +1802,7 @@ impl Emitter {
             };
             self.fn_depth += 1;
             self.trace_depth += 1;
-            self.scopes.push(Frame::default());
+            self.scopes.push(Frame { anon: true, ..Frame::default() });
             let sets: Vec<String> = words[..n]
                 .iter()
                 .filter_map(Self::assignment_parts)
@@ -1845,14 +1993,16 @@ impl Emitter {
             Some(t @ ("return" | "exit")) if !(rest.len() == 1 || rest.len() == 2 && rest[1].text().is_some_and(|a| a.parse::<u8>().is_ok())) => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
                 let leave = if t == "exit" && !(super::source_mode() && self.fn_depth == 0) { "exit" } else { "return" };
+                let status = if t == "return" { self.return_status("$__fish_rv") } else { "$__fish_rv".into() };
                 format!(
-                    "{{ __fish_ret $? ${{${{__fish_at::={} {} {}}}:+}}; __fish_retarg {t} {}; }} && {{ if [[ $__fish_rv == help ]]; then __fish_print_help {t}; else {leave} $__fish_rv; fi; }}",
+                    "{{ __fish_ret $? ${{${{__fish_at::={} {} {}}}:+}}; __fish_retarg {t} {}; }} && {{ if [[ $__fish_rv == help ]]; then __fish_print_help {t}; else {leave} {status}; fi; }}",
                     at.line,
                     at.col,
                     at.len,
                     all.join(" ")
                 )
             }
+            Some("return") if self.cond_status.is_some() => format!("return {}", self.return_status(&rest.get(1).and_then(Word::text).unwrap_or("$?".into()))),
             Some("alias") => self.alias_cmd(&rest[1..]),
             Some("abbr") => {
                 let all: Vec<String> = rest[1..].iter().map(|w| self.word_list(w)).collect();
@@ -2275,7 +2425,9 @@ impl Emitter {
         let entry = std::mem::replace(&mut self.entry_pending, true);
         self.subst_frames += 1;
         let open = std::mem::take(&mut self.trace_open);
+        let outer_cond = self.cond_status.take();
         let inner = self.body(s);
+        self.cond_status = outer_cond;
         self.trace_open = open;
         self.subst_frames -= 1;
         self.entry_pending = entry;
@@ -2474,7 +2626,7 @@ impl Emitter {
                 self.hoist_id += 1;
                 let sep = format!("__fc{}", self.hoist_id);
                 let auto = if is_auto_pathvar(name) { ":" } else { " " };
-                self.hoists.push(format!("{sep}=\"${{__fish_pathvars[{name}]-{auto}}}\""));
+                self.hoists.push(format!("{sep}=\"${{__fish_pathvars[{z}]-${{__fish_pathvars[{name}]-{auto}}}}}\"", z = self.zn(name)));
                 format!("pj:${sep}:")
             }
         }
