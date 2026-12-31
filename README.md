@@ -1089,6 +1089,11 @@ implements (POSIX, ksh, or bash). CI runs it against the zsh-referenced legs wit
 empty baseline; the real-shell legs are run by hand because their references differ
 by version between machines.
 
+`--shell fish` has a grammar of its own and ignores `--mode`: `set` scopes and list
+indexing, `string`, `math`, `path`, `argparse`, `read`, events, `abbr`, `alias`,
+`eval`/`source`, redirections, function introspection and the status rules of blocks
+and loops. The reference is the installed `fish --no-config`; it is run by hand too.
+
 | | zsh oracle | emulation targets |
 |---|---|---|
 | Cases | 22,500 (75 modes) | 2,100 (7 shells) |
