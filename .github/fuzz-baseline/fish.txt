@@ -1,0 +1,5 @@
+# parity-fuzz --shell fish baseline: normalized signatures of KNOWN gaps.
+# A divergence whose signature is here is allowed; a NEW one fails CI.
+# Empty on purpose: the target is clean against the fish release CI pins, so any
+# divergence is a regression.
+# Regenerate: parity-fuzz --shell fish --count N --verify 3  (copy NEW-signature lines).
