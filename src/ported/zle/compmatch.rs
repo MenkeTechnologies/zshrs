@@ -3316,8 +3316,13 @@ pub fn bld_line(
 
     // c:1745-1762 — convert `word` to an array of (wide) chars so we
     // can index it from either end.
-    let wordchars: Vec<u32> = word.chars().map(|c| c as u32).collect();
     let wlen0 = wlen.max(0) as usize;
+    let mut wordchars: Vec<u32> = word.chars().map(|c| c as u32).collect();
+    // `for (l = wlen, wordcp = wordchars; l; l--)` fills exactly `wlen` slots,
+    // and callers pass a BYTE length, so past a multibyte word it stores the
+    // terminating NUL. Leaving those slots out gave `pattern_match_restrict`
+    // an empty word, which it accepts, where C's NUL is rejected.
+    wordchars.resize(wlen0, 0);
 
     // Links a slice of genpatarr entries into a throwaway Cpattern
     // chain, so `pattern_match_restrict` can walk it via `->next`
@@ -3973,10 +3978,15 @@ pub fn join_sub(
 
                 if t != 0 {
                     // c:2258
+                    // c:2265 — the other string goes in from its START with its
+                    // full length (`t ? nw - (sfx ? nl : 0) : str`), because
+                    // bld_line counts back from `word + wlen` itself. Handing it
+                    // the `wlen`-character tail with the full length made it read
+                    // past the end: `-xy` completed to `aB-xy` (workers/55140).
                     let (mw_slice, other_slice, other_len) = if t == 1 {
-                        (ow_slice, nw_slice, nl)
+                        (ow_slice, nw.as_str(), nl)
                     } else {
-                        (nw_slice, ow_slice, ol)
+                        (nw_slice, ow, ol)
                     };
                     // c:2265-2272 — `mw` is the string that matched the word
                     // pattern (`ow` when `t`, else `nw`), and it is what C
@@ -5916,6 +5926,39 @@ mod tests {
         let n = bld_line(&m, &mut line, "", "abc", 1, 0);
         assert_eq!(n, 1);
         assert_eq!(line, vec!['a'], "CPAT_ANY copies the word char");
+    }
+
+    /// c:2255-2285 with `sfx` set: a line both strings match is only built
+    /// when they do end alike. `cat -xy` on `ab-xyFOO ac-xyBAR` under
+    /// `m:{a-zA-Z}={A-Za-z} l:|=*` completed to `aB-xy` (workers/55140), and
+    /// `-` on `q-a ä-a` to `Q-`, because bld_line ran out of word characters
+    /// and accepted.
+    #[test]
+    fn join_sub_suffix_does_not_join_different_characters() {
+        let _g = crate::test_util::global_state_lock();
+        let _g = zle_test_setup();
+        let bm = crate::ported::zle::compcore::bmatchers.get_or_init(|| Mutex::new(None));
+        *bm.lock().unwrap() = None;
+        let m = crate::ported::zle::complete::parse_cmatcher("test", "m:{a-zA-Z}={A-Za-z}");
+        add_bmatchers(m.as_deref());
+
+        let mut join = |old: &str, new: &str| {
+            let mut md = cmdata {
+                str: new.to_string(),
+                len: new.len() as i32,
+                ..Default::default()
+            };
+            let mut mlen = 0;
+            join_sub(&mut md, old, old.len() as i32, &mut mlen, 1, 1).is_some()
+        };
+        let different = join("ab", "ac");
+        let multibyte = join("q", "ä");
+        let case_twin = join("ab", "aB");
+        *bm.lock().unwrap() = None;
+
+        assert!(!different, "`b` and `c` are not a case pair");
+        assert!(!multibyte, "`q` and `ä` are not a case pair");
+        assert!(case_twin, "`b` and `B` are");
     }
 
     /// c:569-590 — match_str exact-char skip fast path: when `l` and
