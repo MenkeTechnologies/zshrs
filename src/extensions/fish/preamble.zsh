@@ -430,7 +430,7 @@ __fish_set_show() {
   [[ ${+parameters[$z]} == 1 ]] || return 0
   t=${(Pt)z}
   [[ $z == _fl* ]] && kind=local
-  [[ $t == *export* || $z == __fx_* ]] && exp=exported
+  [[ $t == *export* || ( $z == __fx_* && ${(Pt)n} == *export* ) ]] && exp=exported
   if [[ $t == array* ]]; then vals=("${(@P)z}")
   elif [[ $exp == exported ]]; then
     if __fish_is_pathvar $n; then vals=("${(@s.:.)${(P)z}}"); else vals=("${(P)z}"); fi

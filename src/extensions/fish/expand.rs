@@ -93,6 +93,10 @@ fn kept_status() -> i32 {
 /// array DEST. A bad index is reported at LINE and COL and stops the command
 /// (`Emitter::capture`'s `__fish_xe`).
 fn index(argv: &[String]) -> i32 {
+    // (an expansion that failed stops the ones after it)
+    if getsparam("__fish_xe").is_some_and(|e| !matches!(e.as_str(), "" | "0")) {
+        return kept_status();
+    }
     let end = argv.iter().position(|a| a == VALUES).unwrap_or(argv.len());
     let values = &argv[(end + 1).min(argv.len())..];
     let mut out = Vec::new();

@@ -29,6 +29,9 @@ pub struct Slice {
     pub at: Loc,
     /// Where it starts in the text.
     pub start: usize,
+    /// The text itself. A substitution's index is read as written: nothing in it expands
+    /// (`expand_cmdsubst`, src/expand.rs:989).
+    pub raw: String,
 }
 
 impl VarRef {
@@ -1053,12 +1056,13 @@ impl Parser {
                         let span = Span { start: self.i + 1, end: j };
                         let at = self.loc(span.start, span.end);
                         let word = if quoted { self.quoted_slice(span)? } else { self.word_at(span)? };
+                        let raw = self.s[span.start..span.end].iter().collect();
                         self.i = j + 1;
                         if brace_space {
                             body = mark_brace_spaces(&body);
                         }
                         let toks = split_index_tokens(&body);
-                        return Ok(Some((toks, Slice { word, at, start: span.start })));
+                        return Ok(Some((toks, Slice { word, at, start: span.start, raw })));
                     }
                     body.push(c);
                 }
@@ -1074,7 +1078,7 @@ impl Parser {
             let word = Word { parts: vec![Part::Lit(self.s[start..end].iter().chain(['['].iter()).collect())], ..Word::default() };
             self.i = end;
             // (fish's error is at the character after the closing quote)
-            return Ok(Some((Vec::new(), Slice { word, at: self.loc(start, end), start: start + 1 })));
+            return Ok(Some((Vec::new(), Slice { word, at: self.loc(start, end), start: start + 1, raw: String::new() })));
         }
         // elsewhere it is just a character
         Ok(None)

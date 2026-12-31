@@ -1319,6 +1319,44 @@ fn str_shorten(o: &Opts, out: &mut Out) -> i32 {
     i32::from(nsub == 0)
 }
 
+/// fish `escape_string_var`: `_` doubles, any other byte that is no letter or digit is
+/// `_XX`. One `_` closes a run of those, and a hex digit right after a run is encoded too,
+/// since it would read as part of it.
+fn escape_var(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_hex = false;
+    for b in s.bytes() {
+        let plain = b.is_ascii_alphanumeric() && !(in_hex && matches!(b, b'0'..=b'9' | b'A'..=b'F'));
+        if !plain && b != b'_' {
+            out.push_str(&format!("_{b:02X}"));
+            in_hex = true;
+            continue;
+        }
+        if std::mem::take(&mut in_hex) {
+            out.push('_');
+        }
+        out.push_str(if b == b'_' { "_" } else { "" });
+        out.push(b as char);
+    }
+    if in_hex {
+        out.push('_');
+    }
+    out
+}
+
+/// fish `escape_string_pcre2`: the characters PCRE2 gives a meaning to, and a newline as `\n`.
+fn escape_regex(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '.' | '^' | '$' | '*' | '+' | '(' | ')' | '?' | '[' | ']' | '{' | '}' | '\\' | '|' | '-' => out.extend(['\\', c]),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(super) fn escape(s: &str, style: &str) -> String {
     match style {
         "url" => s
@@ -1328,11 +1366,8 @@ pub(super) fn escape(s: &str, style: &str) -> String {
                 b => format!("%{b:02X}"),
             })
             .collect(),
-        "var" => s
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:02X}_", c as u32) })
-            .collect(),
-        "regex" => fancy_regex::escape(s).into_owned(),
+        "var" => escape_var(s),
+        "regex" => escape_regex(s),
         // fish `escape_string` in the script style, as everywhere fish quotes a word
         _ => super::complete::escape(s),
     }
@@ -2186,6 +2221,12 @@ mod tests {
         assert_eq!(escape("a b/", "url"), "a%20b/");
         assert_eq!(unescape("a%20b", "url").as_deref(), Some("a b"));
         assert_eq!(unescape("%zz", "url"), None);
+        // measured on fish 4.10
+        for (plain, var) in [("  a", "_20_20_a"), (" 1", "_20_31_"), ("\u{e9}_b", "_C3_A9___b"), ("a_", "a__")] {
+            assert_eq!(escape(plain, "var"), var);
+            assert_eq!(unescape(var, "var").as_deref(), Some(plain));
+        }
+        assert_eq!(escape("-n#&~\n]", "regex"), "\\-n#&~\\n\\]");
     }
 }
 

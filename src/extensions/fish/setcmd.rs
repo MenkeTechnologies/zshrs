@@ -351,6 +351,8 @@ impl Emitter {
                         // a local and the global it hides are both described, local first
                         // (`show`, builtins/set.rs:683)
                         match self.local_of(&n).filter(|l| *l != global && !self.auto_locals.contains(l)) {
+                            // (an exported local hides the global from the engine too)
+                            Some(l) if l.starts_with("__fx_") => format!("{} local", show(&l)),
                             Some(l) => format!("{{ {}; __fish_rc=$?; {} && __fish_rc=0; __fish_ret $__fish_rc; }}", show(&l), show(&global)),
                             None => show(&self.zn(&n)),
                         }
@@ -415,7 +417,9 @@ impl Emitter {
                 };
                 // `-x` and `-u` ask for an exported or an unexported one
                 let t = if f.export || f.unexport {
-                    let exported = if zn.starts_with("__fx_") { "1".to_string() } else { format!("${{#${{(M)${{(t){zn}}}:#*export*}}}} > 0") };
+                    // (`__fx_NAME` is the list of the parameter `NAME`)
+                    let scalar = zn.strip_prefix("__fx_").unwrap_or(&zn);
+                    let exported = format!("${{#${{(M)${{(t){scalar}}}:#*export*}}}} > 0");
                     format!("{t} && ({exported}) == {}", u8::from(f.export))
                 } else {
                     t
@@ -477,34 +481,55 @@ impl Emitter {
         }
 
         if f.unexport {
-            return format!("typeset -g +x {z}");
+            let unexport = self.unexport(&name, &z, &f);
+            let text = self.store(&name, z, values, list, &f);
+            return format!("{unexport}{text}");
         }
+        self.store(&name, z, values, list, &f)
+    }
+
+    /// `set -u NAME …`: takes the parameter children see out of the environment, ahead of
+    /// the assignment. An exported list's is `NAME`, tied to the `__fx_NAME` that is written.
+    fn unexport(&self, name: &str, z: &str, f: &SetFlags) -> String {
+        let tied = format!("__fx_{name}");
+        let local = if f.global && !f.local { None } else { self.local_of(name) };
+        match local {
+            Some(l) if l == tied && self.in_local_scope() => format!("typeset +x {name}; "),
+            Some(l) if l != tied => String::new(),
+            _ if f.local && self.in_local_scope() => String::new(),
+            _ if z == tied || matches!(name, "PATH" | "CDPATH" | "MANPATH") => format!("typeset -g +x {name}; "),
+            _ => format!("typeset -g +x {z}; "),
+        }
+    }
+
+    /// The assignment of `set NAME value…`, to the scope the flags ask for.
+    fn store(&mut self, name: &str, mut z: String, values: &[Word], list: String, f: &SetFlags) -> String {
         // `-g` (and `-U`) write the global even where a local of that name is in view,
         // which keeps hiding it (`EnvStackImpl::set`, env/impl/environment.rs:660)
         let global_only = f.global && !f.local;
         if global_only {
-            z = Self::global_of(&name);
+            z = Self::global_of(name);
         }
         // (`--path` / `--unpath` on an exported list keeps it exported, joined anew)
-        if f.export || ((f.path || f.unpath) && z.starts_with("__fx_")) {
-            return self.set_export(&name, &z, values, &list, (f.local, f.append, f.prepend), Self::path_flag(&f));
+        if f.export || (!f.unexport && (f.path || f.unpath) && z.starts_with("__fx_")) {
+            return self.set_export(name, &z, values, &list, (f.local, f.append, f.prepend), Self::path_flag(f));
         }
         // `-a` / `-p` start from the value `$x` shows, whatever scope it is in, and store
         // the result in the scope asked for (`new_var_values`, builtins/set.rs:852)
-        let shown = self.zn(&name);
+        let shown = self.zn(name);
         let old = format!("${{{shown}+\"${{{shown}[@]}}\"}}");
         let items = match (f.append, f.prepend) {
             (true, _) => format!("{old} {list}"),
             (_, true) => format!("{list} {old}"),
             _ => list.clone(),
         };
-        if global_only && super::emit::ENGINE_SCALARS.contains(&name.as_str()) && z == name {
-            return Self::engine_scalar(&name, &items);
+        if global_only && super::emit::ENGINE_SCALARS.contains(&name) && z == name {
+            return Self::engine_scalar(name, &items);
         }
         if global_only {
             let decl = if self.fn_depth > 0 { "typeset -ga " } else { "" };
             // (a function's unsettled name for `x` refers to the global from here on)
-            return match self.auto_ref(&shown, &name) {
+            return match self.auto_ref(&shown, name) {
                 Some(r) => format!("{{ {r}; {decl}{z}=({items}); {r}; }}"),
                 None => format!("{decl}{z}=({items})"),
             };
@@ -513,7 +538,7 @@ impl Emitter {
         // scoped `local` is not, so it lives under a name no other code refers to.
         if f.local {
             let outer = shown;
-            z = if f.function { self.declare_function_local(&name) } else { self.declare_local(&name) };
+            z = if f.function { self.declare_function_local(name) } else { self.declare_local(name) };
             let decl = if self.in_local_scope() { "local -a" } else { "typeset -ga" };
             // `set -q x; or set -l x 1`: when the declaration is skipped the later reads of
             // `$x` must still find the variable that is visible, so the local starts as a
@@ -526,8 +551,8 @@ impl Emitter {
         }
         // no scope: the visible local, else the global, else (in a function) a new
         // function local
-        if self.local_of(&name).is_none() {
-            if let Some((m, settle)) = self.function_auto_local(&name) {
+        if self.local_of(name).is_none() {
+            if let Some((m, settle)) = self.function_auto_local(name) {
                 // (the old value is read through the new name once it is settled)
                 let old = format!("${{{m}+\"${{{m}[@]}}\"}}");
                 let items = match (f.append, f.prepend) {
@@ -538,8 +563,8 @@ impl Emitter {
                 return format!("{{ {settle}; {m}=({items}); }}");
             }
         }
-        if super::emit::ENGINE_SCALARS.contains(&name.as_str()) && z == name {
-            let set = Self::engine_scalar(&name, &items);
+        if super::emit::ENGINE_SCALARS.contains(&name) && z == name {
+            let set = Self::engine_scalar(name, &items);
             // (unset everywhere, it becomes a local of the function as any variable does)
             return if self.fn_depth > 0 { format!("{{ (( ${{+{name}}} )) || local {name}; {set}; }}") } else { set };
         }
@@ -551,7 +576,7 @@ impl Emitter {
             format!("{z}=({list})")
         };
         if self.auto_locals.contains(&z) {
-            return format!("{{ {}; {assign}; }}", Self::auto_settle(&z, &name));
+            return format!("{{ {}; {assign}; }}", Self::auto_settle(&z, name));
         }
         assign
     }
@@ -813,7 +838,6 @@ impl Emitter {
         let items = match (append, prepend) {
             (true, _) => format!("{old} {list}"),
             (_, true) => format!("{list} {old}"),
-            _ if values.is_empty() => old,
             _ => list.to_string(),
         };
         if local && self.in_local_scope() {
@@ -833,7 +857,7 @@ impl Emitter {
         super::emit::note_exported(name);
         let free = free_special(name).unwrap_or_else(|| format!("builtin unset {name} 2>/dev/null; "));
         format!(
-            "{{ _fish_x=({items}); if {tie_when}; then {free}typeset -gxT {name} {tied} {sep}; fi; {tied}=(\"${{_fish_x[@]}}\"); }}"
+            "{{ _fish_x=({items}); if {tie_when}; then {free}typeset -gxT {name} {tied} {sep}; else typeset -gx {name}; fi; {tied}=(\"${{_fish_x[@]}}\"); }}"
         )
     }
 

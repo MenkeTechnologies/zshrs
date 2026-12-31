@@ -132,6 +132,8 @@ pub struct Emitter {
     /// The command about to be emitted reads a pipe: it is not the first of its job. fish
     /// gives `string` its stdin only then or under a stdin redirection of its own.
     piped_in: bool,
+    /// The command about to be emitted has its output held back (see [`buffered_when`]).
+    buffer: Option<String>,
     /// The names `function_auto_local` gave out: they may refer to the global itself.
     pub(super) auto_locals: std::collections::HashSet<String>,
     /// Emitting the body of a function that may run no command: a body that does run one
@@ -775,6 +777,7 @@ impl Emitter {
         }
         for (n, (cmd, pipe)) in j.cmds.iter().enumerate() {
             self.piped_in = n > 0;
+            self.buffer = buffered_when(&j.cmds, n);
             let text = self.cmd(cmd);
             stages.push(if n + 1 < j.cmds.len() { stage(&text, *pipe) } else { text });
         }
@@ -795,10 +798,12 @@ impl Emitter {
                 redirs.iter().all(|r| r.fd == Some(2)),
             ) {
                 self.piped_in = false;
+                self.buffer = buffered_when(&j.cmds, 0);
                 let head = self.cmd(&j.cmds[0].0);
                 let mut rest = String::new();
                 for (n, (cmd, pipe)) in j.cmds.iter().enumerate().skip(1) {
                     self.piped_in = true;
+                    self.buffer = buffered_when(&j.cmds, n);
                     let text = self.cmd(cmd);
                     rest.push_str(&if n + 1 < j.cmds.len() { stage(&text, *pipe) } else { text });
                 }
@@ -1075,6 +1080,16 @@ impl Emitter {
     }
 
     fn cmd_inner(&mut self, c: &Cmd) -> String {
+        if let Some(when) = self.buffer.take() {
+            let mut bare = c.clone();
+            if let Some(redirs) = redirs_of(&mut bare).map(std::mem::take) {
+                let text = self.cmd_inner(&bare);
+                // (`always`: a `return` in it still writes what came before)
+                let held = format!("{{ __fish_bo=${{ {{ {text}\n}} always {{ builtin print -rn x; }} }}; __fish_bs=$?; builtin print -rn -- \"${{__fish_bo%x}}\"; __fish_ret $__fish_bs; }}");
+                let text = if when.is_empty() { held } else { format!("if {when}; then {held}; else {text}\nfi") };
+                return self.with_redirs(&text, &redirs);
+            }
+        }
         match c {
             Cmd::Simple { words, redirs } => self.simple(words, redirs),
             Cmd::If { arms, els, redirs } => {
@@ -1100,8 +1115,10 @@ impl Emitter {
             }
             Cmd::While { cond, body, redirs } => {
                 let release = self.loop_release(body);
+                // (a `break` in the condition is the enclosing loop's)
+                let cond = self.cond(cond);
                 self.loops += 1;
-                let text = format!("while {}\ndo\n{release}{}\ndone", self.cond(cond), self.body(body));
+                let text = format!("while {cond}\ndo\n{release}{}\ndone", self.body(body));
                 self.loops -= 1;
                 self.with_redirs(&text, redirs)
             }
@@ -1721,16 +1738,16 @@ impl Emitter {
             }
             return format!("{{ builtin print -u2 -r -- {}; __fish_ret 2; }}", squote(&format!("{n}: {operand}: unknown option")));
         }
+        // a loop's own condition is not inside it: the parser lets this through and the
+        // builtin refuses it (`builtin_break_continue`, builtins/shared/misc.rs)
+        if let (Some(n @ ("break" | "continue")), 1, 0) = (name.as_deref(), rest.len(), self.loops) {
+            return format!("{{ builtin print -u2 -r -- '{n}: Not inside of loop'; __fish_ret 1; }}");
+        }
         // what leaves the code around an `eval` is run by that code
         if self.eval.is_some() && self.fn_depth == 0 {
             match name.as_deref() {
                 Some("return") => self.eval_locals = true,
-                Some(n @ ("break" | "continue")) if rest.len() == 1 => {
-                    if self.loops == 0 {
-                        return format!("{{ builtin print -u2 -r -- '{n}: Not inside of loop'; __fish_ret 1; }}");
-                    }
-                    self.eval_locals = true;
-                }
+                Some("break" | "continue") if rest.len() == 1 => self.eval_locals = true,
                 _ => {}
             }
         }
@@ -2340,7 +2357,12 @@ impl Emitter {
         if idx.is_none() {
             return format!("\"${{{arr}[@]}}\"");
         }
-        let slice = sub.slice.clone().unwrap_or_else(|| Slice { word: Word::default(), at: sub.at.clone(), start: 0 });
+        let mut slice = sub.slice.clone().unwrap_or_else(|| Slice { word: Word::default(), at: sub.at.clone(), start: 0, raw: String::new() });
+        // (`(…)[$i]` is an error once the substitution has run, and stops the command)
+        self.gate_job |= slice.word.text().as_ref() != Some(&slice.raw);
+        slice.word = Word { parts: vec![Part::Single(slice.raw.clone())], ..Word::default() };
+        // (`__fish_index` places an error in an index that expanded one character on)
+        slice.at.col = slice.at.col.saturating_sub(1);
         format!("\"${{{}[@]}}\"", self.index_array(&format!("\"${{{arr}[@]}}\""), &slice))
     }
 
@@ -2727,6 +2749,57 @@ pub(super) fn has_deferred_events(src: &str) -> bool {
         || src.lines().any(|l| l.contains("function ") && (l.contains(" -p ") || l.contains(" -j ")));
     // (kept, so code read later sees handlers defined before it)
     SEEN.fetch_or(here, std::sync::atomic::Ordering::Relaxed) || here
+}
+
+/// The redirections of a block or a simple command.
+fn redirs_of(c: &mut Cmd) -> Option<&mut Vec<Redir>> {
+    match c {
+        Cmd::Simple { redirs, .. } | Cmd::If { redirs, .. } | Cmd::While { redirs, .. } | Cmd::For { redirs, .. } | Cmd::Switch { redirs, .. } | Cmd::Begin { redirs, .. } => Some(redirs),
+        _ => None,
+    }
+}
+
+/// When the output of `cmds[n]` is held back until it ends, as a zsh condition (`""`:
+/// always). fish buffers the standard output of a block or function that pipes into another
+/// internal process (`exec_block_or_func_process`, src/exec.rs:1090), except for the last one
+/// ahead of external commands (`get_deferred_process`, :1398). It shows only where stderr goes
+/// into the same pipe: what is written there arrives first.
+fn buffered_when(cmds: &[(Cmd, Pipe)], n: usize) -> Option<String> {
+    let (cmd, pipe) = &cmds[n];
+    if n + 1 == cmds.len() {
+        return None;
+    }
+    let mut head = cmd.clone();
+    let redirs = redirs_of(&mut head)?;
+    let merges = |r: &Redir| r.op == ">&" && r.target.text().as_deref() == Some("1");
+    if !redirs.iter().all(|r| r.fd == Some(2)) || !(matches!(pipe, Pipe::Both) || matches!(pipe, Pipe::Out) && redirs.last().is_some_and(merges)) {
+        return None;
+    }
+    // `Some("")` for a block or builtin, `Some(test)` for a name that may be a function
+    let internal = |c: &Cmd| match c {
+        Cmd::Simple { words, .. } => {
+            let name = words.first().and_then(Word::bare)?;
+            if super::complete::FISH_BUILTINS.iter().any(|(b, _)| *b == name) {
+                return (!matches!(name, "command" | "exec")).then(String::new);
+            }
+            let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+            plain.then(|| format!("${{+functions[{name}]}}"))
+        }
+        _ => Some(String::new()),
+    };
+    let own = match cmd {
+        // (a builtin's own output is not a block's)
+        Cmd::Simple { .. } => internal(cmd).filter(|t| !t.is_empty())?,
+        _ => String::new(),
+    };
+    let later: Vec<String> = cmds[n + 1..].iter().filter_map(|(c, _)| internal(c)).collect();
+    let later = match later.iter().any(String::is_empty) {
+        true => String::new(),
+        false if later.is_empty() => return None,
+        false => format!("({})", later.join(" || ")),
+    };
+    let tests: Vec<String> = [own, later].into_iter().filter(|t| !t.is_empty()).collect();
+    Some(if tests.is_empty() { String::new() } else { format!("(( {} ))", tests.join(" && ")) })
 }
 
 /// Is the job one `if`, `begin`, `while` … statement?
