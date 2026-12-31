@@ -1092,7 +1092,8 @@ by version between machines.
 `--shell fish` has a grammar of its own and ignores `--mode`: `set` scopes and list
 indexing, `string`, `math`, `path`, `argparse`, `read`, events, `abbr`, `alias`,
 `eval`/`source`, redirections, function introspection and the status rules of blocks
-and loops. The reference is the installed `fish --no-config`; it is run by hand too.
+and loops. The reference is `fish --no-config`; CI runs it against a pinned fish release
+with an empty baseline.
 
 | | zsh oracle | emulation targets |
 |---|---|---|
