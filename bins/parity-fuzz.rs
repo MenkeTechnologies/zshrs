@@ -12489,11 +12489,98 @@ fn fish_one(rng: &mut StdRng) -> String {
     }
 }
 
-/// fish program generator (`--shell fish`).
+/// One statement from the fish surface `fish_one` does not reach: `argparse`,
+/// `path`, `read`, events, `abbr`, `eval`/`source`, redirections, dereferencing,
+/// the newline- and NUL-aware `string` subcommands, function introspection and
+/// the status rules of blocks. Same contract as `fish_one`; checked on fish 4.10.
+///
+/// All workers share one cwd, so a statement that needs a file makes its own
+/// directory and removes it inside the same statement: the minimizer drops whole
+/// statements and can never separate the two.
+fn fish_wide_one(rng: &mut StdRng) -> String {
+    let list = *pick(rng, &["l", "w", "e"]);
+    let word = *pick(rng, FISH_WORDS);
+    let word2 = *pick(rng, FISH_WORDS);
+    let num = rng.gen_range(1..5);
+    let path = *pick(rng, &["$p", "a/b.c", ".hidden", "x.tar.gz", "/", "a/", "''", "/a/../b//c", "./x", "no_ext"]);
+    let path2 = *pick(rng, &["$p", "a.b/c", "..", "z.txt", "a//b"]);
+    let outcome = *pick(rng, &["true", "false", "return 3", "set -l q 1", "echo in"]);
+    match rng.gen_range(0..37) {
+        // `argparse`.
+        0 => format!(
+            "function ap\n    argparse h/help 'n/num=' 'o/opt=?' 'm/multi=+' -- $argv\n    or return\n    echo \"[$_flag_h] [$_flag_n] [$_flag_o]\" (count $_flag_m) $_flag_m / (count $argv) $argv\nend\nap {} {word}\necho $status",
+            *pick(rng, &["-h", "-n 3", "--num=4", "-hn5", "-m x -m y", "-o", "-oval", "--opt=v", "--", "-q", "-n", "--hel", "-h -- -n"])
+        ),
+        1 => format!(
+            "function ap\n    argparse {} x/ex 'y=' -- $argv\n    or return\n    echo \"[$_flag_x] [$_flag_y]\" $argv\nend\nap {}\necho $status",
+            *pick(rng, &["-s", "-i", "-N 1", "-X 1", "-N 1 -X 2", "-x x,y"]),
+            *pick(rng, &["", "-x a", "a -x", "-x --y 1", "a b c", "-z a"])
+        ),
+        2 => format!(
+            "function ap\n    argparse 'k=!string match -qr \"^[0-9]+\\$\" -- $_flag_value' '#num' -- $argv\n    or return\n    echo \"[$_flag_k] [$_flag_num]\" $argv\nend\nap {}\necho $status",
+            *pick(rng, &["-k 5", "-k five", "-42 a", "-k5 b", "a"])
+        ),
+        // `path`.
+        3 => format!("path {} {path} {path2}\necho $status", *pick(rng, &["basename", "dirname", "extension", "normalize", "basename -E"])),
+        4 => format!("path change-extension {} {path} {path2}\necho $status", *pick(rng, &["bz2", ".bz2", "''"])),
+        5 => format!("path sort {} b/2 a/3 c/1 a/3\necho $status", *pick(rng, &["", "-r", "-u", "--key=basename", "-r --key=dirname"])),
+        6 => format!("path {} / /nonexistent /etc/passwd\necho $status", *pick(rng, &["is", "is -d", "is -f", "filter", "filter -d", "filter -v", "filter -f"])),
+        // `read`.
+        7 => format!("echo {word} b c | read -l {}\necho $status \"[$x]\" \"[$y]\"", *pick(rng, &["x", "x y", "-d b x y", "-n 3 x"])),
+        8 => format!("echo {} | read -d {} -l x y z\necho \"[$x][$y][$z]\"", *pick(rng, &["a,b,c,d", "a,,b", ",a", "a"]), *pick(rng, &[",", "''"])),
+        9 => format!("printf 'a b\\nc d e\\n\\nf' | while read {} x\n    echo (count $x) \"[$x]\"\nend\necho $status", *pick(rng, &["-l", "-la", "-lt"])),
+        10 => "printf '1\\n2\\n3\\n' | read -L x y\necho \"[$x][$y]\"\nread -l z </dev/null\necho $status (count $z)".to_string(),
+        // Events.
+        11 => format!("function hv --on-variable EV\n    echo ev $argv \"[$EV]\"\nend\nset -g EV {word}\nset -a EV {word2}\nset -e EV\nfunctions -e hv\nset -g EV 1"),
+        12 => format!("function he --on-event my_ev\n    echo got (count $argv) $argv\nend\nemit my_ev {word} {word2}\n{}\nemit my_ev\necho $status", *pick(rng, &["functions -e he", "true", "emit other_ev"])),
+        13 => format!("function hx --on-event fish_exit\n    echo bye {word}\nend"),
+        // `abbr`, `alias` and introspection.
+        14 => format!("abbr -a gc {}\nabbr --show\nabbr -q {}\necho $status\nabbr -e gc\nabbr --list\necho $status", *pick(rng, &["git commit", "'git commit'", "--position anywhere -- git", "--regex 'g+c' -- git"]), *pick(rng, &["gc", "nope", "nope gc"])),
+        15 => format!("alias al 'echo aliased {}'\nal {word}\nfunctions -q al\necho $status", *pick(rng, &["a", "-n", "\"x y\""])),
+        16 => format!("function f1 {}\n    echo {word}\nend\nfunctions f1\nfunctions -c f1 f2\nf2\nfunctions -e f1\nfunctions -q f1\necho $status", *pick(rng, &["", "--description 'a desc'", "--argument-names a b", "-d x -a q"])),
+        17 => format!("type {} echo h_nope\necho $status\nbuiltin -q {}\necho $status", *pick(rng, &["-t", "-q", "-fq"]), *pick(rng, &["set", "string", "nope"])),
+        // `eval` / `source`.
+        18 => format!("eval '{}; echo $n'\necho $status", *pick(rng, &["true", "false", "set -g n 7", "set -l n 8", "begin; false; end"])),
+        19 => format!("echo 'echo src (count $argv) $argv; {}' | source - {word} {word2}\necho $status", *pick(rng, &["false", "return 4", "set -g G 1"])),
+        // Redirections and pipes.
+        20 => format!(
+            "set -l d (mktemp -d)\nand begin\n    echo {word} >$d/f\n    echo {word2} {} $d/f\n    echo $status\n    cat <$d/f\n    count <$d/f\n    command rm $d/f\n    command rmdir $d\nend",
+            *pick(rng, &[">", ">>", ">?"])
+        ),
+        21 => format!("begin\n    echo out\n    echo err >&2\nend {} | string upper\necho $pipestatus", *pick(rng, &["2>&1", "2>/dev/null", "&>/dev/null", "2>&1 >/dev/null"])),
+        22 => format!("begin; echo a; echo b >&2; end {} cat\nnot {} | true\necho $status $pipestatus", *pick(rng, &["|", "&|", "2>|"]), *pick(rng, &["true", "false"])),
+        // `string`: newlines, NULs, escaping, width.
+        23 => format!("printf {} | string collect {} | string escape\necho $pipestatus", *pick(rng, &["'a\\nb\\n\\n'", "'a'", "''", "'\\n'"]), *pick(rng, &["", "-N", "--allow-empty"])),
+        24 => format!("string escape {} -- {word} {}", *pick(rng, &["", "-n", "--style=var", "--style=url", "--style=regex"]), *pick(rng, &["'a$b'", "\"it's\"", "'é'", "'a\\\\b'", "a.b*c"])),
+        25 => format!("string unescape {} -- {}\necho $status", *pick(rng, &["", "--style=url", "--style=var"]), *pick(rng, &["'a\\\\tb'", "a%20b", "a_20_b", "'\"x y\"'", "'\\\\x41'"])),
+        26 => format!("string shorten -m {} {} -- abcdefgh {word}\necho $status", rng.gen_range(0..7), *pick(rng, &["", "-l", "-c ..", "-c ''"])),
+        27 => format!("string join0 ${list} | string split0 | string join ,\necho $pipestatus\nprintf 'a\\nb\\n' | string {}", *pick(rng, &["length", "replace a z", "match b", "sub -s 1", "join +"])),
+        28 => format!("string split {} -- , a,b,c x,y\nstring split --fields={} , a,b,c\necho $status", *pick(rng, &["", "-m1", "-r -m1"]), *pick(rng, &["1", "3,1", "1-2", "9", "1,9"])),
+        // Dereferencing, slices of substitutions, nested braces, quoting.
+        29 => format!("set -l r {}\necho $$r / \"$$r\" / $$r[1][1]", *pick(rng, &["s", "l", "e", "l w", "nope"])),
+        30 => format!("set -l i {num} -1\necho $l[$i] / $l[(count $w)..-1] / x$l[1..2]$w[-1]"),
+        31 => format!("echo {}", *pick(rng, &["a{b,c{d,e}}f", "{a}", "{}", "{a,b}$e", "'a{b,c}'", "\\{a,b\\}", "{ a, b }x", "\"a\\$b\" 'a\\'b'", "\\x41\\u00e9\\t.", "a\\ b"])),
+        // An index on a substitution must be literal: fish ends the script with 121
+        // on a variable or a substitution there. Its own form, so the early exit
+        // does not hide the rest of another one.
+        35 => format!("set -l i {num}\necho (seq 5)[{}]", *pick(rng, &["$i", "(count $w)", "2..-1", "-1"])),
+        // Status through blocks, `return`, `and`/`or`, loops.
+        32 => format!("function st\n    {outcome}\n    {}\nend\nst\necho $status", *pick(rng, &["if false\n    end", "begin\n    end", "for i in $e\n    end", "switch x\n    end", "and echo and", "or echo or"])),
+        33 => format!("while {}; or break\n    echo body\n    break\nend\necho $status\nfor x in {word} $e {word2}\nend\necho \"[$x]\" $status", *pick(rng, &["true", "false"])),
+        34 => format!("begin\n    set -{} v {word}\nend\nset -q v\necho $status\nfunction shadow\n    set -{} n {word2}\n    echo $n\nend\nshadow\necho $n", *pick(rng, &["l", "f", "g"]), *pick(rng, &["l", "f", "g"])),
+        _ => format!("set -{} v {word} {word2}\nset -S v\nset -{} v\nset -S v", *pick(rng, &["g", "gx", "g --path"]), *pick(rng, &["e", "ge", "gu"])),
+    }
+}
+
+/// fish program generator (`--shell fish`): 40% the core grammar, 60% the wide
+/// surface.
 fn gen_fish(seed: u64) -> Vec<String> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut stmts = vec![FISH_PREAMBLE.to_string()];
-    stmts.extend((0..rng.gen_range(2..=5)).map(|_| fish_one(&mut rng)));
+    stmts.extend((0..rng.gen_range(2..=5)).map(|_| match rng.gen_range(0..10) {
+        0..=3 => fish_one(&mut rng),
+        _ => fish_wide_one(&mut rng),
+    }));
     stmts
 }
 
@@ -13244,7 +13331,8 @@ fn parse_args() -> Args {
                                       `--pdksh` is shorthand. Skips if no ref found.\n\
                                       fish differentials `fish --no-config` vs\n\
                                       `zshrs --fish -f` with a fish grammar (`set`\n\
-                                      scopes/indexing, `string`, `math`, `switch`,\n\
+                                      scopes/indexing, `string`, `math`, `path`,\n\
+                                      `argparse`, `read`, events, `abbr`, blocks and\n\
                                       functions); mode is ignored.\n\
                      --stderr         also require the DIAGNOSTICS to match (the\n\
                                       leading `zsh:`/`zshrs:` tag is normalized\n\
