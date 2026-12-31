@@ -12572,14 +12572,63 @@ fn fish_wide_one(rng: &mut StdRng) -> String {
     }
 }
 
-/// fish program generator (`--shell fish`): 40% the core grammar, 60% the wide
-/// surface.
+/// One statement about what outlives a block or function and what does not: exported
+/// locals (seen by the commands and functions the block runs, gone after it), `return`
+/// inside a condition or after `not`, and the option matrices of `math`, `printf`,
+/// `string` captures, `switch` and `set` errors. Same contract as `fish_one`; checked on
+/// fish 4.10.
+fn fish_scope_one(rng: &mut StdRng) -> String {
+    let word = *pick(rng, FISH_WORDS);
+    let word2 = *pick(rng, FISH_WORDS);
+    let num = rng.gen_range(0..6);
+    let name = *pick(rng, &["s", "l", "e", "w", "t", "FIGNORE", "n", "NEW_PATH"]);
+    let child = format!("sh -c 'echo \"child [${name}]\"'");
+    let leave = *pick(rng, &["break", "continue", "true", "false"]);
+    match rng.gen_range(0..24) {
+        // Exported locals.
+        0 => format!("begin\n    set -lx {name} {word} {word2}\n    {child}\n    echo (count ${name}) ${name}\nend\necho \"[${name}]\"\n{child}"),
+        1 => format!("set -gx {name} {word}\nbegin\n    set -lx {name} {word2}\n    set -S {name}\n    set -a {name} more\n    {child}\nend\nset -S {name}\n{child}"),
+        2 => format!("for i in 1 2\n    set -lx {name} $i\n    {child}\n    {leave}\nend\necho \"[${name}]\"\n{child}"),
+        3 => format!("begin\n    set -lx {name} {word}\n    begin\n        set -lx {name} {word2}\n        {child}\n    end\n    {child}\nend\n{child}"),
+        4 => format!("function fx\n    begin\n        set -lx {name} {word}\n        {child}\n        return {num}\n    end\nend\nfx\necho $status \"[${name}]\"\n{child}"),
+        5 => format!("function seen\n    echo \"seen [${name}]\"\nend\nif true\n    set -lx {name} {word}\n    seen\nend\nseen"),
+        6 => format!("begin\n    set -lx {name} {word}\n    set -{} {name} {word2}\n    echo \"[${name}]\"\n    {child}\nend\necho \"[${name}]\"\n{child}", *pick(rng, &["g", "gx", "gu", "u", "x", "lu", "l"])),
+        7 => format!("begin\n    set -lx {name} {word}\n    set -e {name}\n    echo $status \"[${name}]\"\nend\necho \"[${name}]\"\n{child}"),
+        8 => format!("begin\n    {}; and set -lx {name} {word}\n    echo \"[${name}]\"\nend\necho \"[${name}]\"", *pick(rng, &["true", "false"])),
+        9 => format!("begin\n    set -l {name} {word}\n    set -x {name} {word2}\n    {child}\nend\necho \"[${name}]\"\n{child}"),
+        10 => format!("begin\n    set -lx PATH /pf_block $PATH\n    echo $PATH[1]\n    {leave}\nend\ntest \"$PATH[1]\" = /pf_block\necho $status").replace("    break\n", "").replace("    continue\n", ""),
+        // `return` where its status is not the function's.
+        11 => format!("function rc\n    {} return {num}\n        echo body\n    end\n    echo after\nend\nfalse\nrc\necho $status", *pick(rng, &["if", "while", "if true; and", "while false; or", "if not", "if false; else if"])),
+        12 => format!("function rn\n    {} return {num}\nend\nrn\necho $status", *pick(rng, &["not", "true; and", "false; or", "not not", "true; and not"])),
+        13 => format!("function rw\n    set -l i 0\n    while test $i -lt 2; or return {num}\n        set i (math $i + 1)\n        {}\n    end\nend\nrw\necho $status", *pick(rng, &["true", "false"])),
+        14 => format!("begin\n    set -lx q 1\n    {} | {}\nend\necho $status $pipestatus", *pick(rng, &["true", "false"]), *pick(rng, &["true", "false"])),
+        // `math`.
+        15 => format!("math {} '{}'\necho $status", *pick(rng, &["", "-s0", "-s2 -m floor", "-m ceil", "--scale=max", "-s0 -m round", "-b 16"]), *pick(rng, &["7 / 2", "-7 / 2", "255", "1 / 3", "2 ^ 0.5", "0.1 + 0.2", "1e3"])),
+        16 => format!("math '{}'\necho $status", *pick(rng, &["sum(1,2,3)", "fac(5)", "log2(8)", "pow(2,3) + 1", "ncr(5,2)", "bitand(6,3)", "bitor(6,1)", "bitxor(6,3)", "7 // 2", "1 +", "nofn(1)", "-5 % 3", "1_000 + 1", "cos(0)", "(1"])),
+        // `printf` and `echo`.
+        17 => format!("printf '{}' {}\necho $status", *pick(rng, &["%d\\n", "%5.1f|\\n", "%s-%s\\n", "%b\\n", "%i %o\\n", "%X\\n", "%c\\n", "%%\\n", "%q\\n", "%z\\n"]), *pick(rng, &["0x1f", "x", "2.25", "a b c", "'a\\tb'", "", "9 9", "255 1"])),
+        // Named captures and other `string` options.
+        18 => format!("string match -r{} '(?<yr>\\d+)-(?<mo>\\d+)' {}\necho $status \"[$yr]\" \"[$mo]\"", *pick(rng, &["", "g", "a", "q", "ga"]), *pick(rng, &["2024-05", "none", "1-2-3-4"])),
+        19 => format!("string pad -w {} {} -- ab\nstring split {} = a=b=c\nstring length {} -- é ab", rng.gen_range(0..9), *pick(rng, &["-C", "--center -c '*'", "-r"]), *pick(rng, &["-m1", "-rm1", "-n", "-f2"]), *pick(rng, &["", "-V"])),
+        // `switch`.
+        20 => format!("false\nswitch {word}\n    case {} {word2}\n        echo one\n    case 'a*' '?'\n        echo two\nend\necho $status", *pick(rng, &["''", "'*b'", "x y", "$l"])),
+        // `set` errors and their statuses.
+        21 => format!("set {} 1\necho $status", *pick(rng, &["-l 9bad", "'a b'", "-l -g d", "status", "-gx -u d", "-l ''", "-q nope"])),
+        22 => format!("set -l x a b c d\nset {}\necho $status (count $x) $x", *pick(rng, &["-e x[2..3]", "x[6] z", "-q x[1..9]", "x[1 2] P", "x[-1] Q", "-e x[9]", "-p x ''", "-a x"])),
+        // `test`.
+        _ => format!("test {}\necho $status", *pick(rng, &["1 -eq 1 -a 2 -gt 1", "\\( a = b -o c = c \\)", "1.5 -lt 2", "a -eq 1", "! -n ''", "-n", "a = a -a", "-z '' -o x", "1 -eq", "0x10 -eq 16"])),
+    }
+}
+
+/// fish program generator (`--shell fish`): the core grammar, the wide surface and the
+/// scope forms, about a third each.
 fn gen_fish(seed: u64) -> Vec<String> {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut stmts = vec![FISH_PREAMBLE.to_string()];
     stmts.extend((0..rng.gen_range(2..=5)).map(|_| match rng.gen_range(0..10) {
-        0..=3 => fish_one(&mut rng),
-        _ => fish_wide_one(&mut rng),
+        0..=2 => fish_one(&mut rng),
+        3..=5 => fish_wide_one(&mut rng),
+        _ => fish_scope_one(&mut rng),
     }));
     stmts
 }
