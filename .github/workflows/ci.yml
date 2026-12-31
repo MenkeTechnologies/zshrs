@@ -495,12 +495,14 @@ jobs:
   # the zsh modes below already use most of their time limit.
   fish-fuzz:
     name: Fish parity fuzz
-    runs-on: ubuntu-latest
+    # arm: the x86_64 file of the 4.10.0 release was replaced after the release and
+    # reports 4.10.1; the aarch64 one is the original build.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
       RUST_BACKTRACE: 1
       FISH_VERSION_PINNED: 4.10.0
-      FISH_SHA256: 94536e26ee0edfc849ca6fa51dd43250365d3f26f17340a1d54af1749c8ffae6
+      FISH_SHA256: 9565abfb3c873a542728ff9a2f9748971c9067d67362f4280fa86ae62502c5d6
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -510,7 +512,7 @@ jobs:
       - name: Install fish
         run: |
           tarball="$RUNNER_TEMP/fish.tar.xz"
-          curl -fsSL -o "$tarball" "https://github.com/fish-shell/fish-shell/releases/download/$FISH_VERSION_PINNED/fish-$FISH_VERSION_PINNED-linux-x86_64.tar.xz"
+          curl -fsSL -o "$tarball" "https://github.com/fish-shell/fish-shell/releases/download/$FISH_VERSION_PINNED/fish-$FISH_VERSION_PINNED-linux-aarch64.tar.xz"
           echo "$FISH_SHA256  $tarball" | sha256sum -c -
           sudo tar -xJf "$tarball" -C /usr/local/bin fish
           test "$(/usr/local/bin/fish --version)" = "fish, version $FISH_VERSION_PINNED"
