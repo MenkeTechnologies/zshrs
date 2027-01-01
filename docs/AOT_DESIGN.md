@@ -1162,7 +1162,7 @@ This doc is the source of truth for AOT design. Changes require an entry below.
 
 ## [0x15] Next step
 
-Phases A–C shipped: the `aot` module is in fusevm (the workspace pins fusevm 0.26.7 with the `aot` feature), `runtime/` builds `libzsh.a`, and `zbuild --native` links them (see §0x16). Remaining: Phase D (multi-script bundling is a source trailer only), Phase E (pre-shipped per-target runtime archives), Phase F. If a remaining default is wrong, edit this doc first; code follows the doc, never the other way around.
+Phases A–C shipped: the `aot` module is in fusevm (the workspace pulls fusevm with the `aot` feature), `runtime/` builds `libzsh.a`, and `zbuild --native` links them (see §0x16). Remaining: Phase D (multi-script bundling is a source trailer only), Phase E (pre-shipped per-target runtime archives), Phase F. If a remaining default is wrong, edit this doc first; code follows the doc, never the other way around.
 
 ---
 
