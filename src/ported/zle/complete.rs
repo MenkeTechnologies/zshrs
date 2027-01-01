@@ -2664,10 +2664,10 @@ pub fn get_unambig(_pm: &param) -> String {
     crate::comp_match_handles::unambig_line().0 // c:1431
 }
 
-/// Port of `get_unambig_curs(UNUSED(Param pm))` from
-/// `Src/Zle/complete.c:1436`: `unambig_data(&c, NULL, NULL); return c;`. The
-/// value is one-based (`*cp = ccache + 1`, c:Src/Zle/compresult.c:564): the
-/// position of the first difference, which need not be the end of the string.
+/// Port of `get_unambig_curs(UNUSED(Param pm))` from `Src/Zle/complete.c:1436`:
+/// `unambig_data(&c, NULL, NULL); return c;`. The value is one-based (`*cp =
+/// ccache + 1`, c:Src/Zle/compresult.c:564): the position of the first
+/// difference, which need not be the end of the string.
 #[allow(unused_variables)]
 pub fn get_unambig_curs(_pm: &param) -> i64 {
     crate::comp_match_handles::unambig_line().1 as i64 + 1 // c:1438-1441
