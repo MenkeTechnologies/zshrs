@@ -513,6 +513,7 @@ The daily-driver bytecode lives in a **sharded layout** under a single directory
 ├── compsys.db                              ← completion-system SQLite mirror
 ├── plugins.db                              ← plugin side-effect cache
 ├── autoloads.rkyv / deparse.rkyv / scripts.rkyv   ← shell-side rkyv caches
+├── autoloads.rkyv.validated                ← identity of the autoloads.rkyv that last passed validation
 ├── zshrs.log                               ← shell tracing
 ├── zshrs-daemon.log                        ← daemon tracing
 ├── zshrs-recorder.log                      ← recorder tracing (all three size-rotated together)

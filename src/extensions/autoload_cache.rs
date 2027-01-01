@@ -187,11 +187,27 @@ unsafe impl Send for MmappedShard {}
 unsafe impl Sync for MmappedShard {}
 
 impl MmappedShard {
-    /// `open` — see implementation.
+    /// Map the shard at `path`. The full `bytecheck` walk runs only when
+    /// [`is_validated`] has no record of this exact file having passed it:
+    /// on a 1.2 GB shard the walk costs 60-70 ms, paid by the first autoload
+    /// of every shell.
     pub fn open(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
+        // Of the open descriptor, so it describes the bytes mapped below even
+        // if a writer renames a new shard into place meanwhile.
+        let identity = shard_identity(&file);
         let mmap = unsafe { Mmap::map(&file).ok()? };
-        let archived = rkyv::check_archived_root::<AutoloadShard>(&mmap[..]).ok()?;
+        let archived = if is_validated(path, identity.as_deref()) {
+            // SAFETY: this build validated these bytes as an `AutoloadShard`,
+            // and the file's ctime says nothing has written to them since.
+            unsafe { rkyv::archived_root::<AutoloadShard>(&mmap[..]) }
+        } else {
+            let archived = rkyv::check_archived_root::<AutoloadShard>(&mmap[..]).ok()?;
+            if let Some(id) = &identity {
+                let _ = std::fs::write(validated_path(path), id);
+            }
+            archived
+        };
         let archived_ptr = archived as *const ArchivedAutoloadShard;
         Some(Self {
             _mmap: mmap,
@@ -217,6 +233,38 @@ impl MmappedShard {
     fn lookup(&self, name: &str) -> Option<&ArchivedAutoloadEntry> {
         self.shard().entries.get(name)
     }
+}
+
+/// Where the identity of the last shard that passed validation is kept.
+fn validated_path(shard: &Path) -> PathBuf {
+    let mut p = shard.as_os_str().to_owned();
+    p.push(".validated");
+    PathBuf::from(p)
+}
+
+/// What makes an earlier validation still hold: the same file, unwritten
+/// since, read by the same build. ctime is the field that matters — any
+/// write moves it and, unlike mtime, no program can set it back. The build is
+/// included because the archived layout is this build's. `None` when either
+/// half is unknown, which means "validate".
+fn shard_identity(file: &File) -> Option<String> {
+    let m = file.metadata().ok()?;
+    let (bin_mtime, bin_len) = current_binary_identity()?;
+    Some(format!(
+        "{} {} {} {}.{:09} {}.{:09} {SHARD_FORMAT_VERSION} {bin_mtime} {bin_len}\n",
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
+/// Did the shard with this identity already pass validation?
+fn is_validated(shard: &Path, identity: Option<&str>) -> bool {
+    identity.is_some_and(|id| std::fs::read_to_string(validated_path(shard)).is_ok_and(|v| v == id))
 }
 
 /// Was this entry emitted by the binary that is running right now?
@@ -629,6 +677,7 @@ impl AutoloadCache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         };
+        let _ = std::fs::remove_file(validated_path(&self.path));
         crate::atomic_write::reap_orphan_temps(&self.path);
         self.invalidate_mmap();
         res
@@ -1130,6 +1179,51 @@ mod tests {
         cache.flush_pending().unwrap();
         assert_eq!(cache.get("foo"), Some(vec![1, 2, 3]));
         assert_eq!(cache.entry_count(), 1);
+    }
+
+    /// Validation is skipped only for the file that passed it. Damage that
+    /// keeps the size and puts the mtime back must still be caught, and so
+    /// must a record left by another build.
+    #[test]
+    fn validation_is_skipped_only_for_the_file_that_passed() {
+        let _g = crate::test_util::global_state_lock();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("autoloads.rkyv");
+        let cache = AutoloadCache::open(&path).unwrap();
+        cache.put_one("foo", vec![1, 2, 3], DIR, source_digest("body")).unwrap();
+        cache.flush_pending().unwrap();
+        let validated = || is_validated(&path, shard_identity(&File::open(&path).unwrap()).as_deref());
+        assert!(!validated(), "a fresh write has not been validated");
+        assert!(MmappedShard::open(&path).is_some());
+        assert!(validated());
+        // The unchecked path serves the same entry.
+        let fresh = AutoloadCache::open(&path).unwrap();
+        assert_eq!(fresh.get("foo"), Some(vec![1, 2, 3]));
+
+        // Another build's record.
+        let record = std::fs::read_to_string(validated_path(&path)).unwrap();
+        std::fs::write(validated_path(&path), record.replacen('\n', "0\n", 1)).unwrap();
+        assert!(!validated());
+        std::fs::write(validated_path(&path), &record).unwrap();
+        assert!(validated());
+
+        // Same inode, same size, mtime restored; the root is at the tail.
+        let before = std::fs::metadata(&path).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let tail = bytes.len() - 64;
+        bytes[tail..].fill(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!((before.ino(), before.len()), (after.ino(), after.len()));
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert!(!validated());
+        assert!(MmappedShard::open(&path).is_none(), "damaged shard is a miss");
     }
 
     /// A load is served by name, with no `$fpath` search, only while the
