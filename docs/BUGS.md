@@ -131,7 +131,7 @@ unit boundary is then a char boundary, and results go back through
 `parity-fuzz --mode unicode --count 1000`: 191 → 10, against both 5.9.2 and
 the dev tree. The 10 left are two upstream defects:
 
-- `${(ml:8::.:)j}`: zsh reads out of bounds (see `.github/workflows/ci.yml`).
+- `${(ml:8::.:)j}`: zsh reads out of bounds (see `.github/workflows/parity-fuzz.yml`).
 - `${(L)/(U)/(C)j}` on CJK text: zshrs emits zsh's bytes, but zsh leaks a
   raw 0x97 (`Quest`) and errors `no matches found`.
 
