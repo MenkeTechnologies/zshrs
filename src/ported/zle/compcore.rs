@@ -1449,7 +1449,7 @@ pub fn callcompfunc(s: &str, fn_name: &str) {
         if let Ok(mut tab) = crate::ported::params::paramtab().write() {
             for name in crate::ported::zle::zle_params::ZLEPARAM_NAMES {
                 if let Some(pm) = tab.get_mut(*name) {
-                    pm.level = level; // c:206 `pm->level = locallevel + 1`
+                    pm.level = crate::param_level::note(level); // c:206 `pm->level = locallevel + 1`
                     pm.node.flags |= (PM_SPECIAL | PM_REMOVABLE) as i32; // c:200
                 }
             }

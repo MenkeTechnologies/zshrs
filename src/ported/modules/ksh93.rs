@@ -341,7 +341,7 @@ pub fn ksh93_wrapper(prog: *const eprog, w: *const funcwrap, name: *mut libc::c_
         .unwrap_or(std::ptr::null_mut());
     if !pm.is_null() {
         unsafe {
-            (*pm).level = locallevel.load(Ordering::Relaxed);
+            (*pm).level = crate::param_level::note(locallevel.load(Ordering::Relaxed));
         } // c:161 pm->level = locallevel;
           //       /* Why is this necessary? */
           /* Force scoping by assignent hack */                           // c:162
@@ -358,7 +358,7 @@ pub fn ksh93_wrapper(prog: *const eprog, w: *const funcwrap, name: *mut libc::c_
             .unwrap_or(std::ptr::null_mut());
         if !pm.is_null() {
             unsafe {
-                (*pm).level = locallevel.load(Ordering::Relaxed);
+                (*pm).level = crate::param_level::note(locallevel.load(Ordering::Relaxed));
             } // c:168
             setloopvar(".sh.edcol", "CURSOR"); // c:169
             unsafe {
@@ -374,7 +374,7 @@ pub fn ksh93_wrapper(prog: *const eprog, w: *const funcwrap, name: *mut libc::c_
             .unwrap_or(std::ptr::null_mut());
         if !pm.is_null() {
             unsafe {
-                (*pm).level = locallevel.load(Ordering::Relaxed);
+                (*pm).level = crate::param_level::note(locallevel.load(Ordering::Relaxed));
             } // c:174
             setloopvar(".sh.edtext", "BUFFER"); // c:175
             unsafe {
@@ -391,7 +391,7 @@ pub fn ksh93_wrapper(prog: *const eprog, w: *const funcwrap, name: *mut libc::c_
     .unwrap_or(std::ptr::null_mut());
     if !pm.is_null() {
         unsafe {
-            (*pm).level = locallevel.load(Ordering::Relaxed);
+            (*pm).level = crate::param_level::note(locallevel.load(Ordering::Relaxed));
         } // c:180
         let name_str: String = if name.is_null() {
             String::new()
@@ -418,7 +418,7 @@ pub fn ksh93_wrapper(prog: *const eprog, w: *const funcwrap, name: *mut libc::c_
     .unwrap_or(std::ptr::null_mut());
     if !pm.is_null() {
         unsafe {
-            (*pm).level = locallevel.load(Ordering::Relaxed);
+            (*pm).level = crate::param_level::note(locallevel.load(Ordering::Relaxed));
         } // c:185
         setiparam(".sh.level", num); // c:186
     }
@@ -481,7 +481,7 @@ pub fn ksh93_wrapper(prog: *const eprog, w: *const funcwrap, name: *mut libc::c_
             .unwrap_or(std::ptr::null_mut());
             if !pm.is_null() {
                 unsafe {
-                    (*pm).level = locallevel.load(Ordering::Relaxed);
+                    (*pm).level = crate::param_level::note(locallevel.load(Ordering::Relaxed));
                 } // c:210
                 setloopvar(".sh.value", "BUFFER"); /* Hack */
                 // c:211

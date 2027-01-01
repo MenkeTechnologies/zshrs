@@ -5169,7 +5169,7 @@ pub fn paramsubst(
                         ); // c:2025-2027
                         if let Ok(mut tab) = crate::ported::params::paramtab().write() {
                             if let Some(pm) = tab.get_mut(".zsh.cmdsubst") {
-                                pm.level = crate::ported::utils::locallevel(); // c:2029
+                                pm.level = crate::param_level::note(crate::ported::utils::locallevel()); // c:2029
                             }
                         }
                     }

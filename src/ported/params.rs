@@ -2868,7 +2868,7 @@ pub fn createparam(
             // endparamscope. The `pm->level = locallevel` set happens
             // ONLY through builtin.c:2576 (PM_LOCAL path: `local x=…`).
             level: if (flags as u32 & PM_LOCAL) != 0 {
-                cur_locallevel
+                crate::param_level::note(cur_locallevel)
             } else {
                 0
             },
@@ -3108,7 +3108,7 @@ pub fn createspecialhash(name: &str, flags: i32) -> Option<Param> {
         // the shadow record's level (always 0) wouldn't trigger the
         // endparamscope unset. Now reads the canonical `locallevel`
         // global from params.rs (matching the C global).
-        pm.level = locallevel.load(Ordering::Relaxed) as i32;
+        pm.level = crate::param_level::note(locallevel.load(Ordering::Relaxed) as i32);
         // c:1205
     }
 
@@ -15714,7 +15714,12 @@ pub fn endparamscope() {
     // Array-shaped specials/tieds restore through the name-routed
     // array setter after the lock drops (same deadlock rationale).
     let mut deferred_arrays: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(mut tab) = paramtab().write() {
+    let may_have_locals = crate::param_level::may_exceed(ll);
+    debug_assert!(
+        may_have_locals || paramtab().read().map_or(true, |t| t.values().all(|pm| pm.level <= ll)),
+        "a param level was set without param_level::note"
+    );
+    if let Some(mut tab) = may_have_locals.then(|| paramtab().write().ok()).flatten() {
         let stale: Vec<(String, bool)> = tab
             .iter()
             .filter_map(|(k, pm)| {
@@ -15725,6 +15730,9 @@ pub fn endparamscope() {
                 }
             })
             .collect();
+        if stale.is_empty() {
+            crate::param_level::lower_to(ll);
+        }
         for (n, was_assoc) in stale {
             // c:5904 — `if ((pm->node.flags & (PM_SPECIAL|PM_REMOVABLE)) ==
             // PM_SPECIAL)`: a non-removable special is restored THROUGH the

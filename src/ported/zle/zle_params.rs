@@ -537,7 +537,7 @@ pub fn makezleparams(ro: i32) {
             let Some(pm) = tab.get_mut(*name) else {
                 continue; // not published (yet) — nothing to scope
             };
-            pm.level = level; // c:206
+            pm.level = crate::param_level::note(level); // c:206
             // c:215-217 — `case PM_INTEGER: ... pm->base = 10;`, which is
             // what makes `typeset -p CURSOR` print `-i10`.
             if crate::ported::zsh_h::PM_TYPE(*ty) == PM_INTEGER {

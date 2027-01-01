@@ -6164,7 +6164,7 @@ pub fn bin_typeset(
         // `typeset -gT` inside a function ties at the global level (no PM_LOCAL), so the
         // pair outlives the function; a local tie (`local -T`) belongs to this call.
         let tie_level = if (on as u32 & PM_LOCAL) != 0 { locallevel.load(Relaxed) as i32 } else { 0 };
-        apm.level = tie_level;
+        apm.level = crate::param_level::note(tie_level);
         // c:2982-2989 — `tdp = (Tieddata) zalloc(sizeof *tdp);
         // tdp->joinchar = joinchar;` — the tieddata rides on the
         // SCALAR side's pm->u.data (c:2566 `tdp->joinchar = joinchar`).
@@ -6182,7 +6182,7 @@ pub fn bin_typeset(
         spm.ename = Some(aname.to_string());
         spm.u_str = Some(if assign_initial { String::new() } else { init_arr.join(&joinsep) });
         spm.u_tied = Some(Box::new(tdp));
-        spm.level = tie_level;
+        spm.level = crate::param_level::note(tie_level);
         // c:Src/builtin.c:1956 — `static const struct gsu_scalar
         // tiedarr_gsu = { tiedarrgetfn, tiedarrsetfn, tiedarrunsetfn };`
         // The scalar side of a tied pair routes its reads/writes
@@ -7157,7 +7157,7 @@ pub fn bin_typeset(
                         env: None,
                         ename: None,
                         old: shadowed,
-                        level,
+                        level: crate::param_level::note(level),
                     });
                     if let Ok(mut tab) = paramtab().write() {
                         tab.insert(arg_name.to_string(), pm);
@@ -7589,7 +7589,7 @@ pub fn bin_typeset(
             // pre-set by a prior scope.
             if let Ok(mut tab) = paramtab().write() {
                 if let Some(pm) = tab.get_mut(arg_name) {
-                    pm.level = cur_locallevel; // c:2575
+                    pm.level = crate::param_level::note(cur_locallevel); // c:2575
                                                // c:2691 + c:4087 arrsetfn — flags that affect the
                                                // VALUE store (PM_UNIQUE dedup, PM_LEFT/RIGHT_B/Z
                                                // padding width) must land on pm.flags BEFORE

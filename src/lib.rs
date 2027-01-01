@@ -270,6 +270,10 @@ pub mod alloc_signal_guard;
 /// system calls while the shell has no children.
 #[path = "extensions/child_mask.rs"]
 pub mod child_mask;
+/// `param_level` submodule — bound on parameter scope levels, so a function
+/// without locals returns without walking the parameter table.
+#[path = "extensions/param_level.rs"]
+pub mod param_level;
 /// `reaped_status` submodule — the raw wait statuses the SIGCHLD reaper
 /// collected, so a targeted `waitpid` that loses the race to it can
 /// still read the status it needed (C never needs this: it has exactly

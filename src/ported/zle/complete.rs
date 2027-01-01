@@ -2376,7 +2376,7 @@ pub fn addcompparams(cp: &[compparam], pp: &mut [Option<String>], mut tab: Optio
             }
         };
         pp[i] = Some(c.name.to_string()); // c:1316
-        node.level = level; // c:1317
+        node.level = crate::param_level::note(level); // c:1317
         match c.var {
             // c:1318 — `if ((pm->u.data = cp->var))`
             compvar::NULL => {
@@ -2457,7 +2457,7 @@ pub fn makecompparams() {
     addcompparams(COMPKPARAMS, kp, Some(&mut tht)); // c:1361
     if let Ok(mut t) = paramtab().write() {
         if let Some(cpm) = t.get_mut(COMPSTATENAME) {
-            cpm.level = crate::ported::params::locallevel.load(Ordering::Relaxed) + 1; // c:1358
+            cpm.level = crate::param_level::note(crate::ported::params::locallevel.load(Ordering::Relaxed) + 1); // c:1358
             cpm.gsu_h = Some(Box::new(compstate_gsu.clone())); // c:1359
             cpm.u_hash = Some(tht); // c:1360
         }

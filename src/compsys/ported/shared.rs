@@ -95,7 +95,7 @@ pub fn declare_locals(names: &[&str], kind: u32) {
         // plus the attribute stamp so `typeset -U` keeps PM_UNIQUE.
         if let Ok(mut tab) = paramtab().write() {
             if let Some(pm) = tab.get_mut(*name) {
-                pm.level = cur;
+                pm.level = crate::param_level::note(cur);
                 pm.node.flags |= (kind & PM_UNIQUE) as i32;
                 // c:2425 — `pm->node.flags = (PM_TYPE(pm->node.flags) | on
                 // | PM_SPECIAL) & ~off;`. `createparam` deliberately drops
