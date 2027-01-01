@@ -266,6 +266,10 @@ pub mod provenance;
 /// `malloc` (C brackets `malloc` with `queue_signals`, Src/mem.c:965-970).
 #[path = "extensions/alloc_signal_guard.rs"]
 pub mod alloc_signal_guard;
+/// `child_mask` submodule — makes only the SIGCHLD mask changes of a pipeline
+/// that change something.
+#[path = "extensions/child_mask.rs"]
+pub mod child_mask;
 /// `param_level` submodule — bound on parameter scope levels, so a function
 /// without locals returns without walking the parameter table.
 #[path = "extensions/param_level.rs"]

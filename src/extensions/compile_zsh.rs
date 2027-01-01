@@ -1422,15 +1422,22 @@ impl ZshCompiler {
         // (c:3674-3682). A simple command is marked at dispatch, once it is
         // known to be a builtin or a function.
         let cursh = pipe.next.is_none() && is_cursh_command(&pipe.cmd);
+        let kind = if cursh {
+            1
+        } else if crate::child_mask::is_light(pipe) {
+            2
+        } else {
+            0
+        };
         let depth = self.execpline_depth;
         self.builder.emit(Op::LoadInt(depth as i64), 0);
-        if cursh {
-            self.builder.emit(Op::LoadInt(1), 0);
+        if kind != 0 {
+            self.builder.emit(Op::LoadInt(kind), 0);
         }
         self.builder.emit(
             Op::CallBuiltin(
                 crate::fusevm_bridge::BUILTIN_EXECPLINE_CHILD_BLOCK,
-                if cursh { 2 } else { 1 },
+                if kind != 0 { 2 } else { 1 },
             ),
             0,
         );

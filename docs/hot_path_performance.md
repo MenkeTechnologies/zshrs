@@ -259,6 +259,11 @@ parse time.
 - Trace-JIT lookups on loops that can never compile — a chunk containing
   `Op::CallBuiltin` is refused by every tier, and every shell loop contains one.
   `fusevm_bridge.rs::select_jit_tier` turns tracing off for those chunks.
+- `sigprocmask` calls per pipeline that change nothing — C brackets every
+  `execpline` with two (`exec.c:1748`, `:2017`). `extensions/child_mask.rs`
+  remembers whether SIGCHLD is blocked and makes only the calls that change it;
+  a plain `:`, `true`, `false`, `[` or `test` statement takes no block, as
+  `execsimple` takes none for assignments, `[[ ]]` and `(( ))`.
 - Scope exit walked all of `paramtab` — `extensions/param_level.rs` keeps an
   upper bound on the level of any live parameter, so a function without locals
   returns without the walk. Every writer of a nonzero level must go through

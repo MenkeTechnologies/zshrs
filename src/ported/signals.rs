@@ -231,6 +231,9 @@ pub fn signal_block(set: &libc::sigset_t) -> libc::sigset_t {
         // sigprocmask changes the mask of EVERY thread, so unblocking a signal
         // here made it deliverable to the helper threads too (signal_thread.rs).
         libc::pthread_sigmask(libc::SIG_BLOCK, set, &mut oset);
+        if libc::sigismember(set, libc::SIGCHLD) == 1 {
+            crate::child_mask::note(true);
+        }
     }
     oset
 }
@@ -244,6 +247,9 @@ pub fn signal_unblock(set: &libc::sigset_t) -> libc::sigset_t {
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, set, &mut oset);
+        if libc::sigismember(set, libc::SIGCHLD) == 1 {
+            crate::child_mask::note(false);
+        }
     }
     oset
 }
@@ -259,6 +265,7 @@ pub fn signal_setmask(set: &libc::sigset_t) -> libc::sigset_t {
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::pthread_sigmask(libc::SIG_SETMASK, set, &mut oset);
+        crate::child_mask::note(libc::sigismember(set, libc::SIGCHLD) == 1);
     }
     oset
 }
