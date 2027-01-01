@@ -1004,7 +1004,10 @@ pub fn docomplete(lst: i32) -> i32 {
     // unterminated compound, …) completed the whole buffer instead of nothing:
     // `echo $(gr<TAB>` offered 47315 matches where zsh offers none.
 
+    let ne = *crate::ported::utils::noerrs_lock().lock().unwrap(); // c:604
+    crate::ported::utils::set_noerrs(1); // c:663
     let s = get_comp_string(); // c:664
+    crate::ported::utils::set_noerrs(ne); // c:668
     let s_word: String = s.clone().unwrap_or_default();
     tracing::debug!(target: "compsys_args", ?s, wb = WB.load(Ordering::SeqCst), we = WE.load(Ordering::SeqCst), lincmd = LINCMD.load(Ordering::SeqCst), inwhat = crate::ported::zle::compcore::INWHAT.load(Ordering::SeqCst), "get_comp_string result");
     // c:676-696 — "If we added chline to the line buffer, reset the original
@@ -1868,6 +1871,14 @@ pub fn get_comp_string() -> Option<String> {
     }
     NBRBEG.store(0, Ordering::SeqCst); // c:1122
     NBREND.store(0, Ordering::SeqCst);
+    // c:1123-1125 — inserting a match inside an open brace sets these again
+    // (compresult.c:626) after compcore.c:359 cleared them. Left over, they make
+    // `add_match_data` reject every match on a line without that brace.
+    for cell in [&LASTPREBR, &LASTPOSTBR] {
+        if let Some(m) = cell.get() {
+            *m.lock().unwrap() = None;
+        }
+    }
 
     // c:1134 — signal the lexer whether to expand aliases.
     set_noaliases(isset(COMPLETEALIASES));
@@ -2029,13 +2040,11 @@ pub fn get_comp_string() -> Option<String> {
         INSUBSCR.store(0, Ordering::SeqCst); // c:1167
         clwpos = -1; // c:1168
         zcontext_save(); // c:1169
-                         // c:1170 — `lexflags = LEXFLAGS_ZLE`. ACTIVE is OR'd in so the lexer
-                         // TOLERATES an unterminated quote/backtick/brace at the cursor (the
-                         // word being completed): the `!(lexflags & LEXFLAGS_ACTIVE)` guards on
-                         // the unmatched → LEXERR / zerr paths (lex.c:1320/1344/1383/1445) then
-                         // keep the partial word a usable STRING instead of aborting the
-                         // completion with "unmatched \"".
-        LEX_LEXFLAGS.set(LEXFLAGS_ZLE | crate::ported::zsh_h::LEXFLAGS_ACTIVE);
+                         // c:1170 — without LEXFLAGS_ACTIVE, which is bufferwords()' own
+                         // (hist.c:3406): an unterminated quote must come back LEXERR, so
+                         // that c:1215-1227 can tell an odd quote count (a STRING) from an
+                         // even one, as in `"${PA"`, which is no completable word.
+        LEX_LEXFLAGS.set(LEXFLAGS_ZLE);
         // c:1171 — `inpush(dupstrspace(linptr), 0, NULL)`. `linptr` is
         // BYTE-metafied; the input layer reads the pipeline's char form, so
         // it is decoded the way script input is (see `doexpandhist`), and

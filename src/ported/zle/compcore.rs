@@ -4285,27 +4285,24 @@ pub fn addmatches(
     // c:2339 / c:2366 — either the ppre or the psuf probe can conclude that
     // NO candidate can match (`*argv = NULL`), which skips the whole add.
     let mut ppre_nomatch = false;
+    // c:2084 — `Cline lc = NULL, pline = NULL, sline = NULL;`
+    let mut pline: Option<Box<Cline>> = None;
+    let mut sline: Option<Box<Cline>> = None;
     if (dat.aflags & CAF_MATCH) != 0 {
         // ppre is quoted below (c:2288) in C before this block; do the same
         // ordering here so lengths line up with the on-line text.
         let ppre_q: Option<String> = dat.ppre.as_deref().map(|existing| {
             if (dat.flags & CMF_FILE) != 0 {
-                tildequote(existing, if (dat.aflags & CAF_QUOTE) != 0 { 0 } else { 1 })
+                tildequote(existing, if (dat.aflags & CAF_QUOTE) != 0 { 1 } else { 0 })
             } else {
-                multiquote(existing, if (dat.aflags & CAF_QUOTE) != 0 { 0 } else { 1 })
+                multiquote(existing, if (dat.aflags & CAF_QUOTE) != 0 { 1 } else { 0 })
             }
         });
         if let Some(ppre) = ppre_q.as_deref() {
             if !ppre.is_empty() {
-                // NOTE: `dat.ppre` is left UNquoted here — the canonical
-                // quoting happens in the c:2288 block below. `ppre_q` is a
-                // local, same-quoting copy used only for the length math.
+                // `dat.ppre` itself is quoted in the c:2288 block below.
                 let lpl = ppre.len();
-                // c:2314 — `ml = match_str(lpre, ppre, …, part=1)`. Reset the
-                // match accumulators first so this probe doesn't leak into the
-                // per-candidate comp_match (the Rust threads the match Cline
-                // through comp_match's own output, and instmatch re-inserts
-                // dat.ppre from the Cmatch, so the probe's `pline` is unused).
+                // c:2319 — `ml = match_str(lpre, s, &bpl, 0, NULL, 0, 0, 1)`.
                 crate::ported::zle::compmatch::start_match();
                 let ml = crate::ported::zle::compmatch::match_str(
                     lpre.as_bytes(),
@@ -4318,7 +4315,9 @@ pub fn addmatches(
                     1,
                 );
                 if ml >= 0 {
-                    // c:2318-2325 — matcher matched the prefix.
+                    // c:2320-2329 — the parts matched so far are PPRE's share
+                    // of the unambiguous string.
+                    pline = crate::comp_match_handles::take_probe_parts(0);
                     let cut = (ml as usize).min(lpre.len());
                     lpre = lpre[cut..].to_string();
                     bcp = ml;
@@ -4355,10 +4354,7 @@ pub fn addmatches(
             if !psuf.is_empty() {
                 let lsl = psuf.len();
                 // c:2345 — `ml = match_str(lsuf, s, &bsl, 0, NULL, 1, 0, 1)`
-                // — sfx=1, test=1. Bracket it with start_match() for the same
-                // reason as the ppre probe above: this is a PROBE, its match
-                // accumulators must not leak into the per-candidate
-                // comp_match that follows.
+                // — sfx=1, part=1.
                 crate::ported::zle::compmatch::start_match();
                 let ml = crate::ported::zle::compmatch::match_str(
                     lsuf.as_bytes(),
@@ -4371,6 +4367,10 @@ pub fn addmatches(
                     1,
                 );
                 if ml >= 0 {
+                    // c:2346-2355 — likewise for PSUF, in suffix order.
+                    sline = crate::ported::zle::compmatch::revert_cline(
+                        crate::comp_match_handles::take_probe_parts(CLF_SUF),
+                    );
                     // c:2357-2359 — `lsuf[llsl - ml] = '\0'; llsl -= ml;
                     //                bcs = ml;`. `ml` is a byte count, so cut
                     // the bytes rather than the &str.
@@ -4726,9 +4726,9 @@ pub fn addmatches(
                 dat.pre.as_deref(),
                 dat.prpre.as_deref().unwrap_or(""),
                 dat.ppre.as_deref().unwrap_or(""),
-                None, // pline (path-prefix Cline; unused on this path)
+                pline.clone(),
                 dat.psuf.as_deref().unwrap_or(""),
-                None, // sline (path-suffix Cline; unused on this path)
+                sline.clone(),
                 dat.suf.as_deref(),
                 dat.flags,
                 isexact,

@@ -62623,15 +62623,26 @@ ends. In a widget that repaints the prompt, which reads the job table, and
 zshrs's `update_job` still held the table's lock. The call is now made once the
 lock is released.
 
-## #1225 — completion: `$words` in `(( … ))` and the `"${name` word differ from zsh
+## #1225 — completion: `$words` in `(( … ))`, the `"${name` word and matched `-p`/`-s` affixes differed from zsh — fixed
 
-**Status:** open. Found by the same fuzzing.
+**Status:** fixed. Found by the same fuzzing. Pinned by
+`parity::completion_engine_state_parity`.
 
-- `(( $HO<TAB>`: zsh's `$words` is ` $HO`, zshrs's is `(( $HO`. The completion
-  itself is the same.
-- `print "${PA"` with the cursor before the last `"`: zsh does not call the
-  completion function, zshrs does.
-- `compadd -p a/ -M 'l:|=* r:|=*' -- foo` on `/`: zsh's unambiguous string is
-  `afoo`, zshrs's is `a/foo`.
-- With `compstate[insert]=all` in an open brace (`{a,f<TAB>`), zsh inserts a
-  single match twice, zshrs once.
+- `(( $HO<TAB>`: `$words` was `(( $HO`, zsh's is ` $HO`; and `print "${PA"`
+  with the cursor before the last `"` called the completion function, zsh does
+  not. `get_comp_string` lexed with `LEXFLAGS_ACTIVE` as well as `LEXFLAGS_ZLE`
+  (`zle_tricky.c:1170`). That flag had also hidden that `docomplete` did not set
+  `noerrs` around the call (`zle_tricky.c:663`).
+- `compadd -p a/ -M 'l:|=* r:|=*' -- foo` on `/`: `$compstate[unambiguous]` was
+  `a/foo`, zsh's is `afoo`. The parts a matcher matched of the `-p`/`-s` affix
+  were dropped and the affix's own text used (`compcore.c:2318-2369`).
+
+## #1226 — after one completion inside an open brace, completion found nothing on other lines — fixed
+
+**Status:** fixed. Pinned by `parity::completion_engine_state_parity`.
+
+After `print {a,f<TAB>` inserted a match, every completion on a line without that
+brace added no matches, until another one inside a brace did.
+Inserting a match records the text around the brace (`lastprebr`/`lastpostbr`),
+`add_match_data` rejects matches that do not have it, and `get_comp_string` did
+not clear it first (`zle_tricky.c:1123-1125`).

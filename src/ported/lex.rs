@@ -1105,6 +1105,13 @@ impl lexbufstate {
 // own input needs its own state (bucket-1 per PORT_PLAN.md).
 // =============================================================================
 thread_local! {
+    /// !!! RUST-ONLY !!! Inside a `$(...)` of a line lexed for completion or
+    /// `bufferwords`: `skipcomm` clears LEXFLAGS_ZLE there (c:2233), but the
+    /// characters still come from the pushed string, so `hungetc` and the
+    /// re-read in `hgetc` must keep `inbufct` right.
+    static LEX_COUNT_INBUF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+thread_local! {
     /// Input source (owned). C uses input-stack `struct inputstack` +
     /// `hgetc()` (lex.c:input.c); zshrs P7 collapses to an owned String
     /// until the inputstack subsystem is ported.
@@ -3438,11 +3445,10 @@ fn gettokstr(c: char, sub: bool) -> lextok {
         zerr(&format!("unmatched {}", unmatched));
     }
 
-    // c:1447-1453 — `zerr("closing brace expected");` when in_brace_param
-    // is still open at end of token. Suppressed while actively lexing for ZLE
-    // completion (LEXFLAGS_ACTIVE): `echo ${PA<Tab>` is an open brace at the
-    // cursor, not a syntax error — zsh completes it to `${PATH}`.
-    if in_brace_param > 0 && LEX_LEXFLAGS.get() & LEXFLAGS_ACTIVE == 0 {
+    // c:1447-1453 — `if (in_brace_param) { …; zerr("closing brace expected"); }`.
+    // Completion lexes `echo ${PA<Tab>` with `noerrs = 1`, so this only raises
+    // errflag there (cleared at zle_tricky.c:1463).
+    if in_brace_param > 0 {
         zerr("closing brace expected");
     }
     // c:1453-1469 — `} else if (unset(IGNOREBRACES) && !sub &&
@@ -5098,6 +5104,11 @@ fn skipcomm() -> Result<(), ()> {
     // c:2218-2234 — no ZLE specials down here, and no LEXFLAGS_NEWLINE:
     // parse_event needs embedded newlines to be real separators when it
     // looks for the OUTPAR token.
+    // !!! RUST-ONLY !!! — the input is still the pushed string, so the
+    // `inbufct` bookkeeping of `hungetc`/`hgetc` goes on without the flag.
+    let outer_count_inbuf = LEX_COUNT_INBUF.get();
+    LEX_COUNT_INBUF
+        .set(outer_count_inbuf || LEX_LEXFLAGS.get() & (LEXFLAGS_ZLE | LEXFLAGS_ACTIVE) != 0);
     LEX_LEXFLAGS.set(LEX_LEXFLAGS.get() & !(LEXFLAGS_ZLE | LEXFLAGS_NEWLINE));
     LEX_DBPARENS.set(false); // c:2234 — restored by zcontext_restore_partial
 
@@ -5132,6 +5143,7 @@ fn skipcomm() -> Result<(), ()> {
     let new_lexstop = LEX_LEXSTOP.get();
 
     crate::ported::context::zcontext_restore_partial(ZCONTEXT_LEX | ZCONTEXT_PARSE); // c:2262
+    LEX_COUNT_INBUF.set(outer_count_inbuf);
 
     if LEX_LEX_ADD_RAW.get() != 0 {
         // c:2264-2269 — "Keep going, so retain the raw variables."
@@ -5595,7 +5607,7 @@ pub(crate) fn hgetc() -> Option<char> {
         // any other read (C's ingetc `inbufct--`). Mirror it so the
         // hungetc(+1)/reread(-1) pair stays balanced; scoped to
         // LEXFLAGS_ZLE|LEXFLAGS_ACTIVE for the same reason as the hungetc restore.
-        if LEX_LEXFLAGS.get() & (LEXFLAGS_ZLE | LEXFLAGS_ACTIVE) != 0 {
+        if LEX_COUNT_INBUF.get() || LEX_LEXFLAGS.get() & (LEXFLAGS_ZLE | LEXFLAGS_ACTIVE) != 0 {
             crate::ported::input::inbufct.with(|ct| ct.set(ct.get() - 1));
         }
         // !!! RUST-ONLY !!! — the re-read keeps the frame tag it was queued
@@ -5939,7 +5951,7 @@ fn hungetc(c: char) {
     // Rust-only LEX_INPUT window where `inbufct` isn't tracked, so it
     // must not be perturbed. Paired with the matching `inbufct--` on the
     // unget re-read in hgetc so the count stays balanced.
-    if LEX_LEXFLAGS.get() & (LEXFLAGS_ZLE | LEXFLAGS_ACTIVE) != 0 {
+    if LEX_COUNT_INBUF.get() || LEX_LEXFLAGS.get() & (LEXFLAGS_ZLE | LEXFLAGS_ACTIVE) != 0 {
         crate::ported::input::inbufct.with(|ct| ct.set(ct.get() + 1));
     }
 }

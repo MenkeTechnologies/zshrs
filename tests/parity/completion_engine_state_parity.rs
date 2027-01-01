@@ -14,23 +14,35 @@ use crate::zpty_probe::{assert_same_dump, dump_widget, sq, DUMP_KEY_PUMPED, OPEN
 const WORDS: &str = "st=\"$CURRENT:${(j:,:)${(@qq)words}}:$compstate[context]\"";
 /// Records the unambiguous string and the cursor in it, after they are added.
 /// Reading `nmatches` first makes the engine build its permanent match list.
-const UNAMBIGUOUS: &str = "st=\"$compstate[nmatches]:$compstate[unambiguous]:$compstate[unambiguous_cursor]\"";
+const UNAMBIGUOUS: &str =
+    "st=\"$compstate[nmatches]:$compstate[unambiguous]:$compstate[unambiguous_cursor]\"";
 
 /// TAB on `left` with the cursor before `right`, completed by a widget whose
 /// body is `body`.
 fn tab(body: &str, left: &str, right: &str) -> String {
     let back = "\\C-b".repeat(right.chars().count());
+    type_keys(
+        body,
+        &[&format!("{}$'{back}\\t'", sq(&format!("{left}{right}")))],
+    )
+}
+
+/// Types each of `keys` (shell words) at a widget whose body is `body`,
+/// letting the shell finish with one before sending the next.
+fn type_keys(body: &str, keys: &[&str]) -> String {
+    let writes: String = keys
+        .iter()
+        .map(|k| format!("zpty -w -n w {k}; pump\n"))
+        .collect();
     format!(
         "{OPEN_PUMPED}
 zpty -w w {}
-zpty -w w 'zle -C t complete-word _f; bindkey \"^I\" t'
+zpty -w w 'setopt completeinword; zle -C t complete-word _f; bindkey \"^I\" t'
 {}
 pump
-zpty -w -n w {}$'{back}\\t'; pump
-{DUMP_KEY_PUMPED}",
+{writes}{DUMP_KEY_PUMPED}",
         sq(&format!("_f() {{ {body} }}")),
         dump_widget("\"BUF=[$BUFFER] CUR=[$CURSOR] ST=[$st]\""),
-        sq(&format!("{left}{right}")),
     )
 }
 
@@ -92,6 +104,79 @@ fn a_hidden_suffix_joins_the_end_of_the_match() {
             &format!("`{body}`"),
         );
     }
+}
+
+/// c:Src/Zle/zle_tricky.c:1170 — the line is lexed with LEXFLAGS_ZLE alone, so
+/// an unfinished `((` keeps only its text as the word, and a nested quote inside
+/// an open `"${` (c:1215-1227, an even number of quotes) is no word at all: the
+/// function is not called.
+#[test]
+fn unfinished_arithmetic_and_quoted_brace_parameters_lex_as_in_zsh() {
+    for (left, right) in [("(( $HO", ""), ("print \"${PA", "\""), ("print \"${HO", "")] {
+        assert_same_dump(
+            &tab(&format!("{WORDS}; compadd -- HOME PATH"), left, right),
+            &format!("`{left}` before `{right}`"),
+        );
+    }
+}
+
+/// c:Src/Zle/compcore.c:2318-2369 — what a matcher matched of the `-p`/`-s`
+/// affix is what goes into the unambiguous string, not the affix's own text.
+#[test]
+fn a_matched_path_affix_contributes_its_matched_parts() {
+    for (body, left, right) in [
+        ("compadd -p a/ -M 'l:|=* r:|=*' -- foo", "print /", ""),
+        (
+            "compadd -p ab/ -M 'm:{a-z}={A-Z}' -- foo fob",
+            "print a",
+            "",
+        ),
+        // `-Q`: the prefix is already quoted (c:2288-2291).
+        (
+            "compadd -Q -p '$HOME/' -M 'r:|/=* r:|=*' -- foo fob",
+            "print $HOME/",
+            "",
+        ),
+        (
+            "compadd -s b/c -M 'r:|/=* r:|=*' -- foo fob",
+            "print f",
+            "/",
+        ),
+        (
+            "compadd -s bcd -M 'm:{a-zA-Z}={A-Za-z}' -- foo fob",
+            "print f",
+            "CD",
+        ),
+    ] {
+        assert_same_dump(
+            &tab(&format!("{body}; {UNAMBIGUOUS}"), left, right),
+            &format!("`{body}` on `{left}` before `{right}`"),
+        );
+    }
+}
+
+/// c:Src/Zle/zle_tricky.c:1123-1125 — the text around an open brace is
+/// forgotten when the next completion starts. Kept, it filtered out every match
+/// on the lines typed after one `{a,f<TAB>`.
+#[test]
+fn completing_in_an_open_brace_does_not_affect_later_completions() {
+    assert_same_dump(
+        &type_keys(
+            "compadd -S ' ' -- foobar",
+            &["'print {a,f'$'\\t'", "$'\\C-u''print f'$'\\t'"],
+        ),
+        "a completion on a plain line after one inside `{a,`",
+    );
+}
+
+/// A `}` right after the cursor in an unfinished `$(` is read, pushed back and
+/// read again (c:Src/lex.c:1457-1469); losing count of it never ended.
+#[test]
+fn a_brace_after_the_cursor_in_a_command_substitution_terminates() {
+    assert_same_dump(
+        &tab("compadd -- foobar", "print $(f", "}"),
+        "`print $(f` before `}`",
+    );
 }
 
 /// c:Src/jobs.c:582 — the window size is re-read when a foreground job ends.

@@ -20,8 +20,9 @@
 //! inner `Vec` mutex is locked — the only way a completer body could deadlock
 //! against `begcmgroup` (std `Mutex` is not reentrant).
 
-use crate::ported::zle::comp_h::{Aminfo, Cexpl, Cmatch, Cmatcher, Cmgroup};
+use crate::ported::zle::comp_h::{Aminfo, Cexpl, Cline, Cmatch, Cmatcher, Cmgroup, CLF_SUF};
 use crate::ported::zle::compcore::{allccs, expls, fmatches, matches};
+use crate::ported::zle::compmatch;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
@@ -340,4 +341,30 @@ pub fn unambig_line() -> (String, i32) {
         .and_then(|l| cline_str(Some(l), 0, Some(&mut ccache), None))
         .unwrap_or_default();
     (scache, ccache)
+}
+
+/// The parts `match_str` collected for a `compadd -p`/`-s` path affix, taken out
+/// of the accumulators (`compcore.c:2320-2329`, and `:2346-2355` with
+/// `flags = CLF_SUF`): leftover sub-parts are hung off one more part at the end.
+/// `None` when no matcher was used, as C's NULL `matchparts`.
+pub fn take_probe_parts(flags: i32) -> Option<Box<Cline>> {
+    let take = |cell: &'static std::sync::OnceLock<Mutex<Option<Box<Cline>>>>| {
+        cell.get()
+            .and_then(|m| m.lock().ok().and_then(|mut g| g.take()))
+    };
+    let mut parts = take(&compmatch::MATCHPARTS);
+    if let Some(subs) = take(&compmatch::MATCHSUBS) {
+        let mut tmp = compmatch::get_cline(None, 0, None, 0, None, 0, flags);
+        if flags & CLF_SUF != 0 {
+            tmp.suffix = Some(subs);
+        } else {
+            tmp.prefix = Some(subs);
+        }
+        let mut tail = &mut parts;
+        while let Some(node) = tail {
+            tail = &mut node.next;
+        }
+        *tail = Some(tmp);
+    }
+    parts
 }
