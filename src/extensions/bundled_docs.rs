@@ -40,6 +40,9 @@ include!(concat!(env!("OUT_DIR"), "/zsh_docs_id.rs"));
 /// refreshes them instead of leaving a stale set from an older build.
 const STAMP: &str = ".zshrs-docs-version";
 
+/// Set once [`publish_into`] has checked the files for this process.
+static CHECKED_AT_ENTRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// What [`STAMP`] holds: crate version plus the bundle's content hash.
 /// The version alone is not enough — the pages can change within a
 /// version, and then a version-only stamp never triggers a rewrite.
@@ -288,6 +291,9 @@ fn fish_dropin() -> bool {
 /// `setenv` cannot reach. The binary entry calls [`publish_into`] on that
 /// snapshot for the shell-visible half.
 ///
+/// The files were already checked on disk if [`publish_into`] ran, and are not
+/// checked again.
+///
 /// `HELPDIR` is not published here, or anywhere else in the environment:
 /// it is a shell parameter only, seeded by [`seed_helpdir_param`] once
 /// paramtab exists.
@@ -295,7 +301,9 @@ pub fn install_and_publish() {
     if crate::dash_mode::zsh_dropin() || fish_dropin() {
         return; // `--zsh`: zsh publishes no bundled MANPATH/INFOPATH entries
     }
-    let _ = ensure_installed();
+    if !CHECKED_AT_ENTRY.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = ensure_installed();
+    }
     for (var, dir) in published_dirs() {
         prepend_search_path(var, &dir);
     }
@@ -316,6 +324,7 @@ pub fn publish_into(env: &mut Vec<(String, String)>) {
         return; // `--zsh`: zsh publishes no bundled MANPATH/INFOPATH entries
     }
     let _ = ensure_installed();
+    CHECKED_AT_ENTRY.store(true, std::sync::atomic::Ordering::Relaxed);
     for (var, dir) in published_dirs() {
         let dir = dir.to_string_lossy().into_owned();
         match env.iter_mut().find(|(k, _)| k == var) {

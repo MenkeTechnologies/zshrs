@@ -193,6 +193,25 @@ fn resolve_startup_config_path(raw: &str) -> PathBuf {
     }
     PathBuf::from(s)
 }
+/// The parsed document at `path`. Startup asks for `zshrs.toml` from several
+/// places (log level, daemon probe, provenance, worker pool); the parse is kept
+/// and reused while the file is unchanged on disk, so an edit is still seen by
+/// the next reader.
+pub fn read_document(path: &std::path::Path) -> std::io::Result<Result<toml::Table, toml::de::Error>> {
+    use std::os::unix::fs::MetadataExt;
+    type Stamp = (std::path::PathBuf, u64, u64, i64, i64);
+    static LAST: std::sync::Mutex<Option<(Stamp, toml::Table)>> = std::sync::Mutex::new(None);
+    let meta = std::fs::metadata(path)?;
+    let stamp: Stamp = (path.to_path_buf(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, table)) = last.as_ref().filter(|(s, _)| *s == stamp) {
+        return Ok(Ok(table.clone()));
+    }
+    let parsed = std::fs::read_to_string(path)?.parse::<toml::Table>();
+    *last = parsed.as_ref().ok().map(|table| (stamp, table.clone()));
+    Ok(parsed)
+}
+
 /// `read_config_full` — see implementation.
 pub fn read_config_full() -> Config {
     let defaults = Config {
@@ -208,13 +227,10 @@ pub fn read_config_full() -> Config {
         Some(p) => p,
         None => return defaults,
     };
-    let body = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
+    let parsed = match read_document(&path) {
         Err(_) => return defaults,
-    };
-    let parsed = match body.parse::<toml::Table>() {
-        Ok(t) => t,
-        Err(e) => {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
             tracing::warn!(path = %path.display(), error = %e, "zshrs.toml: parse failed; using defaults");
             return defaults;
         }
@@ -367,13 +383,8 @@ pub fn read_log_directive() -> String {
         Some(p) => p,
         None => return DEFAULT.into(),
     };
-    let body = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return DEFAULT.into(),
-    };
-    let parsed = match body.parse::<toml::Table>() {
-        Ok(t) => t,
-        Err(_) => return DEFAULT.into(),
+    let Ok(Ok(parsed)) = read_document(&path) else {
+        return DEFAULT.into();
     };
     parsed
         .get("log")

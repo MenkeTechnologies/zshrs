@@ -256,4 +256,30 @@ parse time.
   the body text changes) plus the cross-process rkyv shard
   `extensions/deparse_cache.rs` (`$ZSHRS_HOME/deparse.rkyv`).
 
-All three changed implementation only, certified by an unchanged parity result.
+- Trace-JIT lookups on loops that can never compile — a chunk containing
+  `Op::CallBuiltin` is refused by every tier, and every shell loop contains one.
+  `fusevm_bridge.rs::select_jit_tier` turns tracing off for those chunks.
+- Two `sigprocmask` calls per pipeline — C blocks SIGCHLD around `execpline`
+  (`exec.c:1748`); `extensions/child_mask.rs` records the block in a flag while
+  the shell has no children and applies it to the kernel before the first fork,
+  before any real mask change, and before `sigsuspend`.
+- Scope exit walked all of `paramtab` — `extensions/param_level.rs` keeps an
+  upper bound on the level of any live parameter, so a function without locals
+  returns without the walk. Every writer of a nonzero level must go through
+  `param_level::note`; a debug assertion checks the bound.
+- Plain scalar read and write, part of #10/#11 — `extensions/plain_param.rs`
+  does one table lookup for a parameter with no attribute, hook or reserved
+  name, and hands everything else to the ported path.
+- Startup: no `getpwuid` when `$HOME` is set (a directory-service round trip on
+  macOS), one parse of `zshrs.toml` per process, no directive matcher for a bare
+  log level, and chained fixups in the arm64 macOS link (`build.rs`).
+
+These changed implementation only, certified by an unchanged parity result, with
+one exception: when `$HOME` is overridden, the shell starts in the real home
+directory and `$PWD` names it by another path, `$PWD` keeps its inherited
+spelling.
+
+What is left at startup is mostly outside the shell's own code: on macOS, dyld
+resolves each imported libSystem symbol with a search through the libSystem
+re-exports, so the cost grows with the number of symbols the binary imports
+(`nm -u`). Fewer imported symbols is the next lever there.

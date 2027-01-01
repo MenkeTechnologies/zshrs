@@ -1645,9 +1645,9 @@ What remains is up to the host:
   held at fork time.
 - **The panic hook and NSS.** The child replaces the panic hook with
   `std::panic::set_hook`, which takes the hook lock for writing; a host
-  thread that was panicking at fork time held it. Shell startup
-  (`ShellExecutor::new`) looks up the home directory through `getpwuid`,
-  whose NSS / libinfo internals have their own locks; a host thread
+  thread that was panicking at fork time held it. Without an inherited
+  `$HOME`, shell startup (`ShellExecutor::new`) looks up the home directory
+  through `getpwuid`, whose NSS / libinfo internals have their own locks; a host thread
   inside `getpwuid` or `getpwnam` at fork time can hang the child there.
 - **A host that also runs zshrs in-process.** zshrs keeps parameters,
   options, aliases and functions in process-wide tables. `run_program`

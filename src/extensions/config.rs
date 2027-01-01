@@ -407,18 +407,15 @@ pub fn current() -> &'static ZshrsConfig {
 /// zshrs-original — no C counterpart. Defaults preserve startup
 /// silently (per the project's "no startup chatter" rule).
 pub fn load_from(path: &Path) -> ZshrsConfig {
-    match std::fs::read_to_string(path) {
-        Ok(content) => match toml::from_str::<ZshrsConfig>(&content) {
-            Ok(mut config) => {
+    match crate::daemon_presence::read_document(path) {
+        Ok(document) => match document.and_then(|t| Ok((t.contains_key("zle"), t.try_into::<ZshrsConfig>()?))) {
+            Ok((has_zle, mut config)) => {
                 // Serde cannot report whether the `[zle]` TABLE was present —
                 // `#[serde(default)]` fills the struct either way — and the
                 // distinction is load-bearing: an explicitly configured editor
                 // survives `zshrs -f`, an unconfigured one does not. Ask the
                 // parsed document instead of the struct.
-                config.zle.configured = content
-                    .parse::<toml::Table>()
-                    .map(|t| t.contains_key("zle"))
-                    .unwrap_or(false);
+                config.zle.configured = has_zle;
                 tracing::info!(path = %path.display(), "config loaded");
                 config
             }

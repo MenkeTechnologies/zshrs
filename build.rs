@@ -112,6 +112,17 @@ fn main() {
     #[cfg(target_os = "macos")]
     println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
 
+    // Chained fixups: the kernel rebases a data page when it is first touched.
+    // rustc's macOS 11 deployment target makes ld emit the older opcode format,
+    // for which dyld rewrites every pointer in the constant tables on each
+    // process start. The format needs macOS 11; the x86_64 target supports
+    // older releases, so only arm64 gets it.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+    {
+        println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");
+    }
+
     // Emit the `config.h` values that C's ./configure derives on the
     // build host rather than hard-codes. See `emit_config_h_env`.
     emit_config_h_env();

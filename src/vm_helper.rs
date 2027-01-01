@@ -2479,6 +2479,7 @@ impl ShellExecutor {
     /// `new` — see implementation.
     pub fn new() -> Self {
         tracing::debug!("ShellExecutor::new() initializing");
+        crate::startup_trace::mark("exec: new() entered");
 
         // zsh's man/info pages ride along with the function tree: same
         // reason (zshrs is not installed under a zsh prefix), same
@@ -2502,7 +2503,15 @@ impl ShellExecutor {
         // `PWD' from `HOME'." EMULATE_ZSH reads the `home` global,
         // which setupvals derives from getpwuid(getuid())->pw_dir
         // (c:1222-1225), falling back to "/" (c:1230-1232).
-        let home = unsafe {
+        //
+        // !!! RUST-ONLY ORDER !!! On macOS the first getpwuid is a round trip to
+        // opendirectoryd (1.4-2.7 ms, more than the rest of startup), and its
+        // result only matters here when the current directory is the home
+        // directory. An inherited $HOME answers that, so the database is asked
+        // only without one. The outcome differs from C's only when $HOME is
+        // overridden, the shell starts in the real home directory, and $PWD
+        // names that directory by another path: $PWD's spelling is then kept.
+        let home = env::var("HOME").ok().filter(|h| !h.is_empty()).or_else(|| unsafe {
             let pw = libc::getpwuid(libc::getuid());
             if pw.is_null() {
                 None
@@ -2513,7 +2522,7 @@ impl ShellExecutor {
                         .into_owned(),
                 )
             }
-        }
+        })
         .unwrap_or_else(|| "/".to_string()); // c:1230-1232 EMULATE_ZSH home = "/"
                                              // ispwd (src/zsh/Src/utils.c:809-829): a candidate is honored
                                              // only when it (a) is absolute, (b) stat's to the same
@@ -2609,6 +2618,7 @@ impl ShellExecutor {
             }
         }
 
+        crate::startup_trace::mark("exec: pwd + fpath");
         let history = std::cell::OnceCell::new();
 
         // Seed canonical OPTS_LIVE with defaults BEFORE any setsparam

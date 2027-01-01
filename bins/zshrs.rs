@@ -1222,6 +1222,7 @@ pub fn zshrs_main() {
         out
     };
 
+    zsh::startup_trace::mark("args collected");
     zsh::fusevm_disasm::set_enabled(args.iter().any(|a| a == "--disasm"));
 
     // AOT trailer probe: if this binary was produced by `zbuild`, the last
@@ -1660,6 +1661,7 @@ pub fn zshrs_main() {
         tracing::info!(mode = ?shell_mode(), "parity mode: cache disabled via override, daemon disabled, plugin_cache replay disabled");
     }
     tracing::info!(mode = ?shell_mode(), "shell mode selected");
+    zsh::startup_trace::mark("mode selected");
 
     // Handle --help (must be identical to zsh --help)
     if args.iter().any(|a| a == "--help") {

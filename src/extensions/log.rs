@@ -162,6 +162,13 @@ pub fn init_named(filename: &str) {
         //   3. "info" hard default
         let env_filter = std::env::var("ZSHRS_LOG")
             .unwrap_or_else(|_| crate::daemon_presence::read_log_directive());
+        // A bare level (`info`, the default) needs no directive matcher:
+        // `LevelFilter` is one comparison per event and nothing to build.
+        let filter_layer: Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync> =
+            match env_filter.trim().parse::<tracing_subscriber::filter::LevelFilter>() {
+                Ok(level) => Box::new(level),
+                Err(_) => Box::new(tracing_subscriber::EnvFilter::new(&env_filter)),
+            };
 
         // --- Chrome tracing layer (--features profiling) ---
         #[cfg(feature = "profiling")]
@@ -201,7 +208,7 @@ pub fn init_named(filename: &str) {
 
         // --- Assemble the subscriber registry ---
         let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::EnvFilter::new(&env_filter))
+            .with(filter_layer)
             .with(file_layer)
             .with(chrome_layer)
             .with(flame_layer);
