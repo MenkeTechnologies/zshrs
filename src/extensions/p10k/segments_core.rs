@@ -959,7 +959,6 @@ fn publish_vcs_status(gs: &git::GitStatus) {
     // gitstatus.plugin.zsh:352-364 — an index over VCS_MAX_INDEX_SIZE_DIRTY
     // leaves the dirty facts unknown (-1).
     let has_dirty = |n: i64| if gs.dirty_unknown { -1 } else { has(n) };
-    let (encoding, summary) = git::commit_message(Path::new(&gs.workdir), &gs.commit);
     for (k, v) in [
         ("VCS_STATUS_LOCAL_BRANCH", gs.branch.clone()),
         ("VCS_STATUS_REMOTE_BRANCH", gs.remote_branch.clone()),
@@ -981,8 +980,8 @@ fn publish_vcs_status(gs: &git::GitStatus) {
         ("VCS_STATUS_NUM_UNSTAGED_DELETED", gs.unstaged_deleted.to_string()),
         ("VCS_STATUS_NUM_SKIP_WORKTREE", gs.skip_worktree.to_string()),
         ("VCS_STATUS_NUM_ASSUME_UNCHANGED", gs.assume_unchanged.to_string()),
-        ("VCS_STATUS_COMMIT_ENCODING", encoding),
-        ("VCS_STATUS_COMMIT_SUMMARY", summary),
+        ("VCS_STATUS_COMMIT_ENCODING", gs.commit_encoding.clone()),
+        ("VCS_STATUS_COMMIT_SUMMARY", gs.commit_summary.clone()),
         ("VCS_STATUS_STASHES", gs.stashes.to_string()),
         ("VCS_STATUS_NUM_STAGED", gs.staged.to_string()),
         ("VCS_STATUS_NUM_UNSTAGED", gs.unstaged.to_string()),

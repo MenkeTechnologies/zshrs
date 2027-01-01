@@ -42,26 +42,22 @@
 //!     invalidated when `.git/index` or `.git/HEAD` mtime changes. A hit is
 //!     a map lookup.
 //!   * `sub_cache()` — the last COMPLETED porcelain parse, per-gitdir, no
-//!     TTL. It exists because the subprocess is run ASYNCHRONOUSLY, the way
-//!     p10k queries gitstatusd: the prompt waits at most
-//!     `POWERLEVEL9K_VCS_MAX_SYNC_LATENCY_SECONDS` (0.05 default) and then
-//!     renders the LAST KNOWN status while the daemon answers
-//!     (p10k:3799-3812). So only the first prompt in a repo ever blocks
-//!     (SUBPROCESS_BUDGET); after that the snapshot is served immediately
-//!     and a refresh runs on a helper thread, at most one per repo. The
-//!     child is never killed — killing it, as this code used to do, threw
-//!     away every answer in any repo where `git status` is slower than the
-//!     budget, so the segment never rendered AND the full cost was paid
-//!     again on the very next prompt.
-//!   The cost of that async model is that staged/untracked (and diverged
-//!   ahead/behind) can be one prompt stale; every NATIVE field is always
-//!   recomputed fresh.
+//!     TTL, refreshed in the background by at most one child per repo.
+//!     Staged/untracked (and diverged ahead/behind) can therefore be one
+//!     prompt stale.
+//! - Latency: the whole computation runs on a helper thread, at most one per
+//!   repo, and the prompt waits for it at most
+//!   `POWERLEVEL9K_VCS_MAX_SYNC_LATENCY_SECONDS` (0.05 default, negative:
+//!   no limit). Past that it renders the LAST KNOWN status with branch,
+//!   commit and action re-read, as p10k does while gitstatusd answers
+//!   (p10k:3799-3812); the first prompt in a slow repo has no segment. Slow
+//!   work is never killed, so its answer is there for the next prompt.
 //! - Perf: native path is one ~600KB index read + one lstat per index entry
 //!   + a few small ref/config/log reads. The lstat scan dominates and is
 //!   latency-bound, so it fans out over up to MAX_STAT_THREADS threads the
 //!   way gitstatusd's does (`gitstatusd -t <n>`): measured on this repo at
 //!   5,831 entries, 63-132ms serial vs 20-24ms parallel. Indexes over
-//!   NATIVE_SCAN_MAX entries skip the native scan to protect the budget.
+//!   NATIVE_SCAN_MAX entries skip the native scan.
 //! - No new crate dependencies; std only.
 //!
 //! p10k consumes these fields as the `VCS_STATUS_*` parameters that gitstatusd
@@ -132,6 +128,9 @@ pub struct GitStatus {
     /// `VCS_STATUS_HAS_*` is `-1` (unknown) when the index is larger than
     /// `POWERLEVEL9K_VCS_MAX_INDEX_SIZE_DIRTY`.
     pub dirty_unknown: bool,
+    /// `VCS_STATUS_COMMIT_ENCODING` / `VCS_STATUS_COMMIT_SUMMARY`.
+    pub commit_encoding: String,
+    pub commit_summary: String,
 }
 
 /// The reporting limits p10k hands gitstatusd (`-s -u -d -c -m -e`,
@@ -209,8 +208,8 @@ impl GitLimits {
 /// Cache TTL. gitstatusd recomputed on every prompt but kept the repo open;
 /// we amortize the index scan + subprocess instead.
 const CACHE_TTL: Duration = Duration::from_secs(2);
-/// Prompt latency budget for the `git status` subprocess.
-const SUBPROCESS_BUDGET: Duration = Duration::from_millis(45);
+/// `POWERLEVEL9K_VCS_MAX_SYNC_LATENCY_SECONDS` default (p10k:7495).
+const MAX_SYNC_LATENCY_SECONDS: f64 = 0.05;
 /// Native index scan cap: one lstat per entry; 20k entries ≈ ~10-20ms warm,
 /// which is the most the prompt path should ever spend. Bigger indexes fall
 /// back to the subprocess for unstaged/conflicted (gitstatus has the same
@@ -285,10 +284,9 @@ fn sub_inflight() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
 const CACHE_CAP: usize = 64;
 
 /// Start a `git status --porcelain=v2` for `repo` unless one is already
-/// running, and wait up to `wait` for it.
+/// running. With `wait`, return its parse; otherwise return at once.
 ///
-/// Returns the parse when the child answered inside `wait`. Otherwise the
-/// child is NOT killed: it keeps running on its helper thread and stores its
+/// The child is never killed: it runs on its helper thread and stores its
 /// answer in `sub_cache()` for the next prompt. That is the gitstatusd
 /// contract p10k is written against — the prompt waits at most
 /// `POWERLEVEL9K_VCS_MAX_SYNC_LATENCY_SECONDS` (0.05 by default,
@@ -300,7 +298,7 @@ const CACHE_CAP: usize = 64;
 fn refresh_porcelain(
     repo: &Repo,
     mode: UntrackedMode,
-    wait: Option<Duration>,
+    wait: bool,
 ) -> Option<GitStatus> {
     {
         let mut set = sub_inflight().lock().ok()?;
@@ -337,9 +335,10 @@ fn refresh_porcelain(
         }
     });
 
-    match wait {
-        Some(d) => rx.recv_timeout(d).ok(),
-        None => None,
+    if wait {
+        rx.recv().ok()
+    } else {
+        None
     }
 }
 
@@ -358,12 +357,47 @@ fn evict_oldest<V>(map: &mut HashMap<PathBuf, V>, at: impl Fn(&V) -> Instant) {
 /// the repo is discovered by walking up. None when not inside a git repo, or
 /// when the first-ever status of a repo exceeds the latency budget.
 pub fn git_status_for(dir: &Path) -> Option<GitStatus> {
-    git_status_with(dir, &GitLimits::from_params())
+    let secs = crate::extensions::p10k::shared::global_float(
+        "VCS_MAX_SYNC_LATENCY_SECONDS",
+        MAX_SYNC_LATENCY_SECONDS,
+    );
+    // p10k: a negative latency means wait for the answer, however long.
+    let wait = Duration::try_from_secs_f64(secs).ok();
+    snapshot_within(&discover_repo(dir)?, &GitLimits::from_params(), wait, compute_status)
 }
 
-/// [`git_status_for`] under explicit reporting limits.
-pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
-    let repo = discover_repo(dir)?;
+/// gitdirs whose [`compute_status`] is running on a helper thread.
+fn status_inflight() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static IN: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    IN.get_or_init(Default::default)
+}
+
+/// Clears a gitdir's in-flight mark however the helper thread ends.
+struct StatusInflight(PathBuf);
+
+impl Drop for StatusInflight {
+    fn drop(&mut self) {
+        if let Ok(mut set) = status_inflight().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+/// The repo's status, holding the prompt for at most `wait` (None: until it
+/// is known).
+///
+/// `compute` lstats every index entry and runs several `git` children, and
+/// none of that is bounded by the size of `wait`: under load it held a prompt
+/// for 1.5 s. So it runs on a helper thread, one per repo. Past `wait` the
+/// prompt gets the last known status (p10k:3799-3812) with HEAD re-read, or
+/// None if the repo has never answered, and the thread's result is there for
+/// the next prompt.
+fn snapshot_within(
+    repo: &Repo,
+    limits: &GitLimits,
+    wait: Option<Duration>,
+    compute: impl FnOnce(&Repo, &GitLimits) -> Option<GitStatus> + Send + 'static,
+) -> Option<GitStatus> {
     let head_mtime = mtime_of(&repo.git_dir.join("HEAD"));
     let index_mtime = mtime_of(&repo.git_dir.join("index"));
 
@@ -380,9 +414,86 @@ pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
         }
     }
 
+    let started = status_inflight().lock().ok()?.insert(repo.git_dir.clone());
+    if started {
+        let inflight = StatusInflight(repo.git_dir.clone());
+        let (repo, limits) = (repo.clone(), *limits);
+        let (tx, rx) = mpsc::channel();
+        crate::signal_thread::spawn(move || {
+            let status = compute(&repo, &limits);
+            if let (Some(status), Ok(mut map)) = (&status, cache().lock()) {
+                // One entry per repo visited; a long-lived shell hopping
+                // across many repos must not grow this without limit.
+                if map.len() >= CACHE_CAP && !map.contains_key(&repo.git_dir) {
+                    evict_oldest(&mut map, |e: &CacheEntry| e.at);
+                }
+                map.insert(
+                    repo.git_dir.clone(),
+                    CacheEntry {
+                        at: Instant::now(),
+                        head_mtime,
+                        index_mtime,
+                        limits,
+                        status: status.clone(),
+                    },
+                );
+            }
+            // Before the answer, so a prompt that has it can start the next.
+            drop(inflight);
+            let _ = tx.send(status);
+        });
+        let answer = match wait {
+            Some(d) => rx.recv_timeout(d),
+            None => rx.recv().map_err(Into::into),
+        };
+        if let Ok(status) = answer {
+            return status;
+        }
+    }
+    last_known(repo, limits)
+}
+
+/// The last status computed for `repo`, whatever its age, with branch, commit
+/// and action read now: a checkout must show at once even when the counts are
+/// still those of the previous prompt.
+fn last_known(repo: &Repo, limits: &GitLimits) -> Option<GitStatus> {
+    let old = cache()
+        .lock()
+        .ok()?
+        .get(&repo.git_dir)
+        .filter(|e| e.limits == *limits)
+        .map(|e| e.status.clone())?;
+    let mut status = GitStatus {
+        branch: String::new(),
+        commit: String::new(),
+        action: repo_action(&repo.git_dir),
+        ..old.clone()
+    };
+    read_head(repo, &mut status);
+    if status.commit != old.commit {
+        status.tag.clear();
+        status.commit_encoding.clear();
+        status.commit_summary.clear();
+    }
+    if status.branch != old.branch {
+        // All of these describe the old branch's upstream.
+        status.remote_branch.clear();
+        status.remote_name.clear();
+        status.remote_url.clear();
+        status.push_remote_name.clear();
+        status.push_remote_url.clear();
+        (status.ahead, status.behind) = (0, 0);
+        (status.push_ahead, status.push_behind) = (0, 0);
+    }
+    Some(status)
+}
+
+/// Every field of the status, from `.git` and the `git` children. Takes as
+/// long as it takes; only [`snapshot_within`] calls it, off the prompt's path.
+fn compute_status(repo: &Repo, limits: &GitLimits) -> Option<GitStatus> {
     // -------- native layer (no subprocess) --------
     let mut status = GitStatus::default();
-    read_head(&repo, &mut status);
+    read_head(repo, &mut status);
     status.workdir = repo.work_dir.to_string_lossy().into_owned();
     status.action = repo_action(&repo.git_dir); // gitstatus git.cc:43-110 RepoState
 
@@ -468,7 +579,7 @@ pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
     // Index scan: unstaged + conflicted natively.
     let index_size = index_entry_count(&repo.git_dir);
     status.index_size = index_size;
-    let native_counts = read_index_counts(&repo, &caps);
+    let native_counts = read_index_counts(repo, &caps);
     if let Some(ic) = &native_counts {
         status.unstaged = ic.unstaged;
         status.conflicted = ic.conflicted;
@@ -478,12 +589,9 @@ pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
 
     // -------- subprocess fields (staged/untracked always; the rest only
     // when the native layer could not produce them — see module doc) --------
-    // Asynchronous, exactly as p10k queries gitstatusd: serve the last
-    // snapshot immediately and let a refresh land in the background; only
-    // the first-ever prompt in a repo blocks, and then only for
-    // SUBPROCESS_BUDGET. The native fields above are always fresh; a
-    // background refresh can leave staged/untracked one prompt stale, which
-    // is the same window p10k lives with (p10k:3799-3812).
+    // Serve the last parse immediately and let a refresh land in the
+    // background: staged/untracked can be one prompt stale, which is the
+    // same window p10k lives with (p10k:3799-3812).
     let prev_sub = sub_cache()
         .lock()
         .ok()
@@ -495,20 +603,18 @@ pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
     let sub = match prev_sub {
         Some(s) => {
             // Have something to render: never block, just kick the refresh.
-            refresh_porcelain(&repo, untracked_mode, None);
+            refresh_porcelain(repo, untracked_mode, false);
             Some(s)
         }
-        // Nothing cached yet — wait out the budget so a first paint in a
-        // fast repo is already complete.
-        None => refresh_porcelain(&repo, untracked_mode, Some(SUBPROCESS_BUDGET)),
+        // Nothing cached yet. This is a helper thread, so wait for the
+        // child; `snapshot_within` bounds what the prompt waits.
+        None => refresh_porcelain(repo, untracked_mode, true),
     };
 
     let sub = match sub {
         Some(s) => s,
-        // First prompt in this repo and `git status` is still running: the
-        // subprocess-only fields have no value yet, and a segment claiming
-        // "0 staged, 0 untracked" would be a lie. Same as before: no
-        // segment this prompt, real numbers on the next one.
+        // `git status` failed: the subprocess-only fields have no value, and
+        // a segment claiming "0 staged, 0 untracked" would be a lie.
         None => return None,
     };
 
@@ -544,24 +650,8 @@ pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
     }
 
     lim.apply(&mut status, index_size);
-
-    if let Ok(mut map) = cache().lock() {
-        // Bound the cache: one entry per repo visited; a long-lived shell
-        // hopping across many repos must not grow this without limit.
-        if map.len() >= CACHE_CAP && !map.contains_key(&repo.git_dir) {
-            evict_oldest(&mut map, |e: &CacheEntry| e.at);
-        }
-        map.insert(
-            repo.git_dir.clone(),
-            CacheEntry {
-                at: Instant::now(),
-                head_mtime,
-                index_mtime,
-                limits: *limits,
-                status: status.clone(),
-            },
-        );
-    }
+    (status.commit_encoding, status.commit_summary) =
+        commit_message(Path::new(&status.workdir), &status.commit);
     Some(status)
 }
 
@@ -569,6 +659,7 @@ pub fn git_status_with(dir: &Path, limits: &GitLimits) -> Option<GitStatus> {
 // Repo discovery
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Repo {
     /// Directory containing HEAD, index, rebase state, ... (per-worktree).
     git_dir: PathBuf,
@@ -1259,17 +1350,19 @@ fn peel_objects<'a>(
     if !unseen.is_empty() {
         let input: String = unseen.iter().map(|o| format!("{o}^{{}}\n")).collect();
         let git_dir = format!("--git-dir={}", common_dir.display());
-        let answers: Vec<String> = git_bounded(
+        // A call that timed out or failed says nothing about the ids: leave
+        // them unseen so the next status asks again.
+        let answers: Option<Vec<String>> = git_bounded(
             &[&git_dir, "cat-file", "--batch-check=%(objectname)"],
             Some(input.into_bytes()),
         )
-        .map(|out| String::from_utf8_lossy(&out).lines().map(str::to_string).collect())
-        .unwrap_or_default();
+        .map(|out| String::from_utf8_lossy(&out).lines().map(str::to_string).collect());
         let mut m = memo.lock().unwrap();
-        for (i, oid) in unseen.iter().enumerate() {
+        for (i, oid) in unseen.iter().enumerate().filter(|_| answers.is_some()) {
             // `<input> missing` lines never equal a 40/64-hex id.
             let peeled = answers
-                .get(i)
+                .as_ref()
+                .and_then(|a| a.get(i))
                 .filter(|a| !a.contains(' '))
                 .cloned()
                 .unwrap_or_else(|| (*oid).to_string());
@@ -1432,7 +1525,7 @@ fn commit_summary_of(message: &str) -> String {
 /// `(encoding, summary)` of `commit` in the repository at `workdir`; both
 /// empty for an unreadable commit. Memoised per object id (commits are
 /// immutable): one `git cat-file commit` the first time a HEAD is seen.
-pub fn commit_message(workdir: &Path, commit: &str) -> (String, String) {
+fn commit_message(workdir: &Path, commit: &str) -> (String, String) {
     static MEMO: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
     if commit.is_empty() {
@@ -1454,7 +1547,8 @@ pub fn commit_message(workdir: &Path, commit: &str) -> (String, String) {
                 .to_string();
             (encoding, commit_summary_of(message))
         }
-        _ => Default::default(),
+        // Timed out or failed: not remembered, so the next status retries.
+        None => return Default::default(),
     };
     if let Ok(mut m) = memo.lock() {
         if m.len() > 256 {
@@ -1470,10 +1564,8 @@ pub fn commit_message(workdir: &Path, commit: &str) -> (String, String) {
 // (+ ahead-behind on divergence, + everything on native-parse failure)
 // ---------------------------------------------------------------------------
 
-/// Run the one subprocess. Output is drained on a helper thread so a huge
-/// dirty tree can't deadlock on a full pipe; the caller waits at most
-/// SUBPROCESS_BUDGET. Returns None on spawn failure or timeout (child is
-/// killed and reaped).
+/// Run the one subprocess. Output is read to the end on the calling helper
+/// thread and the child is never killed. None on spawn or read failure.
 fn run_porcelain(work_dir: &Path, mode: UntrackedMode) -> Option<String> {
     let mut child = match Command::new("git")
         .arg("-C")
@@ -1495,10 +1587,8 @@ fn run_porcelain(work_dir: &Path, mode: UntrackedMode) -> Option<String> {
         }
     };
 
-    // Runs to completion on the caller's (always a helper) thread — the
-    // prompt-latency budget is applied by `refresh_porcelain`, which decides
-    // how long to WAIT for this, never how long to let it run. See that
-    // function for why the child is no longer killed on a timeout.
+    // Runs to completion on the caller's (always a helper) thread: how long
+    // the prompt waits is `snapshot_within`'s decision, never this child's.
     let mut stdout = child.stdout.take()?;
     let mut out = String::new();
     let read = stdout.read_to_string(&mut out);
@@ -1732,6 +1822,83 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.rs
             work_dir: td.path().to_path_buf(),
         };
         (td, repo)
+    }
+
+    /// Poll until `f` holds; the helper threads below finish on their own.
+    fn eventually(what: &str, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < deadline, "{what} never happened");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    const SHORT: Option<Duration> = Some(Duration::from_millis(20));
+
+    #[test]
+    fn a_slow_status_does_not_hold_the_prompt_and_is_not_lost() {
+        let (_td, repo) = temp_repo(b"");
+        let lim = GitLimits::default();
+        let (release, gate) = mpsc::channel::<()>();
+        // Never released until after the call returns: waiting for the
+        // computation would hang here, so returning at all is the assertion.
+        let first = snapshot_within(&repo, &lim, SHORT, move |_, _| {
+            let _ = gate.recv();
+            Some(GitStatus { staged: 7, ..Default::default() })
+        });
+        assert!(first.is_none(), "nothing is known about the repo yet");
+
+        // A prompt meanwhile neither waits nor starts a second computation.
+        let second = snapshot_within(&repo, &lim, None, |_, _| panic!("second computation"));
+        assert!(second.is_none());
+
+        release.send(()).unwrap();
+        eventually("the abandoned answer", || last_known(&repo, &lim).is_some());
+        let next = snapshot_within(&repo, &lim, SHORT, |_, _| panic!("answer was cached"));
+        assert_eq!(next.map(|s| s.staged), Some(7));
+    }
+
+    #[test]
+    fn past_the_deadline_the_old_counts_show_with_the_current_head() {
+        let (_td, repo) = temp_repo(b"");
+        let lim = GitLimits::default();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        fs::create_dir_all(repo.git_dir.join("refs/heads")).unwrap();
+        fs::write(repo.git_dir.join("refs/heads/main"), &a).unwrap();
+        fs::write(repo.git_dir.join("refs/heads/topic"), &b).unwrap();
+        fs::write(repo.git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let old = GitStatus {
+            branch: "main".into(),
+            commit: a,
+            tag: "v1".into(),
+            commit_summary: "old".into(),
+            remote_branch: "main".into(),
+            ahead: 3,
+            unstaged: 2,
+            ..Default::default()
+        };
+        assert!(snapshot_within(&repo, &lim, None, move |_, _| Some(old)).is_some());
+
+        fs::write(repo.git_dir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        let (_release, gate) = mpsc::channel::<()>();
+        let now = snapshot_within(&repo, &lim, SHORT, move |_, _| {
+            let _ = gate.recv();
+            None
+        })
+        .expect("the last known status");
+        assert_eq!((now.branch.as_str(), &now.commit), ("topic", &b));
+        assert_eq!(now.unstaged, 2, "counts are the last known ones");
+        assert_eq!((now.tag.as_str(), now.commit_summary.as_str()), ("", ""), "facts of the old commit");
+        assert_eq!((now.remote_branch.as_str(), now.ahead), ("", 0), "facts of the old branch");
+    }
+
+    #[test]
+    fn a_failed_status_lets_the_next_prompt_try_again() {
+        let (_td, repo) = temp_repo(b"");
+        let lim = GitLimits::default();
+        assert!(snapshot_within(&repo, &lim, None, |_, _| None).is_none());
+        let again = snapshot_within(&repo, &lim, None, |_, _| Some(GitStatus { stashes: 1, ..Default::default() }));
+        assert_eq!(again.map(|s| s.stashes), Some(1));
     }
 
     #[test]
