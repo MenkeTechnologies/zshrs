@@ -24,8 +24,8 @@ use crate::ported::zle::comp_h::{
     Aminfo, Brinfo, Cadata, Ccmakedat, Cexpl, Cline, Cmatch, Cmgroup, Cmlist, Menuinfo, CAF_ALL,
     CAF_ARRAYS, CAF_KEYS, CAF_MATCH, CAF_MATSORT, CAF_NOSORT, CAF_NUMSORT, CAF_QUOTE, CAF_REVSORT,
     CAF_UNIQALL, CAF_UNIQCON, CGF_MATSORT, CGF_NOSORT, CGF_NUMSORT, CGF_REVSORT, CGF_UNIQALL,
-    CGF_UNIQCON, CMF_DELETE, CMF_DISPLINE, CMF_FMULT, CMF_MULT, CMF_NOLIST, CMF_PACKED, CMF_PARBR,
-    CMF_PARNEST, CMF_ROWS,
+    CGF_UNIQCON, CLF_MATCHED, CLF_MID, CLF_SUF, CMF_DELETE, CMF_DISPLINE, CMF_FILE, CMF_FMULT,
+    CMF_ISPAR, CMF_MULT, CMF_NOLIST, CMF_PACKED, CMF_PARBR, CMF_PARNEST, CMF_ROWS,
 };
 use crate::ported::zle::complete::{
     COMPIPREFIX, COMPLIST, COMPPREFIX, COMPQSTACK, COMPSUFFIX, INCOMPFUNC,
@@ -402,20 +402,7 @@ pub fn do_completion(s: &str, incmd: i32, lst: i32) -> i32 {
         // c:389
         if nm > 1 && dm != 0 {
             // c:391
-            // c:393 — `ret = do_ambiguous()`. Inlined: flatten `amatches`
-            // into &[String] and dispatch.
-            ret = {
-                let groups = amatches
-                    .get_or_init(|| Mutex::new(Vec::new()))
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                let all: Vec<String> = groups
-                    .into_iter()
-                    .flat_map(|g| g.matches.into_iter().filter_map(|m| m.str))
-                    .collect();
-                crate::ported::zle::compresult::do_ambiguous(&all)
-            };
+            ret = crate::ported::zle::compresult::do_ambiguous(); // c:393
             if SHOWINGLIST.load(Ordering::Relaxed) == 0
                 && uselist.load(Ordering::Relaxed) != 0
                 && LISTSHOWN.load(Ordering::Relaxed) != 0
@@ -1177,32 +1164,42 @@ pub fn callcompfunc(s: &str, fn_name: &str) {
     // see the full command line again — `get_comp_string` runs only once
     // per TAB.
     //
-    // `usea` (c:590) is 0 only in the math context; C's `aadd` sub-case
-    // (parameter-subscript, c:626-630) needs `varname`, which this port
-    // does not compute yet — it is treated as 0 here, exactly as before.
+    // `usea` (c:590) is 0 only in the math and subscript contexts; a `$name`
+    // inside them is a parameter context (c:577) and keeps its words. `aadd` (c:616 / c:629) is 1
+    // for an assignment's value and for a line with no command word: the first
+    // word is left out of `$words` and CURRENT moves down with it.
     {
-        let usea = linwhat.load(Ordering::Relaxed) != IN_MATH_LW;
+        use crate::ported::zle::zle_tricky::{CLWORDS, CLWPOS};
+        let usea = ispar.load(Ordering::Relaxed) != 0
+            || linwhat.load(Ordering::Relaxed) != IN_MATH_LW;
+        let in_env = param_arm && linwhat.load(Ordering::Relaxed) == IN_ENV_LW;
+        let aadd = usize::from(in_env || context == "value");
+        let mut clwords = CLWORDS.lock().unwrap_or_else(|e| e.into_inner());
+        if in_env && CLWPOS.load(Ordering::Relaxed) == 0 {
+            // c:608-615 — the value itself is the only word.
+            CLWPOS.store(1, Ordering::Relaxed);
+            clwords.resize(1, String::new());
+            clwords.push(s.to_string());
+        }
         let ws: Vec<String> = if usea {
-            crate::ported::zle::zle_tricky::CLWORDS
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default() // c:639-643
+            clwords.iter().skip(aadd).cloned().collect() // c:636-643
         } else {
             Vec::new() // c:645
         };
+        drop(clwords);
         let n = ws.len() as i32;
         // c:751 — `compcurrent = (usea ? (clwpos + 1 - aadd) : 0)`. Like
         // `compwords`, this is RECOMPUTED per call, never carried over: the
         // first pass' `comparguments -W` shifts it down to the restricted
         // range. `clwpos < 0` means the cursor sits past the last word
         // (fresh trailing word).
-        let clwpos = crate::ported::zle::zle_tricky::CLWPOS.load(Ordering::Relaxed);
+        let clwpos = CLWPOS.load(Ordering::Relaxed);
         let cur = if !usea {
             0 // c:751 — math context: no words, no current
         } else if clwpos < 0 {
             n + 1
         } else {
-            (clwpos + 1).max(1)
+            (clwpos + 1 - aadd as i32).max(1)
         };
         if let Ok(mut g) = COMPWORDS.get_or_init(|| Mutex::new(Vec::new())).lock() {
             *g = ws;
@@ -3934,7 +3931,7 @@ pub fn addmatches(
         }
     }
 
-    if (dat.flags & 0x0008/*CMF_ISPAR*/) != 0 {
+    if (dat.flags & CMF_ISPAR) != 0 {
         // c:2148
         dat.flags |= parflags.load(Ordering::Relaxed); // c:2149
     }
@@ -4292,7 +4289,7 @@ pub fn addmatches(
         // ppre is quoted below (c:2288) in C before this block; do the same
         // ordering here so lengths line up with the on-line text.
         let ppre_q: Option<String> = dat.ppre.as_deref().map(|existing| {
-            if (dat.flags & 0x0001/*CMF_FILE*/) != 0 {
+            if (dat.flags & CMF_FILE) != 0 {
                 tildequote(existing, if (dat.aflags & CAF_QUOTE) != 0 { 0 } else { 1 })
             } else {
                 multiquote(existing, if (dat.aflags & CAF_QUOTE) != 0 { 0 } else { 1 })
@@ -4475,7 +4472,7 @@ pub fn addmatches(
     }
     let quote_flag = if (dat.aflags & CAF_QUOTE) != 0 { 1 } else { 0 };
     if let Some(ref existing) = dat.ppre.clone() {
-        let quoted = if (dat.flags & 0x0001/*CMF_FILE*/) != 0 {
+        let quoted = if (dat.flags & CMF_FILE) != 0 {
             tildequote(existing, quote_flag)
         } else {
             multiquote(existing, quote_flag)
@@ -4518,7 +4515,7 @@ pub fn addmatches(
         // candidate against text quoted the same way the line is.
         lpre = if (dat.aflags & CAF_QUOTE) == 0
             && dat.ppre.is_none()
-            && (dat.flags & 0x0001/*CMF_FILE*/) != 0
+            && (dat.flags & CMF_FILE) != 0
         {
             tildequote(&lpre, 1) // c:2452
         } else {
@@ -4681,7 +4678,7 @@ pub fn addmatches(
             // c:2535-2546 — matcher-driven mode via comp_match.
             let qu = if (dat.aflags & CAF_QUOTE) != 0 {
                 0
-            } else if dat.ppre.is_some() || (dat.flags & 0x0001/*CMF_FILE*/) == 0 {
+            } else if dat.ppre.is_some() || (dat.flags & CMF_FILE) == 0 {
                 1
             } else {
                 2
@@ -4973,7 +4970,6 @@ pub fn add_match_data(
     let isl = isuf_.len();
     let qisuf_v = qisuf_get(); // c:2680
     let qisl = qisuf_v.len();
-    let _salen = (if sline.is_none() { psl } else { 0 }) + isl + qisl; // c:2675-2683
 
     let ipl = ipre_.len();
     // c:2769-2770 — `if (pre) palen += (pl = strlen(pre));`: C leaves `pl` at 0
@@ -4994,74 +4990,54 @@ pub fn add_match_data(
     let _lsl = suf_s.len();
     let _ml = ipl;
 
-    // c:2671-2762 — path-suffix Cline splicing. salen accumulates psl
-    // (psuf when no sline), isl (isuf), qisl (qisuf). When salen > 0
-    // and line is non-empty, we walk to the tail and append the
-    // bld_parts-built Cline for each contributing string.
-    let psl_local = if sline.is_none() && !psuf.is_empty() {
-        psuf.len() as i32
-    } else {
-        0
-    };
-    let isl_local = isuf_.len() as i32;
-    let qisl_local = qisuf_v.len() as i32;
-    let salen = psl_local + isl_local + qisl_local;
-    if salen > 0 && line.is_some() {
-        // Walk to the tail of line via .next.
-        unsafe {
-            let mut tail: *mut Option<Box<Cline>> = &mut line;
-            while let Some(ref n) = *tail {
-                if n.next.is_none() {
-                    break;
-                }
-                tail = &mut (*tail).as_mut().unwrap().next;
-            }
-            // For each contributing string, build a Cline chain via
-            // bld_parts and attach to the tail node's .next.
-            if psl_local > 0 {
-                let s = bld_parts(psuf, psl_local, psl_local, None, None);
-                if let Some(node) = (*tail).as_mut() {
-                    node.next = s;
-                    while let Some(ref nn) = node.next {
-                        if nn.next.is_none() {
-                            break;
-                        }
-                        // already linked correctly; loop to advance tail
-                        break;
-                    }
-                }
-                // Walk to the new tail.
-                while let Some(ref n) = *tail {
-                    if n.next.is_none() {
-                        break;
-                    }
-                    tail = &mut (*tail).as_mut().unwrap().next;
-                }
-            }
-            if isl_local > 0 {
-                let s = bld_parts(isuf_, isl_local, isl_local, None, None);
-                if let Some(node) = (*tail).as_mut() {
-                    node.next = s;
-                }
-                while let Some(ref n) = *tail {
-                    if n.next.is_none() {
-                        break;
-                    }
-                    tail = &mut (*tail).as_mut().unwrap().next;
-                }
-            }
-            if qisl_local > 0 {
-                let mut s = bld_parts(&qisuf_v, qisl_local, qisl_local, None, None);
-                // c:2741 — qsl->flags |= CLF_SUF; qsl->suffix = qsl->prefix.
-                if let Some(qsl) = s.as_mut() {
-                    qsl.flags |= crate::ported::zle::comp_h::CLF_SUF;
-                    qsl.suffix = qsl.prefix.take();
-                }
-                if let Some(node) = (*tail).as_mut() {
-                    node.next = s;
-                }
-            }
+    // c:2670-2761 — the suffix parts go after the match's own, in the order
+    // path suffix (`sline`, else `psuf`), ignored suffix, quoted ignored suffix.
+    let append_parts = |line: &mut Option<Box<Cline>>, parts: Option<Box<Cline>>| {
+        let mut t = line;
+        while t.is_some() {
+            t = &mut t.as_mut().unwrap().next;
         }
+        *t = parts;
+    };
+    if sline.is_some() {
+        // c:2723-2731 / 2745-2752 / 2756-2761
+        append_parts(
+            &mut line,
+            crate::ported::zle::compmatch::cp_cline(sline.as_deref(), 1),
+        );
+    } else if psl > 0 {
+        let mut s = bld_parts(psuf, psl as i32, psl as i32, None, None); // c:2685
+        let mut t = &mut line;
+        while t.as_ref().is_some_and(|n| n.next.is_some()) {
+            t = &mut t.as_mut().unwrap().next; // c:2682
+        }
+        // c:2697-2712 — a last part with no anchor of its own is replaced by the
+        // suffix's first part, which takes over its prefix and becomes CLF_MID.
+        let replace = t.as_ref().is_some_and(|p| {
+            (p.flags & (CLF_SUF | CLF_MID)) == 0 && p.llen == 0 && p.wlen == 0 && p.olen == 0
+        });
+        if let (true, Some(head)) = (replace, s.as_mut()) {
+            let mut p = t.take().unwrap();
+            if p.prefix.is_some() {
+                append_parts(&mut p.prefix, head.prefix.take()); // c:2702-2703
+                head.prefix = p.prefix.take(); // c:2704-2705
+            }
+            head.flags |= (p.flags & CLF_MATCHED) | CLF_MID; // c:2707
+            *t = s; // c:2709-2712
+        } else {
+            append_parts(t, s); // c:2714
+        }
+    }
+    if isl > 0 {
+        append_parts(&mut line, bld_parts(isuf_, isl as i32, isl as i32, None, None)); // c:2719-2733
+    }
+    if qisl > 0 {
+        let mut qsl = bld_parts(&qisuf_v, qisl as i32, qisl as i32, None, None); // c:2738
+        if let Some(q) = qsl.as_mut() {
+            q.flags |= CLF_SUF; // c:2740
+            q.suffix = q.prefix.take(); // c:2741-2742
+        }
+        append_parts(&mut line, qsl); // c:2743-2754
     }
 
     // `lp->next = line; line = p;` (compcore.c:2811-2812 and siblings): append

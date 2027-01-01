@@ -312,3 +312,32 @@ pub fn comp_arena_restore(snap: CompArenaSnapshot) {
     }
     crate::ported::zle::complete::COMPIGNORED.store(snap.compignored, Relaxed);
 }
+
+/// c:Src/Zle/compresult.c:530-561 — the unambiguous string `unambig_data`
+/// caches, and the cursor in it. `mnum && ainfo` picks `ainfo->line`, or
+/// `fainfo->line` when only fignored matches exist; the result is empty when
+/// nothing has been added. An empty render is an answer too (`compadd -C`, or
+/// matches with no common start).
+pub fn unambig_line() -> (String, i32) {
+    use crate::ported::zle::{comp_h::Aminfo, compcore, compresult::cline_str};
+    use std::sync::{atomic::Ordering, Mutex, OnceLock};
+    let info = |cell: &'static OnceLock<Mutex<Option<Aminfo>>>| {
+        cell.get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| (a.count, a.line.clone())))
+    };
+    if compcore::mnum.load(Ordering::Relaxed) == 0 {
+        return (String::new(), 0); // c:553-561
+    }
+    let line = match info(&compcore::ainfo) {
+        None => return (String::new(), 0),         // c:553-561
+        Some((count, line)) if count != 0 => line, // c:535
+        Some(_) => info(&compcore::fainfo).and_then(|(_, line)| line),
+    };
+    let mut ccache = 0;
+    let scache = line
+        .and_then(|l| cline_str(Some(l), 0, Some(&mut ccache), None))
+        .unwrap_or_default();
+    (scache, ccache)
+}

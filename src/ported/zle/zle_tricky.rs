@@ -2889,10 +2889,12 @@ pub fn get_comp_string() -> Option<String> {
                     }
                 }
             }
-            // c:1705 — `parse_subst_string(s)` re-tokenizes the extracted
-            // text; the returned string is discarded by C (it parses in
-            // place for its side effects on the token flags).
-            let _ = crate::ported::lex::parse_subst_string(&s);
+            // c:1708 — `parse_subst_string(s)` tokenizes `s` IN PLACE, so the
+            // `$`, `{` and quote tokens are there for the parameter check
+            // below; on a lexer error it leaves `s` untokenized.
+            if let Ok(t) = crate::ported::lex::parse_subst_string(&s) {
+                s = t;
+            }
         }
 
         // c:1708 — offs = zlemetacs - wb (prefix/suffix split point).

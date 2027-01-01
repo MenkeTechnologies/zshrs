@@ -62594,3 +62594,44 @@ zsh 5.9.2 prints `4`. zshrs prints `no` and `0`. The same goes for
   puts back what the translator knows.
 - `set -l v 1; set -gx v 2; sh -c 'echo "[$v]"'` prints `[2]`. fish prints `[]`:
   the unexported local hides the global from commands.
+
+## #1223 — completion: `$words`, the unambiguous string, `-s` suffixes and `$name` in a subscript differed from zsh — fixed
+
+**Status:** fixed. Found by fuzzing bare `compadd` widgets against zsh built
+from the ported source. Pinned by
+`parity::completion_engine_state_parity`.
+
+- In an assignment's value (`v=x<TAB>`, `v=(a b<TAB>`) `$words` kept the name
+  and `CURRENT` counted it (`compcore.c:604-616`, `:636-645`, `:751`).
+- `$path[$HO<TAB>`, `v[$HO<TAB>` and `$((1+$HO<TAB>` were completed as plain
+  subscript or math text. `get_comp_string` threw away the word
+  `parse_subst_string` tokenizes in place (`zle_tricky.c:1708`).
+- `${HO<TAB>` did not get its closing `}`: `addmatches` tested the wrong
+  flag bit (`compcore.c:2137`).
+- A `compadd -s` suffix was appended after the match's empty last part instead
+  of replacing it (`compcore.c:2697-2714`), so the common end of the matches was
+  lost (`fo` and `f.o.o` with `-s z` gave `fz`, zsh gives `foz`).
+- `$compstate[unambiguous]` and the insertion fell back to a plain common prefix
+  when the matches have no common string; with `compadd -C` that was `<all>`.
+
+## #1224 — the shell hung when the terminal was resized while a widget ran a command — fixed
+
+**Status:** fixed. Pinned by `parity::completion_engine_state_parity`.
+
+`update_job` calls `adjustwinsize` (`jobs.c:582`, `:609`) when a foreground job
+ends. In a widget that repaints the prompt, which reads the job table, and
+zshrs's `update_job` still held the table's lock. The call is now made once the
+lock is released.
+
+## #1225 — completion: `$words` in `(( … ))` and the `"${name` word differ from zsh
+
+**Status:** open. Found by the same fuzzing.
+
+- `(( $HO<TAB>`: zsh's `$words` is ` $HO`, zshrs's is `(( $HO`. The completion
+  itself is the same.
+- `print "${PA"` with the cursor before the last `"`: zsh does not call the
+  completion function, zshrs does.
+- `compadd -p a/ -M 'l:|=* r:|=*' -- foo` on `/`: zsh's unambiguous string is
+  `afoo`, zshrs's is `a/foo`.
+- With `compstate[insert]=all` in an open brace (`{a,f<TAB>`), zsh inserts a
+  single match twice, zshrs once.

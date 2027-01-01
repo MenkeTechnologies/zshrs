@@ -903,7 +903,7 @@ pub fn update_job(jobtab: &mut [job], jn: usize) -> bool {
                 // c:578
                 if somestopped || deadpgrp {
                     crate::ported::utils::attachtty(mypgrp); // c:580
-                    crate::ported::utils::adjustwinsize(0); // c:582
+                    crate::exec_jobs::ADJUSTWINSIZE_OWED.store(true, Ordering::SeqCst); // c:582
                 } else {
                     // c:583-590 — right in the middle of shell jobs on the
                     // righthand side of a pipeline: attachtty() is called when
@@ -937,7 +937,7 @@ pub fn update_job(jobtab: &mut [job], jn: usize) -> bool {
                 }
             } else {
                 crate::ported::utils::attachtty(mypgrp); // c:607
-                crate::ported::utils::adjustwinsize(0); // c:609
+                crate::exec_jobs::ADJUSTWINSIZE_OWED.store(true, Ordering::SeqCst); // c:609
             }
         }
     } else if crate::ported::exec::list_pipe.load(Ordering::Relaxed) != 0
@@ -2415,6 +2415,7 @@ pub fn waitjobs() {
             {
                 break;
             }
+            crate::exec_jobs::adjustwinsize_if_owed(); // c:582 / c:609
             // c:Src/jobs.c:651-652 — the `dotrap(SIGCHLD)` update_job owes for
             // a child that is not `thisjob`, run now that JOBTAB is unlocked.
             for _ in 0..CHLD_TRAP_PENDING.swap(0, Ordering::SeqCst) {
@@ -3665,6 +3666,7 @@ pub fn bin_fg(
             update_bg_job(&mut tab, pid, status);
         }
     }
+    crate::exec_jobs::adjustwinsize_if_owed(); // c:582 / c:609
     // c:Src/jobs.c:651-652 — the `dotrap(SIGCHLD)` update_job owes for a
     // child that is not `thisjob`, run now that JOBTAB is unlocked.
     for _ in 0..crate::ported::jobs::CHLD_TRAP_PENDING.swap(0, std::sync::atomic::Ordering::SeqCst) {

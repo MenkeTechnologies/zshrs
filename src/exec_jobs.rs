@@ -1018,6 +1018,7 @@ pub fn wait_for_job(table: &std::sync::Mutex<Vec<crate::ported::zsh_h::job>>, p:
             }
         }
     }
+    adjustwinsize_if_owed(); // c:Src/jobs.c:582 / c:609
     // c:Src/jobs.c:651-652 — the `dotrap(SIGCHLD)` update_job owes for a
     // child that is not `thisjob`, run now that JOBTAB is unlocked.
     for _ in 0..crate::ported::jobs::CHLD_TRAP_PENDING.swap(0, std::sync::atomic::Ordering::SeqCst) {
@@ -1054,3 +1055,19 @@ pub fn wait_for_job(table: &std::sync::Mutex<Vec<crate::ported::zsh_h::job>>, p:
     Ok(status)
 }
 
+/// c:Src/jobs.c:582 / c:609 — the `adjustwinsize(0)` update_job makes after it
+/// takes the terminal back from a foreground job.
+///
+/// C calls it inline. Here update_job runs with the JOBTAB mutex held. When the window changed size
+/// while a widget's command ran, adjustwinsize re-expands the prompt, and the
+/// prompt reads JOBTAB (`%j`): the shell hung on its own lock. update_job
+/// records the call here and `adjustwinsize_if_owed` makes it once the table
+/// is unlocked.
+pub static ADJUSTWINSIZE_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make the `adjustwinsize(0)` recorded in `ADJUSTWINSIZE_OWED`. The caller must not hold JOBTAB.
+pub fn adjustwinsize_if_owed() {
+    if ADJUSTWINSIZE_OWED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        crate::ported::utils::adjustwinsize(0);
+    }
+}

@@ -1123,15 +1123,11 @@ pub fn hasbrpsfx(m: &Cmatch, pre: Option<&str>, suf: Option<&str>) -> bool {
 
 /// Direct port of `static int do_ambiguous(void)` from
 /// `Src/Zle/compresult.c:744`. The ambiguous-completion handler —
-/// computes the unambiguous prefix from `ainfo.line` via `cline_str`
-/// (falls back to LCP over the supplied matches when ainfo->line
-/// isn't populated), then `foredel`+`inststr` against ZLEMETALINE
-/// when WB/WE indicate a real completion is in flight. Sets the
-/// `menucmp=0`/`lastambig=1` transition flags. Returns 1 if any
-/// completion text was inserted, 0 otherwise.
-/// WARNING: param names don't match C — Rust=(matches) vs C=()
+/// replaces the word with the unambiguous string rendered from
+/// `ainfo->line`, or starts menu completion, then decides whether the list
+/// is shown.
 /// Port of `do_ambiguous()` from `Src/Zle/compresult.c:744`.
-pub fn do_ambiguous(matches: &[String]) -> i32 {
+pub fn do_ambiguous() -> i32 {
     // c:744
     // c:746 — `menucmp = menuacc = 0`.
     MENUCMP.store(0, Relaxed);
@@ -1215,9 +1211,6 @@ pub fn do_ambiguous(matches: &[String]) -> i32 {
         // c:773 — insert the first/next match; fall through to the tail.
         let _ = do_ambig_menu();
     } else {
-        // c:774 — else if (ainfo) — if `ainfo` is populated, walk ainfo->line
-        // via cline_str (compresult.c:535 path); else fall back to the LCP
-        // over the provided match strings.
         // c:773 — `int atend = (zlemetacs == we)`, sampled BEFORE the line is
         // rewritten; feeds the FC_INWORD decision at c:819.
         let atend = crate::ported::zle::compcore::ZLEMETACS.load(Relaxed)
@@ -1231,14 +1224,14 @@ pub fn do_ambiguous(matches: &[String]) -> i32 {
             g.asked = 0;
         }
         crate::ported::zle::zle_misc::fixsuffix(); // c:779
-        let ainfo_line = crate::ported::zle::compcore::ainfo
+        let Some(ainfo_line) = crate::ported::zle::compcore::ainfo
             .get_or_init(|| std::sync::Mutex::new(None))
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|a| a.line.clone()));
-        if ainfo_line.is_none() && matches.is_empty() {
-            return 0; // c:841-842 — `else return ret` (no ainfo → nothing to do)
-        }
+            .and_then(|g| g.as_ref().map(|a| a.line.clone()))
+        else {
+            return 0; // c:841-842 — `else return ret`
+        };
         let wb = crate::ported::zle::compcore::WB.load(Relaxed);
         let we = crate::ported::zle::compcore::WE.load(Relaxed);
         // c:782-785 — "First remove the old string from the line."
@@ -1280,20 +1273,9 @@ pub fn do_ambiguous(matches: &[String]) -> i32 {
         // `menu select … interactive` that stale value is what setmstatus
         // reads (complist.c:2207/2214), e.g. `lastend=95` on a one-character
         // line.
-        if let Some(line) = ainfo_line {
-            let _ = cline_str(Some(line), 1, None, None); // c:788
-        } else {
-            // No `ainfo->line` to render (C always has one here): fall back to
-            // the plain longest-common-prefix over the match strings, and keep
-            // cline_str's ins=1 bookkeeping so `lastend` still describes the
-            // end of what was just inserted.
-            let p = unambig_data(matches);
-            let _ = inststr(&crate::metafied_key::metafied_string(&p));
-            lastend.store(
-                crate::ported::zle::compcore::ZLEMETACS.load(Relaxed),
-                Relaxed,
-            ); // c:479
-        }
+        // An empty list (the matches share nothing) renders as nothing; c:794
+        // below then puts the typed word back.
+        let _ = cline_str(ainfo_line, 1, None, None); // c:788
 
         // c:790-800 — "Sometimes the different match specs used may result in
         // a cline that gives an empty string. If that happened, we re-insert
@@ -2477,7 +2459,7 @@ pub fn do_ambig_menu() -> i32 {
     // c:1386 — `if (iforcemenu == -1) do_ambiguous();`
     if iforcemenu.load(Relaxed) == -1 {
         // c:1386
-        let _ = do_ambiguous(&[]); // c:1387
+        let _ = do_ambiguous(); // c:1387
     }
 
     let um = USEMENU.load(Relaxed);
@@ -5679,11 +5661,11 @@ mod tests {
     // c:1683 list_matches
     // ═══════════════════════════════════════════════════════════════════
 
-    /// c:264 — `do_ambiguous(empty)` returns i32 (compile-time type pin).
+    /// c:264 — `do_ambiguous()` returns i32 (compile-time type pin).
     #[test]
     fn do_ambiguous_returns_i32_type() {
         let _g = crate::test_util::global_state_lock();
-        let _: i32 = do_ambiguous(&[]);
+        let _: i32 = do_ambiguous();
     }
 
     /// c:311 — `ztat("/__never__", _)` returns Option<Metadata>.

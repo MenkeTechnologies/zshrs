@@ -70,6 +70,7 @@ mod compaudit_getent_shim_parity;
 mod action_eval_assignment_parity;
 mod completion_keys_parity;
 mod completion_continuation_parity;
+mod completion_engine_state_parity;
 mod completion_old_list_parity;
 mod completion_remove_func_parity;
 mod completion_suffix_parity;

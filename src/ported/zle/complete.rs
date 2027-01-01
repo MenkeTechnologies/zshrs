@@ -2657,102 +2657,20 @@ static ORDEROPTS: &[OrderOpt] = &[
     }, // c:565
 ];
 
-/// Direct port of `char *get_unambig(UNUSED(Param pm))` from
-/// `Src/Zle/complete.c:1429`. C body returns
-/// `unambig_data(NULL, NULL, NULL)` — the longest common prefix
-/// shared by every currently-active match. Rust port walks the
-/// live `amatches` chain, collects the `str` field of each visible
-/// match (skipping CMF_HIDE), and feeds the resulting `Vec<String>`
-/// to `unambig_data` which computes the LCP.
-/// Port of `get_unambig()` from `Src/Zle/complete.c:1429`.
+/// Port of `get_unambig(UNUSED(Param pm))` from `Src/Zle/complete.c:1429`:
+/// `return unambig_data(NULL, NULL, NULL);`.
 #[allow(unused_variables)]
 pub fn get_unambig(_pm: &param) -> String {
-    // c:1429
-    // c:1431 — `unambig_data(NULL, NULL, NULL); return scache`.
-    if let Some(s) = compcore::ainfo
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|a| a.line.clone()))
-        .map(|l| compresult::cline_str(Some(l), 0, None, None).unwrap_or_default())
-        .filter(|s| !s.is_empty())
-    {
-        return s;
-    }
-    let strs: Vec<String> = compcore::amatches
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .ok()
-        .map(|g| {
-            g.iter()
-                .flat_map(|gr| gr.matches.iter())
-                .filter(|m| (m.flags & CMF_HIDE) == 0)
-                .filter_map(|m| m.str.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    compresult::unambig_data(&strs)
+    crate::comp_match_handles::unambig_line().0 // c:1431
 }
 
-/// Direct port of `zlong get_unambig_curs(UNUSED(Param pm))` from
-/// `Src/Zle/complete.c:1436`. C body: `int c; unambig_data(&c, NULL,
-/// NULL); return c;` — the cursor position within the unambiguous
-/// prefix string.
-///
-/// `unambig_data` gets it from `cline_str`'s `csp` out-param
-/// (`Src/Zle/compresult.c:535-536` — `cline_str(line, 0, &ccache, list)`,
-/// set at c:474-475 from the mid / brace / prefix-missing /
-/// suffix-missing / diff cursor computed at c:460-462), then hands back
-/// `ccache + 1` (c:563-564).
-///
-/// The port used to substitute the LENGTH of the unambiguous string,
-/// which is only right when the divergence sits at its end: for zsh's own
-/// `Test/Y02compmatch.ztst` `r:|.=**` sequence (line 752-758) zsh reports
-/// 4 and 2 where the length-derived value gave 10 and 11.
-/// Port of `get_unambig_curs()` from `Src/Zle/complete.c:1436`.
+/// Port of `get_unambig_curs(UNUSED(Param pm))` from
+/// `Src/Zle/complete.c:1436`: `unambig_data(&c, NULL, NULL); return c;`. The
+/// value is one-based (`*cp = ccache + 1`, c:Src/Zle/compresult.c:564): the
+/// position of the first difference, which need not be the end of the string.
 #[allow(unused_variables)]
 pub fn get_unambig_curs(_pm: &param) -> i64 {
-    // c:1436
-    // c:1438-1441 — `unambig_data(&c, NULL, NULL); return c;`
-    // c:compresult.c:535/546 — `(ainfo->count ? ainfo->line : fainfo->line)`.
-    let line = {
-        let a = compcore::ainfo
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| (a.count, a.line.clone())));
-        match a {
-            Some((count, l)) if count != 0 => l,
-            _ => compcore::fainfo
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().and_then(|f| f.line.clone())),
-        }
-    };
-    if line.is_some() {
-        // c:compresult.c:535-536 — the ins=0 render, capturing `ccache`.
-        let mut ccache = 0i32;
-        let s = compresult::cline_str(line, 0, Some(&mut ccache), None).unwrap_or_default();
-        if !s.is_empty() {
-            return ccache as i64 + 1; // c:compresult.c:564
-        }
-    }
-    // Rust-only fallback (no `ainfo->line`): the divergence point of the
-    // plain longest common prefix is its end.
-    let prefix = get_unambig(&param::default());
-    // c:compresult.c:564 — `if (cp) *cp = ccache + 1;`. The value is
-    // ONE-BASED: `$compstate[unambiguous_cursor]` is "the index of the
-    // character the cursor would sit before", and both consumers slice
-    // with it as such — `_main_complete` sh:86-88
-    // (`PREFIX[1,upos-1]`) and sh:375
-    // (`${compstate[unambiguous]}[1,${compstate[unambiguous_cursor]}-1]`).
-    // The `+ 1` was dropped here, so every reader was one character short:
-    // for `_pr<TAB>` zsh reports 4 against this port's 3, and the sh:375
-    // ambiguous-colour prefix came out `_p` instead of `_pr`. The empty
-    // case still agrees with C, whose else-branch (c:560) leaves
-    // `ccache = 0` and so also returns 1.
-    prefix.chars().count() as i64 + 1
+    crate::comp_match_handles::unambig_line().1 as i64 + 1 // c:1438-1441
 }
 
 /// Static table mirroring `static struct compparam comprparams[]` from
