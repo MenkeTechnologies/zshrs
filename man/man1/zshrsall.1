@@ -147,12 +147,26 @@ prompt lines) is translated to zsh text and run by the same engine. Covers
 .BR tcsh (1).
 .TP
 .B \-\-fish
-fish syntax: input is parsed whole and translated to zsh text, as for
-\fB\-\-csh\fR. Variables are lists, \fBset\fR maps onto
-\fBtypeset\fR, \fB(cmd)\fR splits on newlines, and \fBstring\fR,
-\fBmath\fR, \fBcount\fR, \fBcontains\fR and \fBpath\fR run in-process.
-Reads \fI/etc/fish/config.fish\fR, \fI~/.config/fish/conf.d/*.fish\fR and
-\fI~/.config/fish/config.fish\fR. Checked against
+fish syntax with the behaviour of fish 4.10: input is parsed whole and
+translated to zsh text, as for \fB\-\-csh\fR. Variables are lists,
+\fB(cmd)\fR splits on newlines, and \fBset\fR, \fBstring\fR, \fBmath\fR,
+\fBpath\fR, \fBargparse\fR, \fBread\fR, \fBstatus\fR, \fBfunctions\fR,
+\fBabbr\fR, \fBbind\fR, \fBhistory\fR and the job commands run in-process
+with fish's options and messages. A syntax error anywhere prevents the first
+command, and a pipeline starts only when every command in it exists.
+.sp
+Options are fish's: \fB\-c\fR, \fB\-C\fR, \fB\-N\fR (\fB\-\-no\-config\fR),
+\fB\-n\fR, \fB\-P\fR (\fB\-\-private\fR), \fB\-\-features\fR. After
+\fB\-\-fish\fR, \fB\-f\fR means \fB\-\-no\-config\fR; when the shell is
+started under the name \fBfish\fR it means \fB\-\-features\fR.
+.sp
+Reads the \fI*.fish\fR files of \fI~/.config/fish/conf.d\fR, of \fIconf.d\fR
+in the system directory (\fI/etc/fish\fR, or the installed fish's own) and of
+the vendor directories, the first of each name only; then \fIconfig.fish\fR of
+the system directory and \fI~/.config/fish/config.fish\fR.
+.sp
+fish's own functions and completion scripts are read from an installed fish.
+Checked against
 .BR fish (1).
 .PP
 Eight Bourne-family dialects run on one bytecode core, and each is

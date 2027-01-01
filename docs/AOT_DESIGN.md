@@ -622,7 +622,7 @@ zshrs is **one codebase** that ships **three personality modes**, selected at st
 | **Dash** | `dash`, `ash` | `--dash`, `--ash` | OFF |
 | **Bash** | `bash` | `--bash` | OFF |
 | **Ksh** | `ksh`, `ksh93`, `mksh`, `pdksh` | `--ksh`, `--mksh`, `--pdksh` | OFF |
-| **Zsh** (drop-in) | `zsh`, `zsh-5.9` | `--zsh` (alias `--zsh-compat`), `--csh`, `--emulate MODE`, `--X --zsh` combos | OFF |
+| **Zsh** (drop-in) | `zsh`, `zsh-5.9`, `fish` | `--zsh` (alias `--zsh-compat`), `--csh`, `--fish`, `--emulate MODE`, `--X --zsh` combos | OFF |
 | **zshrs** (default) | anything else | none | ON |
 
 Every parity mode (any row but the last) sets the process-local `script_cache::CACHE_DISABLED` override (not an exported `ZSHRS_CACHE=0`, which would leak into `${(k)parameters}`), and disables the daemon and plugin-cache replay. `emulation_startup::set_emulating` also turns off the zshrs ZLE extras (autosuggest, highlighting, autopair).

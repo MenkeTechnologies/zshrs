@@ -170,7 +170,17 @@ Outside the Bourne family; provided for argv[0] dispatch.
 .B \-\-fish
 Drop-in for
 .BR fish (1).
-fish syntax is translated to zsh text and run by the same engine.
+Runs fish syntax with the behaviour of fish 4.10: input is parsed whole,
+translated to zsh text and run by the same engine. Takes fish's options
+.RB ( \-c ", " \-C ", " \-N ", " \-n ", " \-P ", " \-\-features );
+.B \-f
+after
+.B \-\-fish
+means
+.BR \-\-no\-config .
+Also selected by the name
+.BR fish .
+fish's own functions and completion scripts are read from an installed fish.
 .TP
 .B \-\-zsh\-compat
 Legacy alias for
@@ -667,13 +677,18 @@ and
 on exit.
 .TP
 .B \-\-fish
-Always:
-.IR /etc/fish/config.fish ,
-the
+Always: the
 .I *.fish
-files in
-.I ~/.config/fish/conf.d
-in name order, then
+files of
+.IR ~/.config/fish/conf.d ,
+of
+.I conf.d
+in the system directory
+.RI ( /etc/fish ,
+or the installed fish's own) and of the vendor directories, in that order,
+the first of each name only; then
+.I config.fish
+of the system directory and
 .IR ~/.config/fish/config.fish .
 .B $XDG_CONFIG_HOME
 replaces
@@ -707,7 +722,7 @@ under
 (those install the Bourne option-letter table), and
 .B \-\-no\-rcs
 under
-.BR \-\-zsh " and " \-\-csh .
+.BR \-\-zsh ", " \-\-csh " and " \-\-fish .
 Use
 .B \-\-no\-rcs
 to suppress startup files in any mode.
@@ -723,8 +738,12 @@ and is literal text elsewhere.
 .TP
 .B Terminal sequences
 Bracketed paste is written under
-.BR \-\-bash " and " \-\-zsh " only; the OSC 133 shell-integration marker and zsh's partial-line " %
-marker (PROMPT_SP) are written by native zshrs only. Every drop-in
+.BR \-\-bash ", " \-\-zsh " and " \-\-fish .
+The OSC 133 shell-integration marks are written by native zshrs and, in fish's form, by
+.BR \-\-fish ;
+zsh's partial-line
+.B %
+marker (PROMPT_SP) is written by native zshrs only. Every drop-in
 matches what the shell it stands in for sends.
 .SH ENVIRONMENT
 In addition to the standard zsh-recognised variables

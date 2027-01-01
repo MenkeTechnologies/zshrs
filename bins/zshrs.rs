@@ -357,7 +357,7 @@ byte-for-byte; every `source` re-runs the file fresh, every echo re-fires):
   --dash       identical-behaviour drop-in for /bin/dash (strict POSIX subset)
   --ash        identical-behaviour drop-in for ash (Almquist; current upstream dash)
   --csh        identical-behaviour drop-in for /bin/csh
-  --fish       fish drop-in: fish syntax translated to zsh (fish 4 semantics)
+  --fish       fish drop-in: fish syntax translated to zsh (fish 4.10 semantics)
   --posix      identical-behaviour drop-in for /bin/sh (Bourne)
   --emulate MODE  alias for --MODE (zsh-compat: `emulate zsh` etc.)
   --zsh-compat alias of --zsh (legacy spelling)
@@ -381,8 +381,9 @@ Every drop-in reads ITS OWN startup files, not zsh's (skipped by -f /
             login: /etc/profile + ~/.profile.  interactive: $ENV (no default)
   --csh     always: /etc/csh.cshrc + ~/.tcshrc, or ~/.cshrc if absent.
             login also: /etc/csh.login + ~/.login.  login exit: ~/.logout
-  --fish    always: /etc/fish/config.fish + ~/.config/fish/conf.d/*.fish
-            + ~/.config/fish/config.fish ($XDG_CONFIG_HOME honoured)
+  --fish    always: conf.d/*.fish of ~/.config/fish, /etc/fish and the vendor
+            directories (first of each name), then /etc/fish/config.fish +
+            ~/.config/fish/config.fish ($XDG_CONFIG_HOME honoured)
 An interactive LOGIN shell reads both its profile AND its interactive file
 in every mode except --bash, which reads the profile only.
 

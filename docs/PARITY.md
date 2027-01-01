@@ -28,7 +28,7 @@ The older U+0084–U+00A1 encoding mangled those chars under `(q)`, `(V)` and
 
 ## Relationship to the other measurements
 
-This suite is zshrs's own parity corpus. Four other measurements look at
+This suite is zshrs's own parity corpus. Other measurements look at
 compatibility from different angles; read them together (the Compatibility
 measurement section of `README.md` carries the current figures):
 
@@ -59,6 +59,12 @@ measurement section of `README.md` carries the current figures):
   null command), sparse-array slicing `${a[@]:off}` in bash and ksh93 (by
   index), ksh93's `${v:-"q r"}` splitting inside double quotes, and bash's
   `{ ; }` syntax error.
+
+- **fish drop-in** (`tests/fish_parity.rs`, `parity-fuzz --shell fish`) — fish has a
+  grammar of its own, so `--fish` is not a way of the matrix. Script files
+  (`tests/data/fish_parity/`) and one-liners (`tests/data/fish_one_liners.txt`) run
+  through `fish --no-config` and `zshrs --fish -f`; the fuzzer generates fish
+  programs. What still differs is listed in [`FISH.md`](FISH.md#known-differences).
 
 The oracle-backed ztst figure is the largest measure of remaining debt; the
 other suites sample narrower slices of the language.
