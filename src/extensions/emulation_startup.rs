@@ -979,6 +979,7 @@ pub fn register_fork_handlers() {
 /// 137 (265 under ksh93) where the shells say 143 (271). So the signals are
 /// blocked from before `fork()` until the child has its defaults back.
 extern "C" fn fork_prepare() {
+    crate::child_mask::before_fork();
     if !crate::dash_mode::forked_child_resets_fatal_signals() {
         PRE_FORK_MASK.with(|m| m.set(None));
         return;

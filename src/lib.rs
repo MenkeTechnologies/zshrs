@@ -266,6 +266,10 @@ pub mod provenance;
 /// `malloc` (C brackets `malloc` with `queue_signals`, Src/mem.c:965-970).
 #[path = "extensions/alloc_signal_guard.rs"]
 pub mod alloc_signal_guard;
+/// `child_mask` submodule — SIGCHLD blocking around a pipeline without
+/// system calls while the shell has no children.
+#[path = "extensions/child_mask.rs"]
+pub mod child_mask;
 /// `reaped_status` submodule — the raw wait statuses the SIGCHLD reaper
 /// collected, so a targeted `waitpid` that loses the race to it can
 /// still read the status it needed (C never needs this: it has exactly
