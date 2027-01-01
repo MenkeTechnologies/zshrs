@@ -48,6 +48,9 @@ hash -d RTD=${0:A:h}
 # runs again, so the descriptor is open and this shell's.
 typeset -g MY_PID_FILE=/tmp/rt.$$
 source ${0:A:h}/replay_fns/fd_owner.zsh
+# Each such file reads its own path from $ZERO, and none of it stays set.
+source ${0:A:h}/replay_fns/fd_second.zsh
+unset ZERO
 
 # Exported by the file with the value the recorder already inherited; a
 # shell started without it must still get it.

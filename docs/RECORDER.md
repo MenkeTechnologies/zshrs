@@ -908,7 +908,7 @@ events whose last value is not the end state, and some forms
 |---|---|---|
 | aliases (regular, `-g`, `-s`) | `aliastab`, `sufaliastab` | the alias tables |
 | functions | `shfunc.body` (source text; `$functions` deparse as fallback) | `shfunctab`, compiled on first call; `TRAP*` via `setfunction` |
-| autoload stubs | `PM_UNDEFINED` entries | stub registration; `autoload -Uz DIR/NAME` for `PM_LOADDIR` ones |
+| autoload stubs | `PM_UNDEFINED` entries | stub registration, in bulk; a `PM_LOADDIR` stub keeps its directory and flags (`autoload -Uz DIR/NAME`), and one that is more than a new stub (name already defined, `TRAP*`) goes through `autoload` |
 | math functions | `functions -M` table | `functions -M …` |
 | parameters | every global the files assigned (even to the value the recorder inherited from its own environment) or that otherwise differs from the pre-source baseline, typed (scalar/integer/float/array/association), with export, `-U`/`-H`/`-h`/`-l`/`-u`/`-t` and `typeset -T` ties | `setsparam`/`setiparam`/`setnparam`/`assignaparam`/`sethparam`, `addenv`, `typeset` |
 | unset parameters | baseline globals gone at the end (`unset CDPATH`) | `unsetparam` |
@@ -950,8 +950,9 @@ process owns has to be made per shell again:
   it. Such parameters are left out, and the file that took the
   descriptor is sourced again at replay, so each shell takes its own
   descriptor, lock and ID (zconvey's and zsh-unique-id's plugin files
-  on zpwr). A startup file itself is never sourced again; a descriptor
-  it took is dropped.
+  on zpwr). `ZERO` names each file while it runs, as a plugin manager
+  sets it, and is restored afterwards. A startup file itself is never
+  sourced again; a descriptor it took is dropped.
 
 Still the recorder's copy: values derived from `$PPID`, a snapshot of
 `$-`. A config that wants those per shell should compute them in a

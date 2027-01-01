@@ -147,9 +147,7 @@ fn apply_latest(executor: &mut ShellExecutor, startup: bool) -> usize {
         let _ = crate::p10k::maybe_intercept_theme_source(std::slice::from_ref(path));
     }
     crate::startup_trace::mark("replay: p10k");
-    for argv in resources {
-        crate::fusevm_bridge::dispatch_builtin_raw("source", argv);
-    }
+    source_resource_files(resources);
     crate::startup_trace::mark("replay: resource files");
     let elapsed_us = t0.elapsed().as_micros();
     tracing::info!(
@@ -159,6 +157,34 @@ fn apply_latest(executor: &mut ShellExecutor, startup: bool) -> usize {
         "canonical state applied from rkyv shard (no IPC)"
     );
     total
+}
+
+/// Source each recorded resource file with `ZERO` naming it, as a plugin
+/// manager does (zinit.zsh's `ZERO=…; builtin source "$ZERO"`). Plugin files
+/// take their directory from `${ZERO:-…}`, and here they run outside any
+/// function, so one file's `local ZERO=…` is a global the next would read as
+/// its own path: zconvey took zsh-unique-id's directory and ran `make` there
+/// at every start. zshrs-original — no C counterpart.
+fn source_resource_files(files: Vec<Vec<String>>) {
+    use crate::ported::params::{getsparam, setsparam, unsetparam};
+    if files.is_empty() {
+        return;
+    }
+    let saved = getsparam("ZERO");
+    for argv in files {
+        if let Some(file) = argv.first() {
+            setsparam("ZERO", file);
+        }
+        crate::fusevm_bridge::dispatch_builtin_raw("source", argv);
+    }
+    match saved {
+        Some(zero) => {
+            setsparam("ZERO", &zero);
+        }
+        None => {
+            unsetparam("ZERO");
+        }
+    }
 }
 
 /// When `shard` was written, if the bundled function tree was (re)installed
@@ -383,11 +409,13 @@ fn apply_shard(executor: &mut ShellExecutor, shard: CanonicalShard) -> usize {
         crate::compsys::ported::compinit::register_autoload_stubs(shard.autoload_functions.keys());
 
     crate::startup_trace::mark("replay: autoload stubs");
-    // Autoloads bound to a directory (`autoload -Uz DIR/NAME`) and user
-    // math functions (`functions -M`): each is the argv that recreated it,
-    // run through the builtin itself.
+    // Autoloads bound to a directory (`autoload -Uz DIR/NAME`).
+    total += register_autoload_paths(argv_rows(&shard.extras, AUTOLOAD_PATHS_EXTRA));
+
+    crate::startup_trace::mark("replay: autoload dirs");
+    // User math functions (`functions -M`), widgets and bindings: each is
+    // the argv that recreated it, run through the builtin itself.
     for (extra, builtin) in [
-        (AUTOLOAD_PATHS_EXTRA, "autoload"),
         (MATH_FUNCTIONS_EXTRA, "functions"),
         (WIDGETS_EXTRA, "zle"),
         (BINDKEYS_EXTRA, "bindkey"),
@@ -398,7 +426,7 @@ fn apply_shard(executor: &mut ShellExecutor, shard: CanonicalShard) -> usize {
         }
     }
 
-    crate::startup_trace::mark("replay: autoload dirs, math, widgets, bindkey");
+    crate::startup_trace::mark("replay: math, widgets, bindkey");
     // zstyle: shard stores `Vec<(pattern, "style val val ...")>` —
     // split the joined-rest back into (style, values) so the exec
     // side has the same `zstyle_entry { pattern, style, values: Vec<_> }`
@@ -504,6 +532,69 @@ fn apply_shard(executor: &mut ShellExecutor, shard: CanonicalShard) -> usize {
 
     crate::startup_trace::mark("replay: compdef");
     total
+}
+
+/// Replay `autoload [-LETTERS] DIR/NAME` rows under one `shfunctab` lock.
+/// A `$fpath` with zsh-more-completions on it records ~47k of them, and a
+/// builtin dispatch each was the longest step of the replay. The stub is the
+/// one `bin_functions` builds for a new name (Src/builtin.c:3763-3767,
+/// `add_autoload_function` c:3282-3300). Rows that need more than a new stub
+/// — a name already in the table, a `TRAP*` signal, an unknown letter — go
+/// through the builtin. Returns the number of rows applied.
+/// zshrs-original — no C counterpart.
+fn register_autoload_paths(rows: Vec<Vec<String>>) -> usize {
+    let total = rows.len();
+    let mut rest = Vec::new();
+    if let Ok(mut tab) = crate::ported::hashtable::shfunctab_lock().write() {
+        tab.reserve(total);
+        for argv in rows {
+            match autoload_path_stub(&argv) {
+                Some(stub) if !tab.contains_key(&stub.node.nam) => {
+                    tab.add(stub);
+                }
+                _ => rest.push(argv),
+            }
+        }
+    }
+    for argv in rest {
+        crate::fusevm_bridge::dispatch_builtin_raw("autoload", argv);
+    }
+    total
+}
+
+/// The `shfunctab` entry `autoload [-LETTERS] DIR/NAME` creates for a new
+/// name, or `None` when the row is not that plain shape.
+/// zshrs-original — no C counterpart.
+fn autoload_path_stub(argv: &[String]) -> Option<crate::ported::zsh_h::shfunc> {
+    use crate::ported::zsh_h::{
+        PM_ABSPATH_USED, PM_KSHSTORED, PM_LOADDIR, PM_TAGGED, PM_TAGGED_LOCAL, PM_UNALIASED,
+        PM_ZSHSTORED,
+    };
+    let (letters, path) = match argv {
+        [path] => ("", path),
+        [letters, path] => (letters.strip_prefix('-')?, path),
+        _ => return None,
+    };
+    let (dir, name) = path.rsplit_once('/')?;
+    if !dir.starts_with('/') || name.is_empty() || name.starts_with("TRAP") {
+        return None;
+    }
+    let mut flags = PM_LOADDIR | PM_ABSPATH_USED;
+    for letter in letters.chars() {
+        flags |= match letter {
+            'U' => PM_UNALIASED,
+            'z' => PM_ZSHSTORED,
+            'k' => PM_KSHSTORED,
+            't' => PM_TAGGED,
+            'T' => PM_TAGGED_LOCAL,
+            _ => return None,
+        };
+    }
+    let mut stub = crate::ported::hashtable::shfunc_autoload(name);
+    stub.node.flags |= flags as i32;
+    stub.filename = Some(dir.to_string());
+    crate::ported::exec::shfunc_set_sticky(&mut stub);
+    Some(stub)
 }
 
 /// An `extras` bucket of argvs (`recorder_shard::ordered_argvs`, or
@@ -625,6 +716,62 @@ fn parse_bindkey_value(value: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bulk path must leave the entry the builtin would: same flags,
+    /// directory and key, for every letter the recorder writes.
+    #[test]
+    fn autoload_path_stub_matches_the_autoload_builtin() {
+        let _g = crate::test_util::global_state_lock();
+        let mut exec = ShellExecutor::new();
+        let _ctx = crate::fusevm_bridge::ExecutorContext::enter(&mut exec);
+        for (i, letters) in ["", "-U", "-Uz", "-Uk", "-Ut", "-UzT"].iter().enumerate() {
+            let name = format!("_zshrs_replay_stub_{i}");
+            let mut argv = vec![format!("/some/fpath/dir/{name}")];
+            if !letters.is_empty() {
+                argv.insert(0, letters.to_string());
+            }
+            let bulk = autoload_path_stub(&argv).expect("plain row");
+            crate::fusevm_bridge::dispatch_builtin_raw("autoload", argv);
+            let mut tab = crate::ported::hashtable::shfunctab_lock().write().unwrap();
+            let builtin = tab.remove(&name).expect("builtin registered the basename");
+            assert_eq!(bulk.node.flags, builtin.node.flags, "flags for {letters:?}");
+            assert_eq!(bulk.filename, builtin.filename, "dir for {letters:?}");
+            assert_eq!(bulk.node.nam, builtin.node.nam, "name for {letters:?}");
+        }
+    }
+
+    /// A recorded autoload must not replace a function that already has a body.
+    #[test]
+    fn autoload_path_replay_keeps_a_defined_function() {
+        let _g = crate::test_util::global_state_lock();
+        let mut exec = ShellExecutor::new();
+        let _ctx = crate::fusevm_bridge::ExecutorContext::enter(&mut exec);
+        let name = "_zshrs_replay_defined";
+        let table = crate::ported::hashtable::shfunctab_lock;
+        table().write().unwrap().add(crate::ported::hashtable::shfunc_with_body(name, "print kept"));
+        let rows = vec![vec!["-Uz".to_string(), format!("/some/fpath/dir/{name}")]];
+        assert_eq!(register_autoload_paths(rows), 1);
+        let kept = table().write().unwrap().remove(name).expect("still registered");
+        assert_eq!(kept.body.as_deref(), Some("print kept"));
+        assert_eq!(kept.node.flags as u32 & crate::ported::zsh_h::PM_UNDEFINED, 0);
+    }
+
+    /// Rows that are more than a new stub stay with the builtin.
+    #[test]
+    fn autoload_path_stub_declines_other_shapes() {
+        let _g = crate::test_util::global_state_lock();
+        for argv in [
+            vec!["-Uz", "plain_name"],
+            vec!["-Uz", "rel/dir/name"],
+            vec!["-Uz", "/dir/TRAPINT"],
+            vec!["-Uz", "/dir/"],
+            vec!["-UX", "/dir/name"],
+            vec!["-Uz", "/dir/a", "/dir/b"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            assert!(autoload_path_stub(&argv).is_none(), "{argv:?}");
+        }
+    }
 
     #[test]
     fn bindkey_value_parses_main_keymap_default() {

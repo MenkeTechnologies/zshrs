@@ -670,6 +670,7 @@ fn recorder_end_state_replays_into_a_shell() {
         print -r -- "pidfile=$(( ${MY_PID_FILE#/tmp/rt.} == $$ ))"
         print -r -- "fdowner=$(( RT_FD_PID == $$ ))"
         print -u $RT_FD -n && print -r -- "fdopen=yes"
+        print -r -- "second=$RT_SECOND_FILE zero=${+ZERO}"
         print -r -- "inherited=$RT_INHERITED"
     "#;
     let mut sh = Command::new(shell);
@@ -706,6 +707,7 @@ fn recorder_end_state_replays_into_a_shell() {
         ("pidfile", "1"),
         ("fdowner", "1"),
         ("fdopen", "yes"),
+        ("second", "fd_second.zsh zero=0"),
         ("inherited", "-1"),
     ];
     let wrong: Vec<String> = expect
