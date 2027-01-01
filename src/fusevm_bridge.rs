@@ -9797,6 +9797,12 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         // shadow check, module gate and bookkeeping insert — work that cost
         // about a third of each parameter read in compinit. The AUTOLOAD
         // check keeps `mark_module_param_used`'s first-touch load for those.
+        if !isset(crate::ported::zsh_h::SHWORDSPLIT) {
+            if let Some(v) = crate::plain_param::read(&name) {
+                with_executor(|exec| sync_status(exec));
+                return Value::str(v);
+            }
+        }
         let partab_candidate = crate::ported::modules::parameter::PARTAB
             .iter()
             .any(|e| e.name == name.as_str())
@@ -10281,6 +10287,24 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         // assignments still take the setsparam path below.
         let int_assign = matches!(value_raw, Some(fusevm::Value::Int(_)));
         let float_assign = matches!(value_raw, Some(fusevm::Value::Float(_)));
+        let may_glob = SET_VAR_GLOB_ELIGIBLE.with(|c| c.get()) && isset(crate::ported::zsh_h::GLOBASSIGN);
+        let in_prefix =
+            with_executor(|exec| exec.inline_env_stack.last().is_some_and(|frame| frame.recording));
+        #[cfg(feature = "recorder")]
+        let recording = crate::recorder::is_enabled();
+        #[cfg(not(feature = "recorder"))]
+        let recording = false;
+        if !int_assign
+            && !float_assign
+            && !may_glob
+            && !in_prefix
+            && !recording
+            && crate::plain_param::store(&name, &value)
+        {
+            SET_VAR_GLOB_ELIGIBLE.with(|c| c.set(false));
+            crate::ported::exec::setunderscore(""); // c:1369
+            return Value::Status(vm.last_status);
+        }
         let mut assign_failed = false;
         with_executor(|exec| {
             // c:Src/params.c assignsparam — PM_READONLY rejection
@@ -10491,7 +10515,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
             }
             // PM_EXPORTED / allexport env mirror — read AFTER setsparam
             // so the flag bit reflects any GSU setfn side-effects.
-            let allexport = opt_state_get("allexport").unwrap_or(false);
+            let allexport = isset(crate::ported::zsh_h::ALLEXPORT);
             let already_exported =
                 (exec.param_flags(&name) as u32 & crate::ported::zsh_h::PM_EXPORTED) != 0;
             if allexport || already_exported {
@@ -10621,7 +10645,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
                 return;
             }
             crate::ported::params::setsparam(&name, &value);
-            let allexport = opt_state_get("allexport").unwrap_or(false);
+            let allexport = isset(crate::ported::zsh_h::ALLEXPORT);
             let already_exported =
                 (exec.param_flags(&name) as u32 & crate::ported::zsh_h::PM_EXPORTED) != 0;
             if allexport || already_exported {
@@ -13060,7 +13084,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         // carry their own BUILTIN_NOEXEC_CMD_GATE, so noexec must not
         // skip them here.
         let gated_in_command = vm.pop().to_int() != 0;
-        if !gated_in_command && !opt_state_get("exec").unwrap_or(true) {
+        if !gated_in_command && !isset(crate::ported::zsh_h::EXECOPT) {
             return Value::Int(1);
         }
         // c:Src/exec.c:1390 — execlist's list-loop gate:
@@ -13086,7 +13110,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
     });
     // See BUILTIN_NOEXEC_CMD_GATE.
     vm.register_builtin(BUILTIN_NOEXEC_CMD_GATE, |vm, _argc| {
-        if opt_state_get("exec").unwrap_or(true) {
+        if isset(crate::ported::zsh_h::EXECOPT) {
             return Value::Int(0);
         }
         // c:Src/exec.c:3760-3763 — `if (errflag) { lastval = 1; goto err; }`
@@ -13184,7 +13208,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
         }
         donetrap_reset_impl(); // c:1455
         // c:1390 — `set -n`, and execlist's own `!errflag` list gate.
-        if !opt_state_get("exec").unwrap_or(true)
+        if !isset(crate::ported::zsh_h::EXECOPT)
             || (crate::ported::utils::errflag.load(Ordering::Relaxed)
                 & crate::ported::zsh_h::ERRFLAG_ERROR)
                 != 0

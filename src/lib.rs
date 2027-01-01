@@ -274,6 +274,10 @@ pub mod child_mask;
 /// without locals returns without walking the parameter table.
 #[path = "extensions/param_level.rs"]
 pub mod param_level;
+/// `plain_param` submodule — one-lookup read and write of a scalar that has
+/// no attribute, hook or reserved name.
+#[path = "extensions/plain_param.rs"]
+pub mod plain_param;
 /// `reaped_status` submodule — the raw wait statuses the SIGCHLD reaper
 /// collected, so a targeted `waitpid` that loses the race to it can
 /// still read the status it needed (C never needs this: it has exactly

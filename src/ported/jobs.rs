@@ -5653,7 +5653,14 @@ pub fn waitonejob(jn: i32) {
         // write when the mirror already holds `(lastval)`. A rewrite of an
         // identical one-element array costs a write lock, a queue_signals
         // pair and two allocations per command.
-        let lastval_str = lastval.to_string();
+        let mut digits = [0u8; 11];
+        let digits = {
+            use std::io::Write;
+            let mut rest = &mut digits[..];
+            let _ = write!(rest, "{lastval}"); // an i32 is at most 11 bytes
+            let unused = rest.len();
+            &digits[..11 - unused]
+        };
         let (shadowed, current) = crate::ported::params::paramtab()
             .read()
             .ok()
@@ -5665,13 +5672,13 @@ pub fn waitonejob(jn: i32) {
                                 & (crate::ported::zsh_h::PM_LOCAL | crate::ported::zsh_h::PM_HIDE) as i32)
                                 != 0,
                         (pm.node.flags & crate::ported::zsh_h::PM_UNSET as i32) == 0
-                            && pm.u_arr.as_deref() == Some(std::slice::from_ref(&lastval_str)),
+                            && matches!(pm.u_arr.as_deref(), Some([one]) if one.as_bytes() == digits),
                     )
                 })
             })
             .unwrap_or((false, false));
         if !shadowed && !current {
-            crate::ported::params::setaparam("pipestatus", vec![lastval_str]);
+            crate::ported::params::setaparam("pipestatus", vec![lastval.to_string()]);
         }
     }
 }
