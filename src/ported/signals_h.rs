@@ -529,7 +529,6 @@ pub fn run_queued_signals() {
 #[cfg(unix)]
 pub fn child_block() {
     // c:52
-    crate::child_mask::make_real();
     let mask = crate::ported::signals::signal_mask(libc::SIGCHLD);
     let _ = crate::ported::signals::signal_block(&mask);
 }

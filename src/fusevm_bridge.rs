@@ -4520,7 +4520,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
     // The depth argument is absent from chunks compiled before the job frame
     // was added (the autoload cache); those keep the signal half only.
     vm.register_builtin(BUILTIN_EXECPLINE_CHILD_BLOCK, |vm, argc| {
-        crate::child_mask::enter(); // c:Src/exec.c:1748 child_block()
+        crate::ported::signals_h::child_block(); // c:Src/exec.c:1748
         // argc 2: the pipeline is a lone current-shell compound command.
         let cursh = argc == 2 && vm.pop().to_int() != 0;
         if argc >= 1 {
@@ -4539,7 +4539,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
             let frame = vm as *const fusevm::VM as usize;
             crate::exec_jobs::execpline_slot_close(frame, depth); // c:Src/jobs.c:1754, exec.c:1981
         }
-        crate::child_mask::leave(); // c:Src/exec.c:2017 child_unblock()
+        crate::ported::signals_h::child_unblock(); // c:Src/exec.c:2017
         Value::Int(0)
     });
     // See BUILTIN_ALIAS_ORIGIN.

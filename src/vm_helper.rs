@@ -1845,7 +1845,6 @@ fn posix_spawn_argv(
     let mut envp_ptrs: Vec<*mut libc::c_char> = envp.iter().map(|c| c.as_ptr() as *mut _).collect();
     envp_ptrs.push(std::ptr::null_mut());
     let sigdef = entersubsh_sigdef();
-    crate::child_mask::before_fork();
     let sigmask = execute_sigmask();
     unsafe {
         if in_place {

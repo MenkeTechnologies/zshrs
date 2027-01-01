@@ -122,3 +122,17 @@ fn parallel_builtins_work_in_forked_pipeline_stages_after_the_pool_exists() {
     assert_eq!(rc, 0);
     assert_eq!(out, "ja\njb\nka\n[a\nb]\n");
 }
+
+/// The pool threads each wait for their own child. If one of them can take
+/// SIGCHLD, the shell's handler reaps the others' children and their status is
+/// lost. That is a race, so one run is not enough to see it.
+#[test]
+fn pool_threads_leave_each_others_children_alone() {
+    let dir = scratch("reap");
+    let file = dir.join("in.txt");
+    std::fs::write(&file, (0..300).map(|i| format!("{i}\n")).collect::<String>()).unwrap();
+    let script = format!("par_lines 'echo {{}}' {} >/dev/null", file.display());
+    let statuses: Vec<i32> = (0..12).map(|_| zshrs(&script, "").1).collect();
+    assert_eq!(statuses, [0; 12]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

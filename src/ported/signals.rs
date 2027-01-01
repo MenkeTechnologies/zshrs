@@ -231,9 +231,6 @@ pub fn signal_block(set: &libc::sigset_t) -> libc::sigset_t {
         // sigprocmask changes the mask of EVERY thread, so unblocking a signal
         // here made it deliverable to the helper threads too (signal_thread.rs).
         libc::pthread_sigmask(libc::SIG_BLOCK, set, &mut oset);
-        if libc::sigismember(set, libc::SIGCHLD) == 1 {
-            crate::child_mask::note_kernel_mask(true);
-        }
     }
     oset
 }
@@ -247,9 +244,6 @@ pub fn signal_unblock(set: &libc::sigset_t) -> libc::sigset_t {
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, set, &mut oset);
-        if libc::sigismember(set, libc::SIGCHLD) == 1 {
-            crate::child_mask::note_kernel_mask(false);
-        }
     }
     oset
 }
@@ -265,7 +259,6 @@ pub fn signal_setmask(set: &libc::sigset_t) -> libc::sigset_t {
     let mut oset: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::pthread_sigmask(libc::SIG_SETMASK, set, &mut oset);
-        crate::child_mask::note_kernel_mask(libc::sigismember(set, libc::SIGCHLD) == 1);
     }
     oset
 }
@@ -327,7 +320,6 @@ pub fn signal_suspend(sig: i32, wait_cmd: bool) -> i32 {
             libc::sigaddset(&mut set, libc::SIGINT);
         }
     }
-    crate::child_mask::make_real();
     unsafe { libc::sigsuspend(&set) }
 }
 
@@ -393,10 +385,6 @@ pub fn wait_for_processes() -> Vec<(i32, i32)> {
 /// #104 in docs/BUGS.md.)
 /// Port of `zhandler()` from `Src/signals.c:399`.
 pub extern "C" fn zhandler(sig: libc::c_int) {
-    // RUST-ONLY: blocked by flag (`child_mask`), so not delivered yet.
-    if sig == libc::SIGCHLD && crate::child_mask::defer_sigchld() {
-        return;
-    }
     last_signal.store(sig, Ordering::Relaxed); // c:403
 
     // c:405-407 — `sigfillset(&newmask); oldmask = signal_block(newmask);`
