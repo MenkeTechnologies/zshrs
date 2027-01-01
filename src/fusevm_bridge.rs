@@ -2889,6 +2889,20 @@ fn save_inline_prefix_param(exec: &mut ShellExecutor, name: &str) {
         });
 }
 
+/// Enable fusevm's JIT tiers only for a chunk they can compile.
+///
+/// A trace that reaches a `CallBuiltin` is aborted and a block containing one
+/// is ineligible, yet an enabled tracing JIT still looks the loop up in its
+/// trace cache on every iteration. Every shell statement emits a `CallBuiltin`
+/// within its first ops, so the scan ends at once.
+pub(crate) fn select_jit_tier(vm: &mut fusevm::VM) {
+    if vm.chunk.ops.iter().any(|op| matches!(op, fusevm::Op::CallBuiltin(..))) {
+        vm.disable_tracing_jit();
+    } else {
+        vm.enable_tracing_jit();
+    }
+}
+
 pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
     // src/ported/ reaches the live executor (param store, function
     // dispatch, nested script/cmdsubst exec) through the
@@ -2907,7 +2921,7 @@ pub(crate) fn register_builtins(vm: &mut fusevm::VM) {
     // it cannot compile (e.g. host-builtin/`Extended` command dispatch), so
     // enabling it here never changes observable behaviour — it only caches
     // the numeric hot path. Idempotent: re-enabling on each VM is a no-op.
-    vm.enable_tracing_jit();
+    select_jit_tier(vm);
     // Macro for builtins that user functions are allowed to shadow.
     // zsh dispatch order is alias → function → builtin; without the
     // try_user_fn_override probe a `cat() { ... }; cat` would silently

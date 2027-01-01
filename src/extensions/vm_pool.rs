@@ -54,6 +54,7 @@ pub fn acquire(chunk: fusevm::Chunk) -> PooledVm {
     let vm = match POOL.with(|p| p.borrow_mut().pop()) {
         Some(mut recycled) => {
             recycled.reset(chunk);
+            crate::fusevm_bridge::select_jit_tier(&mut recycled);
             recycled
         }
         None => {
